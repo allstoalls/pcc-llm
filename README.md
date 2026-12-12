@@ -1,0 +1,90 @@
+# pcc-llm
+
+A local inference engine for llama2.c checkpoints, compiled by PCC for Metal on
+Apple silicon. The engine maps weights read-only, keeps the KV cache and
+activations on the device, and reads back logits for greedy decoding. It
+supports one sequence at a time. It rejects a prompt and output budget that
+exceed the checkpoint's context window.
+
+PCC owns the GPU compiler, device runtime, tensor storage and resource lifetime.
+This package owns the model kernels, checkpoint layout, tokenizer, inference
+state and numerical reference. The CPython reference is a test oracle. There
+is no CPU fallback for a Metal launch.
+
+## Inspect a checkpoint
+
+Install with `python -m pip install pcc-llm` on Python 3.13 or later.
+The checkpoint reader and tokenizer use the Python standard library.
+This example reads a synthetic model without downloading weights.
+
+```python
+from pcc_llm.llama2c import Config, read_checkpoint, synthetic_checkpoint
+
+data = synthetic_checkpoint(Config(8, 16, 1, 2, 1, 32, 8), seed=42)
+config, weights = read_checkpoint(data)
+print(config.dim, config.vocab_size)
+```
+
+## Run a model
+
+The engine and numerical oracle require PCC with GPU support. Use
+[PCC revision 0dba50e0f](https://github.com/allstoalls/pcc/tree/0dba50e0f9b7f049c4be80819af1400023f48285)
+for this release. The optional `compiler` extra requires `python-cc>=0.1.8`.
+While PyPI only provides 0.1.7, use the source checkout below.
+
+```sh
+git clone https://github.com/allstoalls/pcc.git
+git -C pcc checkout 0dba50e0f9b7f049c4be80819af1400023f48285
+git clone https://github.com/allstoalls/pcc-llm.git
+cd pcc-llm
+```
+
+
+Run the following commands on Apple silicon
+with uv and a Metal device. The fetch step verifies the two pinned files and
+stores them outside the repository.
+
+```sh
+export PYTHONPATH="$(cd ../pcc && pwd)"
+export PCC_LLAMA2C_MODELS="${PCC_LLAMA2C_MODELS:-$HOME/.cache/pcc/models/llama2c}"
+uv run --no-project python scripts/llama2c_models.py
+out="$(mktemp -d)"
+PCC_NO_AUTO_PCC1=1 uv run --no-project python -m pcc --backend=self \
+  --gpu-backend=metal examples/generate.py -o "$out/generate"
+"$out/generate" "$PCC_LLAMA2C_MODELS/stories15M.bin" \
+  "$PCC_LLAMA2C_MODELS/tokenizer.bin" "Once upon a time"
+```
+
+For a consumer outside this checkout, install the package into a PCC package
+site or set `PCC_PACKAGE_SITE` to the directory containing `pcc_llm/` at compile
+time. Import the engine with `from pcc_llm import engine`. The old
+`pcc.local_model` import has been retired. The [example](examples/generate.py)
+uses the in-process API. No HTTP server or GUI is required.
+
+## Validation
+
+Use the same `PYTHONPATH` as above. The default host checks install the source
+package into a temporary PCC site, resolve an external consumer, lower all
+seven kernels to Metal source and compare the reference implementation
+against independent calculations. The second command checks the real
+tokenizer. The last two commands require actual device execution.
+
+```sh
+uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -v tests/local_model
+uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -v -m models tests/local_model
+uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -v -m 'metal and not models' tests/gpu_hardware
+uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -v -m 'metal and models' tests/gpu_hardware
+```
+
+The Metal tests compile with host pcc0 and the self backend. They inspect
+declared Mach-O dependencies, execute the program and compare every token
+and every logit byte with the binary32 `LANES` oracle. The synthetic model
+needs no download. The stories15M test requires both pinned files and checks
+20 generated tokens and 24 logit rows. A missing requested prerequisite fails
+the test. Native pcc1 and Harness integration have separate acceptance criteria.
+
+## Origin
+
+The engine was extracted from PCC. The
+[device and engine design](https://github.com/allstoalls/pcc/blob/0dba50e0f9b7f049c4be80819af1400023f48285/docs/design/pcc-local-model-architecture.md)
+describes the division between compiler, runtime and inference code.

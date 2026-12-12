@@ -1,0 +1,521 @@
+"""The local-model engine: a llama2.c model run by ``@gpu.kernel`` code (M5, E4, E5).
+
+``engine_open`` maps a checkpoint (``llama2c``) read-only with
+``gpu.map_file`` and binds every weight tensor where it lies in the file,
+with no copy. The activations and the KV cache are device tensors. One
+position runs as a chain of kernel launches over them, and every operation
+rounds to binary32 in the order ``llama2c_oracle`` documents for its
+``LANES`` reduction, so the logits equal the oracle's bit for bit. A
+matrix-vector product runs one group of 32 threads per row, RMSNorm one
+group, and attention one group per head: each sum is split over the 32
+lanes, lane ``l`` adding the terms at ``l``, ``l + 32``, ... in order, and
+the lanes' partial sums are then combined by ``gpu.shuffle_xor`` with masks
+16, 8, 4, 2 and 1, which leaves every lane with the same sum. The other
+kernels have one thread per output element. Only the logits are read back,
+for greedy decoding on the host. The engine owner label is
+``pcc-inprocess``: it runs in the process that imports it.
+
+The interface is L3's (PCC's docs/design/pcc-local-model-architecture.md):
+
+- ``engine_open(model_path, record_logits=False, tokenizer_path=None)``
+  opens a checkpoint and, when ``tokenizer_path`` is given, its llama2.c
+  ``tokenizer.bin`` (``llama2c_tokenizer``), read for the checkpoint's
+  ``vocab_size``. The files' exceptions are ``open()``'s; a short or
+  malformed file raises ``ValueError``.
+- ``engine_limits(engine)`` reports the context window (the checkpoint's
+  ``seq_len``), the largest output budget (one position less, for the
+  prompt's first token) and one slot.
+- ``engine_tokenize(engine, text)`` gives the prompt tokens of ``text`` as
+  llama2.c's generation makes them, ``encode(text, bos=1, eos=0)``, and
+  ``engine_detokenize(engine, prev, token)`` the bytes ``token`` stands for
+  after ``prev``, ``run.c``'s ``decode``. Both raise ``NoTokenizer`` when the
+  engine was opened without a tokenizer: a llama2.c checkpoint has none of
+  its own.
+- ``engine_prefill(engine, tokens, max_tokens)`` starts a sequence and runs
+  the prompt. A prompt whose tokens and output budget exceed the window
+  raises ``ContextExceeded`` before anything runs; the prompt is never
+  truncated.
+- ``engine_decode(engine, sampling="greedy")`` returns the next token, the
+  first index of the largest logit, or None at the end: when that token is
+  BOS, when ``max_tokens`` tokens have been returned, or after
+  ``engine_cancel``. A returned token is run at the next call, so the last
+  one is never run, as in llama2.c's generation.
+- ``engine_cancel(engine)`` ends the current sequence; the engine stays open.
+- ``engine_close(engine)`` releases the device tensors and the mapping. A
+  later call other than ``engine_close`` raises ``ValueError``.
+
+With ``record_logits``, the engine keeps the logits of every position it ran
+in ``engine.rows``, as the little-endian binary32 bytes the device wrote.
+"""
+
+from __future__ import annotations
+
+import math
+import struct
+from typing import Optional
+
+from pcc import gpu
+from pcc_llm import llama2c
+from pcc_llm.llama2c_tokenizer import (
+    Tokenizer,
+    decode_token,
+    encode_text,
+    load_tokenizer,
+)
+
+ENGINE_OWNER = "pcc-inprocess"
+
+
+class ContextExceeded(ValueError):
+    """A prompt that, with its output budget, does not fit the window."""
+
+    def __init__(self, tokens: int, max_tokens: int, window: int) -> None:
+        super().__init__(
+            f"{tokens} prompt tokens and an output budget of {max_tokens} "
+            f"exceed the context window of {window}"
+        )
+        self.tokens = tokens
+        self.max_tokens = max_tokens
+        self.window = window
+
+
+class NoTokenizer(ValueError):
+    """The model has no tokenizer."""
+
+
+class Limits:
+    """What the engine can hold: tokens in its window, tokens it may
+    generate for a one-token prompt, and sequences at a time."""
+
+    def __init__(self, context_window: int, output_budget: int, slots: int) -> None:
+        self.context_window = context_window
+        self.output_budget = output_budget
+        self.slots = slots
+
+
+@gpu.kernel
+def _embed(table: gpu.ptr_f32, x: gpu.ptr_f32, row: gpu.u32):
+    i = gpu.thread_id_x()
+    x[i] = table[row + i]
+
+
+@gpu.kernel
+def _rmsnorm(x: gpu.ptr_f32, w: gpu.ptr_f32, out: gpu.ptr_f32, size: gpu.u32):
+    # One group of 32 threads.
+    lane = gpu.lane_id()
+    ss = 0.0
+    for j in range(lane, size, 32):
+        ss = ss + x[j] * x[j]
+    other = gpu.shuffle_xor(ss, 16)
+    ss = ss + other
+    other = gpu.shuffle_xor(ss, 8)
+    ss = ss + other
+    other = gpu.shuffle_xor(ss, 4)
+    ss = ss + other
+    other = gpu.shuffle_xor(ss, 2)
+    ss = ss + other
+    other = gpu.shuffle_xor(ss, 1)
+    ss = ss + other
+    ss = ss / float(size)
+    ss = ss + 1e-5
+    ss = 1.0 / math.sqrt(ss)
+    for i in range(lane, size, 32):
+        out[i] = w[i] * (ss * x[i])
+
+
+@gpu.kernel
+def _matmul(x: gpu.ptr_f32, w: gpu.ptr_f32, out: gpu.ptr_f32, n: gpu.u32, at: gpu.u32):
+    # One group of 32 threads per row.
+    i = gpu.thread_id_y()
+    lane = gpu.lane_id()
+    row = i * n
+    acc = 0.0
+    for j in range(lane, n, 32):
+        acc = acc + w[row + j] * x[j]
+    other = gpu.shuffle_xor(acc, 16)
+    acc = acc + other
+    other = gpu.shuffle_xor(acc, 8)
+    acc = acc + other
+    other = gpu.shuffle_xor(acc, 4)
+    acc = acc + other
+    other = gpu.shuffle_xor(acc, 2)
+    acc = acc + other
+    other = gpu.shuffle_xor(acc, 1)
+    acc = acc + other
+    if lane == 0:
+        out[at + i] = acc
+
+
+@gpu.kernel
+def _rope(
+    q: gpu.ptr_f32, k: gpu.ptr_f32, cosines: gpu.ptr_f32, sines: gpu.ptr_f32,
+    row: gpu.u32, head_size: gpu.u32, kv_dim: gpu.u32, k_at: gpu.u32,
+):
+    i = gpu.thread_id_x() * 2
+    column = row + (i % head_size) // 2
+    c = cosines[column]
+    s = sines[column]
+    v0 = q[i]
+    v1 = q[i + 1]
+    q[i] = v0 * c - v1 * s
+    q[i + 1] = v0 * s + v1 * c
+    if i < kv_dim:
+        v0 = k[k_at + i]
+        v1 = k[k_at + i + 1]
+        k[k_at + i] = v0 * c - v1 * s
+        k[k_at + i + 1] = v0 * s + v1 * c
+
+
+@gpu.kernel
+def _attention(
+    q: gpu.ptr_f32, keys: gpu.ptr_f32, values: gpu.ptr_f32, att: gpu.ptr_f32,
+    out: gpu.ptr_f32, positions: gpu.u32, head_size: gpu.u32, kv_dim: gpu.u32,
+    kv_mul: gpu.u32, seq_len: gpu.u32,
+):
+    # One group of 32 threads per head: the lanes take the positions in
+    # turn for the scores and the softmax, and the output elements in turn
+    # for the weighted sum of the values.
+    h = gpu.thread_id_y()
+    lane = gpu.lane_id()
+    qh = h * head_size
+    kvh = (h // kv_mul) * head_size
+    base = h * seq_len
+    for t in range(lane, positions, 32):
+        kt = t * kv_dim + kvh
+        score = 0.0
+        for i in range(head_size):
+            score = score + q[qh + i] * keys[kt + i]
+        att[base + t] = score / math.sqrt(float(head_size))
+    gpu.barrier()
+    largest = att[base]
+    for t in range(lane, positions, 32):
+        if att[base + t] > largest:
+            largest = att[base + t]
+    other = gpu.shuffle_xor(largest, 16)
+    if other > largest:
+        largest = other
+    other = gpu.shuffle_xor(largest, 8)
+    if other > largest:
+        largest = other
+    other = gpu.shuffle_xor(largest, 4)
+    if other > largest:
+        largest = other
+    other = gpu.shuffle_xor(largest, 2)
+    if other > largest:
+        largest = other
+    other = gpu.shuffle_xor(largest, 1)
+    if other > largest:
+        largest = other
+    total = 0.0
+    for t in range(lane, positions, 32):
+        e = math.exp(att[base + t] - largest)
+        att[base + t] = e
+        total = total + e
+    other = gpu.shuffle_xor(total, 16)
+    total = total + other
+    other = gpu.shuffle_xor(total, 8)
+    total = total + other
+    other = gpu.shuffle_xor(total, 4)
+    total = total + other
+    other = gpu.shuffle_xor(total, 2)
+    total = total + other
+    other = gpu.shuffle_xor(total, 1)
+    total = total + other
+    for t in range(lane, positions, 32):
+        att[base + t] = att[base + t] / total
+    gpu.barrier()
+    for i in range(lane, head_size, 32):
+        acc = 0.0
+        for t in range(positions):
+            acc = acc + att[base + t] * values[t * kv_dim + kvh + i]
+        out[qh + i] = acc
+
+
+@gpu.kernel
+def _add(x: gpu.ptr_f32, y: gpu.ptr_f32):
+    i = gpu.thread_id_x()
+    x[i] = x[i] + y[i]
+
+
+@gpu.kernel
+def _swiglu(hb: gpu.ptr_f32, hb2: gpu.ptr_f32):
+    i = gpu.thread_id_x()
+    value = hb[i]
+    value = value * (1.0 / (1.0 + math.exp(-value)))
+    hb[i] = value * hb2[i]
+
+
+def _argmax(data: bytes, count: int) -> int:
+    """The first index of the largest of ``count`` binary32 values."""
+    best = 0
+    best_value = struct.unpack_from("<f", data, 0)[0]
+    for index in range(1, count):
+        value = struct.unpack_from("<f", data, index * 4)[0]
+        if value > best_value:
+            best = index
+            best_value = value
+    return best
+
+
+class Engine:
+    """One llama2.c model on the device, with one sequence at a time."""
+
+    def __init__(
+        self, model_path: str, record_logits: bool, tokenizer_path: Optional[str],
+    ) -> None:
+        with open(model_path, "rb") as f:
+            header = f.read(llama2c.HEADER_BYTES)
+        config = llama2c.parse_header(header)
+        self._tokenizer: Optional[Tokenizer] = None
+        if tokenizer_path is not None:
+            self._tokenizer = load_tokenizer(tokenizer_path, config.vocab_size)
+        mapping = gpu.map_file(model_path)
+        size = llama2c.checkpoint_bytes(config)
+        if len(mapping) < size:
+            mapping.release()
+            raise ValueError(
+                f"llama2.c checkpoint: {len(mapping)} bytes, but {config!r} needs {size}"
+            )
+        self.config = config
+        self.owner = ENGINE_OWNER
+        self.record_logits = record_logits
+        self.rows: list[bytes] = []
+        self._mapping = mapping
+        self._open = True
+        self._tensors: list = []
+        offsets: dict[str, int] = {}
+        for name, offset, count in llama2c.weight_layout(config):
+            offsets[name] = offset
+        c = config
+        dim = c.dim
+        kv_dim = c.kv_dim
+        hidden = c.hidden_dim
+        half = c.head_size // 2
+        self._embedding = self._weights(offsets, "token_embedding_table", 0, c.vocab_size * dim)
+        self._rms_att = self._layers(offsets, "rms_att_weight", dim)
+        self._wq = self._layers(offsets, "wq", dim * dim)
+        self._wk = self._layers(offsets, "wk", kv_dim * dim)
+        self._wv = self._layers(offsets, "wv", kv_dim * dim)
+        self._wo = self._layers(offsets, "wo", dim * dim)
+        self._rms_ffn = self._layers(offsets, "rms_ffn_weight", dim)
+        self._w1 = self._layers(offsets, "w1", hidden * dim)
+        self._w2 = self._layers(offsets, "w2", dim * hidden)
+        self._w3 = self._layers(offsets, "w3", hidden * dim)
+        self._rms_final = self._weights(offsets, "rms_final_weight", 0, dim)
+        self._cosines = self._weights(offsets, "freq_cis_real", 0, c.seq_len * half)
+        self._sines = self._weights(offsets, "freq_cis_imag", 0, c.seq_len * half)
+        if c.shared_classifier:
+            self._wcls = self._embedding
+        else:
+            self._wcls = self._weights(offsets, "wcls", 0, c.vocab_size * dim)
+        self._x = self._zeros(dim)
+        self._xb = self._zeros(dim)
+        self._xb2 = self._zeros(dim)
+        self._q = self._zeros(dim)
+        self._hb = self._zeros(hidden)
+        self._hb2 = self._zeros(hidden)
+        self._att = self._zeros(c.n_heads * c.seq_len)
+        self._logits = self._zeros(c.vocab_size)
+        self._key_cache: list = []
+        self._value_cache: list = []
+        for layer in range(c.n_layers):
+            self._key_cache.append(self._zeros(c.seq_len * kv_dim))
+            self._value_cache.append(self._zeros(c.seq_len * kv_dim))
+        self._pos = 0
+        self._last: Optional[bytes] = None
+        self._pending = -1
+        self._remaining = 0
+
+    def _weights(self, offsets: dict[str, int], name: str, first: int, count: int):
+        tensor = self._mapping.tensor(gpu.f32, offsets[name] + first * 4, count)
+        self._tensors.append(tensor)
+        return tensor
+
+    def _layers(self, offsets: dict[str, int], name: str, per_layer: int) -> list:
+        out = []
+        for layer in range(self.config.n_layers):
+            out.append(self._weights(offsets, name, layer * per_layer, per_layer))
+        return out
+
+    def _zeros(self, count: int):
+        tensor = gpu.zeros(gpu.f32, count)
+        self._tensors.append(tensor)
+        return tensor
+
+    def _check_open(self) -> None:
+        if not self._open:
+            raise ValueError("the engine is closed")
+
+    def limits(self) -> Limits:
+        self._check_open()
+        return Limits(self.config.seq_len, self.config.seq_len - 1, 1)
+
+    def prefill(self, tokens: list[int], max_tokens: int) -> None:
+        self._check_open()
+        c = self.config
+        if len(tokens) == 0:
+            raise ValueError("the prompt is empty")
+        if max_tokens < 1:
+            raise ValueError(f"the output budget must be at least 1, not {max_tokens}")
+        for token in tokens:
+            if token < 0 or token >= c.vocab_size:
+                raise ValueError(
+                    f"token {token} is outside the vocabulary of {c.vocab_size}"
+                )
+        if len(tokens) + max_tokens > c.seq_len:
+            raise ContextExceeded(len(tokens), max_tokens, c.seq_len)
+        self.rows = []
+        self._pos = 0
+        self._last = None
+        self._pending = -1
+        self._remaining = max_tokens
+        for token in tokens:
+            self._run(token)
+
+    def decode(self, sampling: str) -> Optional[int]:
+        self._check_open()
+        if sampling != "greedy":
+            raise ValueError(f"sampling {sampling!r} is not supported; use 'greedy'")
+        last = self._last
+        if last is None:
+            raise ValueError("no sequence: engine_prefill starts one")
+        if self._remaining == 0:
+            return None
+        if self._pending >= 0:
+            self._run(self._pending)
+            last = self._last
+        token = _argmax(last, self.config.vocab_size)
+        if token == llama2c.BOS:
+            self._remaining = 0
+            self._pending = -1
+            return None
+        self._pending = token
+        self._remaining = self._remaining - 1
+        return token
+
+    def cancel(self) -> None:
+        self._check_open()
+        self._remaining = 0
+        self._pending = -1
+
+    def close(self) -> None:
+        if not self._open:
+            return
+        self._open = False
+        for tensor in self._tensors:
+            tensor.release()
+        self._tensors = []
+        self._mapping.release()
+
+    def _run(self, token: int) -> None:
+        logits = self._forward(token, self._pos)
+        self._pos = self._pos + 1
+        self._last = logits
+        if self.record_logits:
+            self.rows.append(logits)
+
+    def _forward(self, token: int, pos: int) -> bytes:
+        c = self.config
+        dim = c.dim
+        kv_dim = c.kv_dim
+        hs = c.head_size
+        hidden = c.hidden_dim
+        positions = pos + 1
+        at = pos * kv_dim
+        gpu.launch(_embed, self._embedding, self._x, token * dim, count=dim)
+        for layer in range(c.n_layers):
+            keys = self._key_cache[layer]
+            values = self._value_cache[layer]
+            gpu.launch(
+                _rmsnorm, self._x, self._rms_att[layer], self._xb, dim, count=32, group=32,
+            )
+            gpu.launch(
+                _matmul, self._xb, self._wq[layer], self._q, dim, 0,
+                count=(32, dim), group=(32, 1),
+            )
+            gpu.launch(
+                _matmul, self._xb, self._wk[layer], keys, dim, at,
+                count=(32, kv_dim), group=(32, 1),
+            )
+            gpu.launch(
+                _matmul, self._xb, self._wv[layer], values, dim, at,
+                count=(32, kv_dim), group=(32, 1),
+            )
+            gpu.launch(
+                _rope, self._q, keys, self._cosines, self._sines,
+                pos * (hs // 2), hs, kv_dim, at, count=dim // 2,
+            )
+            gpu.launch(
+                _attention, self._q, keys, values, self._att, self._xb, positions, hs,
+                kv_dim, c.kv_mul, c.seq_len, count=(32, c.n_heads), group=(32, 1),
+            )
+            gpu.launch(
+                _matmul, self._xb, self._wo[layer], self._xb2, dim, 0,
+                count=(32, dim), group=(32, 1),
+            )
+            gpu.launch(_add, self._x, self._xb2, count=dim)
+            gpu.launch(
+                _rmsnorm, self._x, self._rms_ffn[layer], self._xb, dim, count=32, group=32,
+            )
+            gpu.launch(
+                _matmul, self._xb, self._w1[layer], self._hb, dim, 0,
+                count=(32, hidden), group=(32, 1),
+            )
+            gpu.launch(
+                _matmul, self._xb, self._w3[layer], self._hb2, dim, 0,
+                count=(32, hidden), group=(32, 1),
+            )
+            gpu.launch(_swiglu, self._hb, self._hb2, count=hidden)
+            gpu.launch(
+                _matmul, self._hb, self._w2[layer], self._xb2, hidden, 0,
+                count=(32, dim), group=(32, 1),
+            )
+            gpu.launch(_add, self._x, self._xb2, count=dim)
+        gpu.launch(_rmsnorm, self._x, self._rms_final, self._xb, dim, count=32, group=32)
+        gpu.launch(
+            _matmul, self._xb, self._wcls, self._logits, dim, 0,
+            count=(32, c.vocab_size), group=(32, 1),
+        )
+        return self._logits.read()
+
+
+def engine_open(
+    model_path: str, record_logits: bool = False, tokenizer_path: Optional[str] = None,
+) -> Engine:
+    return Engine(model_path, record_logits, tokenizer_path)
+
+
+def engine_limits(engine: Engine) -> Limits:
+    return engine.limits()
+
+
+def _tokenizer_of(engine: Engine) -> Tokenizer:
+    engine._check_open()
+    tokenizer = engine._tokenizer
+    if tokenizer is None:
+        raise NoTokenizer("a llama2.c checkpoint has no tokenizer")
+    return tokenizer
+
+
+def engine_tokenize(engine: Engine, text: str) -> list[int]:
+    return encode_text(_tokenizer_of(engine), text, True, False)
+
+
+def engine_detokenize(engine: Engine, prev: int, token: int) -> bytes:
+    return decode_token(_tokenizer_of(engine), prev, token)
+
+
+def engine_prefill(engine: Engine, tokens: list[int], max_tokens: int) -> None:
+    engine.prefill(tokens, max_tokens)
+
+
+def engine_decode(engine: Engine, sampling: str = "greedy") -> Optional[int]:
+    return engine.decode(sampling)
+
+
+def engine_cancel(engine: Engine) -> None:
+    engine.cancel()
+
+
+def engine_close(engine: Engine) -> None:
+    engine.close()
