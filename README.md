@@ -38,7 +38,7 @@ engine with another identity raises `IdentityMismatch` before running
 anything.
 
 The plan for later engine work is the
-[engine plan](https://github.com/allstoalls/pcc/blob/main/docs/design/pcc-local-model-architecture.md#engine-plan-bounded-model-calls)
+[engine plan](https://github.com/allstoalls/pcc/blob/main/docs/design/pcc-local-model-architecture.md#engine-plan)
 in PCC's local-model design.
 
 PCC owns the GPU compiler, device runtime, tensor storage and resource lifetime.
