@@ -43,11 +43,22 @@ The interface is L3's (PCC's docs/design/pcc-local-model-architecture.md):
   or shares its beginning runs only its new positions, and every logit is
   the one a run from position 0 gives. The last prompt token always runs:
   its logits choose the first token.
-- ``engine_decode(engine, sampling="greedy")`` returns the next token, the
-  first index of the largest logit, or None at the end: when that token is
-  BOS, when ``max_tokens`` tokens have been returned, or after
+- ``engine_decode(engine, sampling="greedy", allowed=None)`` returns the
+  next token, the first index of the largest logit, or None at the end: when
+  that token is BOS, when ``max_tokens`` tokens have been returned, or after
   ``engine_cancel``. A returned token is run at the next call, so the last
-  one is never run, as in llama2.c's generation.
+  one is never run, as in llama2.c's generation. With ``allowed``, a list of
+  token ids, the token is the first index of the largest logit among them.
+  An empty list or an id outside the vocabulary raises ``ValueError``
+  before anything runs.
+- ``engine_grammar(engine, schema)`` compiles a JSON schema (``grammar``)
+  for the engine's tokenizer; without one it raises ``NoTokenizer``.
+- ``engine_decode_value(engine, grammar)`` decodes the current sequence with
+  only the tokens that keep to the grammar, from the last token run or
+  returned, and returns the ``grammar.Constraint`` it followed. When the
+  value is complete, it ends the sequence as ``engine_cancel`` does, so the
+  value's last token is never run. If the sequence ends first, the value is
+  incomplete: ``grammar.constraint_complete`` tells which.
 - ``engine_cancel(engine)`` ends the current sequence; the engine stays open.
 - ``engine_counters(engine)`` reports what the engine has done since it was
   opened: sequences started, their prompt tokens, how many of those were
@@ -69,6 +80,16 @@ from typing import Optional
 
 from pcc import gpu
 from pcc_llm import llama2c
+from pcc_llm.grammar import (
+    Constraint,
+    TokenGrammar,
+    compile_schema,
+    constraint_advance,
+    constraint_allowed,
+    constraint_complete,
+    constraint_start,
+    token_grammar,
+)
 from pcc_llm.llama2c_tokenizer import (
     Tokenizer,
     decode_token,
@@ -300,6 +321,18 @@ def _argmax(data: bytes, count: int) -> int:
     return best
 
 
+def _argmax_allowed(data: bytes, allowed: list[int]) -> int:
+    """The first index of the largest of the binary32 values at ``allowed``."""
+    best = allowed[0]
+    best_value = struct.unpack_from("<f", data, best * 4)[0]
+    for index in allowed:
+        value = struct.unpack_from("<f", data, index * 4)[0]
+        if value > best_value or (value == best_value and index < best):
+            best = index
+            best_value = value
+    return best
+
+
 class Engine:
     """One llama2.c model on the device, with one sequence at a time."""
 
@@ -429,10 +462,18 @@ class Engine:
         for token in tokens[reused:]:
             self._run(token)
 
-    def decode(self, sampling: str) -> Optional[int]:
+    def decode(self, sampling: str, allowed: Optional[list[int]]) -> Optional[int]:
         self._check_open()
         if sampling != "greedy":
             raise ValueError(f"sampling {sampling!r} is not supported; use 'greedy'")
+        if allowed is not None:
+            if len(allowed) == 0:
+                raise ValueError("no token is allowed")
+            for token in allowed:
+                if token < 0 or token >= self.config.vocab_size:
+                    raise ValueError(
+                        f"token {token} is outside the vocabulary of {self.config.vocab_size}"
+                    )
         last = self._last
         if last is None:
             raise ValueError("no sequence: engine_prefill starts one")
@@ -441,7 +482,10 @@ class Engine:
         if self._pending >= 0:
             self._run(self._pending)
             last = self._last
-        token = _argmax(last, self.config.vocab_size)
+        if allowed is None:
+            token = _argmax(last, self.config.vocab_size)
+        else:
+            token = _argmax_allowed(last, allowed)
         if token == llama2c.BOS:
             self._remaining = 0
             self._pending = -1
@@ -455,6 +499,16 @@ class Engine:
         self._check_open()
         self._remaining = 0
         self._pending = -1
+
+    def previous_token(self) -> int:
+        """The token a value decoded next follows: the last one returned, or
+        else the last one run."""
+        self._check_open()
+        if self._last is None:
+            raise ValueError("no sequence: engine_prefill starts one")
+        if self._pending >= 0:
+            return self._pending
+        return self._cached[len(self._cached) - 1]
 
     def counters(self) -> Counters:
         self._check_open()
@@ -576,8 +630,25 @@ def engine_prefill(engine: Engine, tokens: list[int], max_tokens: int) -> None:
     engine.prefill(tokens, max_tokens)
 
 
-def engine_decode(engine: Engine, sampling: str = "greedy") -> Optional[int]:
-    return engine.decode(sampling)
+def engine_decode(
+    engine: Engine, sampling: str = "greedy", allowed: Optional[list[int]] = None,
+) -> Optional[int]:
+    return engine.decode(sampling, allowed)
+
+
+def engine_grammar(engine: Engine, schema) -> TokenGrammar:
+    return token_grammar(compile_schema(schema), _tokenizer_of(engine))
+
+
+def engine_decode_value(engine: Engine, grammar: TokenGrammar) -> Constraint:
+    constraint = constraint_start(grammar, engine.previous_token())
+    while not constraint_complete(constraint):
+        token = engine.decode("greedy", constraint_allowed(constraint))
+        if token is None:
+            return constraint
+        constraint_advance(constraint, token)
+    engine.cancel()
+    return constraint
 
 
 def engine_cancel(engine: Engine) -> None:

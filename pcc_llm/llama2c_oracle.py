@@ -20,7 +20,9 @@ to binary32, in the order written here. With the ``SEQUENTIAL`` reduction
   ``a[t] * v[t]`` from 0.0 in position order;
 - the residual adds ``x[i] + y[i]``;
 - SwiGLU: ``v = v * (1.0 / (1.0 + math.exp(-v)))``, then ``v = v * g``;
-- greedy decoding takes the first index of the largest logit.
+- greedy decoding takes the first index of the largest logit, and
+  constrained decoding the first index of the largest logit among the
+  allowed tokens.
 
 The ``LANES`` reduction (E5) is the engine's: the sums of a matrix-vector
 row, of RMSNorm's squares and of the softmax's exponentials are split over
@@ -136,6 +138,17 @@ def argmax(logits) -> int:
     """The first index of the largest logit."""
     best = 0
     for index in range(1, len(logits)):
+        if logits[index] > logits[best]:
+            best = index
+    return best
+
+
+def argmax_allowed(logits, allowed) -> int:
+    """The first index of the largest logit among the indices in ``allowed``."""
+    if not allowed:
+        raise ValueError("no token is allowed")
+    best = min(allowed)
+    for index in sorted(allowed):
         if logits[index] > logits[best]:
             best = index
     return best

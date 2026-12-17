@@ -23,6 +23,13 @@ from the first position not in the cache, except that the last prompt
 token always runs. Their rows are the oracle's rows of a run from position
 0, from that position on. The counters after each step give the sequences,
 prompt tokens, reused tokens, returned tokens, positions run and refusals.
+
+Decoding with an allowed set returns the first largest logit among the
+allowed tokens, as the oracle's masked argmax does: for a set of three
+tokens, for every token but the unconstrained choice, for two tied tokens
+given in either order, and for a set whose largest logit is BOS's, which
+ends the sequence. An empty set and a set with a token outside the
+vocabulary are refused before the pending token runs.
 """
 
 from __future__ import annotations
@@ -43,6 +50,9 @@ BOS_PROMPT = [1, 63]
 # New text after a sequence, and a prompt that leaves PROMPT after two tokens.
 FOLLOW_UP = [9, 33]
 BRANCH = [1, 17, 50]
+# Three tokens that the unconstrained choice after PROMPT is not among.
+MASK = [7, 50, 91]
+EOS_TOKEN = 2
 
 
 ENGINE_PROGRAM = """\
@@ -126,6 +136,38 @@ def refusals(path: str) -> None:
         print("closed", exc)
 
 
+def masked(path: str, prompt: list[int], sets: list[list[int]]) -> None:
+    e = engine.engine_open(path, record_logits=True)
+    engine.engine_prefill(e, prompt, 4)
+    first = engine.engine_decode(e, "greedy", sets[0])
+    second = engine.engine_decode(e, "greedy", sets[1])
+    show(e)
+    try:
+        engine.engine_decode(e, "greedy", sets[3])
+    except ValueError as exc:
+        print("refused", exc)
+    try:
+        engine.engine_decode(e, "greedy", sets[4])
+    except ValueError as exc:
+        print("refused", exc)
+    show(e)
+    third = engine.engine_decode(e)
+    ended = engine.engine_decode(e, "greedy", sets[2])
+    print("masked", first, second, third, ended)
+    for row in e.rows:
+        print(row.hex())
+    show(e)
+    engine.engine_close(e)
+
+
+def tied(path: str, prompt: list[int], sets: list[list[int]]) -> None:
+    for allowed in sets:
+        e = engine.engine_open(path)
+        engine.engine_prefill(e, prompt, 1)
+        print("tied", engine.engine_decode(e, "greedy", allowed))
+        engine.engine_close(e)
+
+
 def main() -> None:
     run({unshared!r}, [{prompt!r}, {second!r}], [{budget}, {second_budget}])
     run({shared!r}, [{prompt!r}], [{shared_budget}])
@@ -133,6 +175,8 @@ def main() -> None:
     run({tie!r}, [{prompt!r}], [2])
     reuse({unshared!r}, {prompt!r}, {follow_up!r}, {branch!r})
     refusals({unshared!r})
+    masked({unshared!r}, {prompt!r}, {mask_sets!r})
+    tied({tie!r}, {prompt!r}, {tied_allowed!r})
 
 
 main()
@@ -301,10 +345,45 @@ def test_engine_logits_and_tokens_equal_the_oracle(tmp_path, run_on_metal):
     lines.append(tally.line())
     lines.append("closed the engine is closed")
 
+    # Allowed sets, chosen from the oracle's rows as the sequence goes on.
+    oracle = llama2c_oracle.Oracle.from_bytes(unshared, llama2c_oracle.LANES)
+    vocab = unshared_config.vocab_size
+    rows = [oracle.forward(token, pos) for pos, token in enumerate(PROMPT)]
+    first = llama2c_oracle.argmax_allowed(rows[-1], MASK)
+    assert llama2c_oracle.argmax(rows[-1]) not in MASK
+    rows.append(oracle.forward(first, len(PROMPT)))
+    free = llama2c_oracle.argmax(rows[-1])
+    others = [token for token in range(vocab) if token != free]
+    second = llama2c_oracle.argmax_allowed(rows[-1], others)
+    rows.append(oracle.forward(second, len(PROMPT) + 1))
+    third = llama2c_oracle.argmax(rows[-1])
+    rows.append(oracle.forward(third, len(PROMPT) + 2))
+    lowest = min(range(EOS_TOKEN + 1, vocab), key=lambda token: rows[-1][token])
+    assert rows[-1][llama2c.BOS] > rows[-1][lowest]
+    ending = [lowest, llama2c.BOS]
+    assert llama2c.BOS not in (first, second, third)
+    mask_sets = [MASK, others, ending, [], [5, vocab]]
+    tally = Tally()
+    tally.sequence(PROMPT, 0, [first, second], len(PROMPT) + 1)
+    lines.append(tally.line())
+    lines.append("refused no token is allowed")
+    lines.append(f"refused token {vocab} is outside the vocabulary of {vocab}")
+    lines.append(tally.line())
+    lines.append(f"masked {first} {second} {third} None")
+    lines.extend(struct.pack(f"<{len(row)}f", *row).hex() for row in rows)
+    tally.generated += 1
+    tally.positions += 2
+    lines.append(tally.line())
+    # Of two tied logits the lower id wins, in either order of the set.
+    lines.append(f"tied {tied_low}")
+    lines.append(f"tied {tied_low}")
+
+
     text = ENGINE_PROGRAM.format(
         unshared=str(unshared_path), shared=str(shared_path), prompt=PROMPT,
         second=SECOND_PROMPT, budget=budget, second_budget=second_budget,
         shared_budget=shared_budget, bos=str(bos_path), bos_prompt=BOS_PROMPT,
         bos_budget=bos_budget, tie=str(tie_path), follow_up=FOLLOW_UP, branch=BRANCH,
+        mask_sets=mask_sets, tied_allowed=[[tied_high, tied_low], [tied_low, tied_high]],
     )
     run_on_metal("engine_gate", text, "\n".join(lines))

@@ -11,6 +11,14 @@ equal the binary32 oracle (``llama2c_oracle``, ``LANES`` reduction) run here
 under CPython on the same file; the text ``engine_detokenize`` gives is the
 oracle tokens' text. The engine reports the checkpoint's window of 256 and refuses a budget
 that does not fit with the prompt.
+
+The same program then continues the story with a JSON value of ``SCHEMA``:
+its prompt is the first prompt and every generated token, so the engine runs
+only the last generated token before the value. Every value token is the
+oracle's masked choice among the tokens ``grammar`` allows, every logit row
+of the value equals the oracle's, and the text is a complete value that
+``json.loads`` reads and that conforms to ``SCHEMA``. The complete value
+ends the sequence: a later decode returns None.
 """
 
 from __future__ import annotations
@@ -19,16 +27,28 @@ import struct
 
 import pytest
 
-from pcc_llm import llama2c, llama2c_oracle, llama2c_tokenizer
+import json
+
+from pcc_llm import grammar, llama2c, llama2c_oracle, llama2c_tokenizer
 
 pytestmark = [pytest.mark.metal, pytest.mark.xdist_group(name="metal")]
 
 PROMPT = "Once upon a time"
 BUDGET = 20
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "name": {"type": "string", "maxLength": 12},
+        "age": {"type": "integer", "minimum": 1, "maximum": 9},
+        "happy": {"type": "boolean"},
+    },
+    "required": ["name", "age", "happy"],
+}
+VALUE_BUDGET = 96
 
 
 PROGRAM = """\
-from pcc_llm import engine
+from pcc_llm import engine, grammar
 
 
 def main() -> None:
@@ -58,6 +78,18 @@ def main() -> None:
         for row in e.rows:
             out.write(row)
     print("rows", len(e.rows))
+    schema = {schema!r}
+    value_grammar = engine.engine_grammar(e, schema)
+    engine.engine_prefill(e, prompt + produced, {value_budget})
+    value = engine.engine_decode_value(e, value_grammar)
+    print("value", " ".join([str(t) for t in value.tokens]), grammar.constraint_complete(value))
+    print("json", value.text.decode("utf-8"))
+    print("after", engine.engine_decode(e))
+    with open({value_rows!r}, "wb") as out:
+        for row in e.rows:
+            out.write(row)
+    c = engine.engine_counters(e)
+    print("counters", c.prefills, c.prompt_tokens, c.reused_tokens, c.generated_tokens, c.positions)
     engine.engine_close(e)
 
 
@@ -94,16 +126,51 @@ def test_stories15m_tokens_and_logits_equal_the_oracle(tmp_path, run_on_metal, m
         "text " + text.decode("utf-8", "replace"),
         f"rows {len(rows)}",
     ]
+    # The value continues the story. The oracle's cache holds every position
+    # run so far; the engine's holds the same ones and runs from position 24.
+    value_grammar = grammar.token_grammar(grammar.compile_schema(SCHEMA), tokenizer)
+    constraint = grammar.constraint_start(value_grammar, produced[-1])
+    position = len(prompt) + BUDGET - 1
+    logits = oracle.forward(produced[-1], position)
+    value_rows = [logits]
+    while True:
+        token = llama2c_oracle.argmax_allowed(logits, grammar.constraint_allowed(constraint))
+        grammar.constraint_advance(constraint, token)
+        if grammar.constraint_complete(constraint):
+            break
+        assert len(constraint.tokens) < VALUE_BUDGET
+        position += 1
+        logits = oracle.forward(token, position)
+        value_rows.append(logits)
+    value = json.loads(constraint.text)
+    assert list(value) == ["name", "age", "happy"]
+    assert isinstance(value["name"], str) and len(value["name"]) <= 12
+    assert type(value["age"]) is int and 1 <= value["age"] <= 9
+    assert isinstance(value["happy"], bool)
+    count = len(constraint.tokens)
+    assert len(value_rows) == count
+    lines.append("value " + " ".join(str(token) for token in constraint.tokens) + " True")
+    lines.append("json " + constraint.text.decode("utf-8"))
+    # A complete value ended the sequence.
+    lines.append("after None")
+    lines.append(
+        f"counters 2 {len(prompt) * 2 + BUDGET} {len(prompt) + BUDGET - 1} "
+        f"{BUDGET + count} {len(rows) + count}"
+    )
     rows_path = tmp_path / "rows.bin"
+    value_path = tmp_path / "value.bin"
     source = PROGRAM.format(
         model=str(model), tokenizer=str(tokenizer_path), prompt=PROMPT,
-        budget=BUDGET, rows=str(rows_path),
+        budget=BUDGET, rows=str(rows_path), schema=SCHEMA, value_budget=VALUE_BUDGET,
+        value_rows=str(value_path),
     )
     run_on_metal("stories15m", source, "\n".join(lines))
-    written = rows_path.read_bytes()
     width = config.vocab_size * 4
-    assert len(written) == len(rows) * width
-    for position, row in enumerate(rows):
-        expected = struct.pack(f"<{len(row)}f", *row)
-        assert written[position * width:(position + 1) * width] == expected, position
+    for path, expected_rows in ((rows_path, rows), (value_path, value_rows)):
+        written = path.read_bytes()
+        assert len(written) == len(expected_rows) * width
+        for position, row in enumerate(expected_rows):
+            expected = struct.pack(f"<{len(row)}f", *row)
+            assert written[position * width:(position + 1) * width] == expected, (path, position)
     print(f"stories15M: {text.decode('utf-8', 'replace')!r}")
+    print(f"stories15M value: {constraint.text.decode('utf-8')}")

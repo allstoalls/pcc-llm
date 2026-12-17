@@ -12,6 +12,24 @@ runs only its new tokens, and the logits equal those of a run from the first
 position. `engine_counters` reports the sequences, prompt tokens, reused
 tokens, generated tokens, device positions and refusals of an engine.
 
+Decoding can be limited to a set of allowed tokens. `engine_grammar` compiles
+a JSON schema for the engine's tokenizer, and `engine_decode_value` decodes
+one value that the schema accepts and then ends the sequence. The supported
+subset is listed in `pcc_llm/grammar.py`:
+
+- objects whose properties are all required and appear in order;
+- arrays;
+- strings with an optional `maxLength`;
+- integers with an optional range;
+- booleans;
+- string enums.
+
+A schema outside the subset raises `ValueError`.
+
+The plan for later engine work is the
+[engine plan](https://github.com/allstoalls/pcc/blob/main/docs/design/pcc-local-model-architecture.md#engine-plan-bounded-model-calls)
+in PCC's local-model design.
+
 PCC owns the GPU compiler, device runtime, tensor storage and resource lifetime.
 This package owns the model kernels, checkpoint layout, tokenizer, inference
 state and numerical reference. The CPython reference is a test oracle. There
@@ -72,8 +90,10 @@ uses the in-process API. No HTTP server or GUI is required.
 Use the same `PYTHONPATH` as above. The default host checks install the source
 package into a temporary PCC site, resolve an external consumer, lower all
 seven kernels to Metal source and compare the reference implementation
-against independent calculations. The second command checks the real
-tokenizer. The last two commands require actual device execution.
+against independent calculations. The schema automaton is checked against
+`json.loads` and an independent schema check. The second command checks the
+real tokenizer and random walks over its allowed tokens. The last two commands
+require actual device execution.
 
 ```sh
 uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -v tests/local_model
@@ -85,9 +105,13 @@ uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -v -m 
 The Metal tests compile with host pcc0 and the self backend. They inspect
 declared Mach-O dependencies, execute the program and compare every token
 and every logit byte with the binary32 `LANES` oracle. The synthetic model
-needs no download. The stories15M test requires both pinned files and checks
-20 generated tokens and 24 logit rows. A missing requested prerequisite fails
-the test. Native pcc1 and Harness integration have separate acceptance criteria.
+needs no download. Its test also checks decoding with allowed tokens.
+
+The stories15M test requires both pinned files and checks 20 generated tokens
+and 24 logit rows. It then continues the story with a JSON value of a schema:
+the value tokens must be the oracle's masked choices, and every value row is
+compared. A missing requested prerequisite fails the test. Native pcc1 and
+Harness integration have separate acceptance criteria.
 
 ## Origin
 

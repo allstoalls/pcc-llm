@@ -21,6 +21,7 @@ def test_program_closure_uses_installed_package(tmp_path, monkeypatch, package_s
     } == {
         "pcc_llm": package / "__init__.py",
         "pcc_llm.engine": package / "engine.py",
+        "pcc_llm.grammar": package / "grammar.py",
         "pcc_llm.llama2c": package / "llama2c.py",
         "pcc_llm.llama2c_tokenizer": package / "llama2c_tokenizer.py",
     }
