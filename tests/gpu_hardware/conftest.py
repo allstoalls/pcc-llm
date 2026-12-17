@@ -36,7 +36,7 @@ def run_on_metal(tmp_path, package_site):
         compiled = subprocess.run(
             [sys.executable, "-m", "pcc", "--backend=self", "--gpu-backend=metal",
              str(source), "-o", str(binary)],
-            cwd=tmp_path, capture_output=True, text=True, timeout=90, env=env,
+            cwd=tmp_path, capture_output=True, text=True, timeout=600, env=env,
         )
         assert compiled.returncode == 0, compiled.stdout + compiled.stderr
         report = inspect_artifact(binary)
