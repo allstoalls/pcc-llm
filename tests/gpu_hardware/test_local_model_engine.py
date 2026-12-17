@@ -30,15 +30,24 @@ tokens, for every token but the unconstrained choice, for two tied tokens
 given in either order, and for a set whose largest logit is BOS's, which
 ends the sequence. An empty set and a set with a token outside the
 vocabulary are refused before the pending token runs.
+
+The engine's identity is the SHA-256 of the checkpoint, no tokenizer and the
+engine revision. ``engine_run`` records a call as a trace whose text equals
+the one CPython's ``trace`` module writes for the oracle's tokens.
+Replaying the parsed text on the same engine returns the same trace and
+takes the prompt from the cache. A trace replayed on a checkpoint that
+differs in one row, or with another engine revision, is refused before
+anything runs.
 """
 
 from __future__ import annotations
 
+import hashlib
 import struct
 
 import pytest
 
-from pcc_llm import llama2c, llama2c_oracle
+from pcc_llm import llama2c, llama2c_oracle, trace
 
 pytestmark = [pytest.mark.metal, pytest.mark.xdist_group(name="metal")]
 
@@ -53,10 +62,12 @@ BRANCH = [1, 17, 50]
 # Three tokens that the unconstrained choice after PROMPT is not among.
 MASK = [7, 50, 91]
 EOS_TOKEN = 2
+TRACE_BUDGET = 5
+ENGINE_REVISION = "pcc-llm-engine-1"
 
 
 ENGINE_PROGRAM = """\
-from pcc_llm import engine
+from pcc_llm import engine, trace
 
 
 def generate(e, prompt: list[int], max_tokens: int) -> list[int]:
@@ -168,6 +179,33 @@ def tied(path: str, prompt: list[int], sets: list[list[int]]) -> None:
         engine.engine_close(e)
 
 
+def traces(path: str, other: str, prompt: list[int], max_tokens: int) -> None:
+    e = engine.engine_open(path)
+    i = engine.engine_identity(e)
+    print("identity", i.model, i.tokenizer, i.engine)
+    recorded = engine.engine_run(e, prompt, max_tokens)
+    text = trace.trace_text(recorded)
+    print(text)
+    print("id", trace.trace_id(recorded))
+    replayed = engine.engine_replay(e, trace.trace_parse(text))
+    print("replayed", trace.trace_id(replayed))
+    show(e)
+    o = engine.engine_open(other)
+    try:
+        engine.engine_replay(o, recorded)
+    except trace.IdentityMismatch as exc:
+        print("refused", exc.field, exc.recorded, exc.actual)
+    show(o)
+    renamed = trace.trace_parse(text.replace(engine.ENGINE_REVISION, "pcc-llm-engine-0"))
+    try:
+        engine.engine_replay(e, renamed)
+    except trace.IdentityMismatch as exc:
+        print("refused", exc.field, exc.recorded, exc.actual)
+    show(e)
+    engine.engine_close(o)
+    engine.engine_close(e)
+
+
 def main() -> None:
     run({unshared!r}, [{prompt!r}, {second!r}], [{budget}, {second_budget}])
     run({shared!r}, [{prompt!r}], [{shared_budget}])
@@ -177,6 +215,7 @@ def main() -> None:
     refusals({unshared!r})
     masked({unshared!r}, {prompt!r}, {mask_sets!r})
     tied({tie!r}, {prompt!r}, {tied_allowed!r})
+    traces({unshared!r}, {tie!r}, {prompt!r}, {trace_budget})
 
 
 main()
@@ -378,6 +417,29 @@ def test_engine_logits_and_tokens_equal_the_oracle(tmp_path, run_on_metal):
     lines.append(f"tied {tied_low}")
     lines.append(f"tied {tied_low}")
 
+    # A recorded call, its replay, and two refused replays.
+    unshared_digest = hashlib.sha256(unshared).hexdigest()
+    tie_digest = hashlib.sha256(tie).hexdigest()
+    assert unshared_digest != tie_digest
+    lines.append(f"identity {unshared_digest} None {ENGINE_REVISION}")
+    tally = Tally()
+    returned = _generation_lines(unshared, PROMPT, TRACE_BUDGET, 0, tally)[0][0].split()[1:]
+    expected = trace.Trace(
+        trace.Identity(unshared_digest, None, ENGINE_REVISION), "greedy", PROMPT,
+        TRACE_BUDGET, None, [int(token) for token in returned],
+    )
+    assert len(expected.tokens) == TRACE_BUDGET
+    expected_id = trace.trace_id(expected)
+    lines.append(trace.trace_text(expected))
+    lines.append(f"id {expected_id}")
+    lines.append(f"replayed {expected_id}")
+    _generation_lines(unshared, PROMPT, TRACE_BUDGET, len(PROMPT) - 1, tally)
+    lines.append(tally.line())
+    lines.append(f"refused model {unshared_digest} {tie_digest}")
+    lines.append("counters 0 0 0 0 0 0")
+    lines.append(f"refused engine pcc-llm-engine-0 {ENGINE_REVISION}")
+    lines.append(tally.line())
+
 
     text = ENGINE_PROGRAM.format(
         unshared=str(unshared_path), shared=str(shared_path), prompt=PROMPT,
@@ -385,5 +447,6 @@ def test_engine_logits_and_tokens_equal_the_oracle(tmp_path, run_on_metal):
         shared_budget=shared_budget, bos=str(bos_path), bos_prompt=BOS_PROMPT,
         bos_budget=bos_budget, tie=str(tie_path), follow_up=FOLLOW_UP, branch=BRANCH,
         mask_sets=mask_sets, tied_allowed=[[tied_high, tied_low], [tied_low, tied_high]],
+        trace_budget=TRACE_BUDGET,
     )
     run_on_metal("engine_gate", text, "\n".join(lines))

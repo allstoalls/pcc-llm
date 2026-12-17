@@ -19,6 +19,13 @@ oracle's masked choice among the tokens ``grammar`` allows, every logit row
 of the value equals the oracle's, and the text is a complete value that
 ``json.loads`` reads and that conforms to ``SCHEMA``. The complete value
 ends the sequence: a later decode returns None.
+
+The engine's identity is the pinned SHA-256 of both files and the engine
+revision. ``engine_run`` records the same value call as a trace whose text
+equals the one CPython's ``trace`` module writes for the oracle's tokens. A
+new engine replays the parsed text from an empty cache and returns the same
+trace. An engine opened without the tokenizer refuses the trace before it
+runs anything.
 """
 
 from __future__ import annotations
@@ -29,7 +36,7 @@ import pytest
 
 import json
 
-from pcc_llm import grammar, llama2c, llama2c_oracle, llama2c_tokenizer
+from pcc_llm import grammar, llama2c, llama2c_oracle, llama2c_tokenizer, trace
 
 pytestmark = [pytest.mark.metal, pytest.mark.xdist_group(name="metal")]
 
@@ -45,10 +52,21 @@ SCHEMA = {
     "required": ["name", "age", "happy"],
 }
 VALUE_BUDGET = 96
+ENGINE_REVISION = "pcc-llm-engine-1"
+# The value tokens of the oracle at each engine revision. A change that
+# changes them needs a new revision; the old trace no longer replays.
+REVISION_VALUES = {
+    ENGINE_REVISION: [
+        29871, 29912, 29908, 29876, 420, 29908, 29871, 6160, 29933, 5658, 372, 29915,
+        29879, 29908, 29871, 29892, 376, 29874, 29887, 29872, 29908, 29871, 29901,
+        29871, 29906, 29892, 29871, 29908, 2350, 29886, 29886, 29891, 29908, 29871,
+        29901, 29871, 509, 29884, 29872, 29871, 128,
+    ],
+}
 
 
 PROGRAM = """\
-from pcc_llm import engine, grammar
+from pcc_llm import engine, grammar, trace
 
 
 def main() -> None:
@@ -90,7 +108,27 @@ def main() -> None:
             out.write(row)
     c = engine.engine_counters(e)
     print("counters", c.prefills, c.prompt_tokens, c.reused_tokens, c.generated_tokens, c.positions)
+    i = engine.engine_identity(e)
+    print("identity", i.model, i.tokenizer, i.engine)
+    recorded = engine.engine_run(e, prompt + produced, {value_budget}, schema)
+    text = trace.trace_text(recorded)
+    print(text)
+    print("id", trace.trace_id(recorded))
     engine.engine_close(e)
+    fresh = engine.engine_open({model!r}, tokenizer_path={tokenizer!r})
+    replayed = engine.engine_replay(fresh, trace.trace_parse(text))
+    print("replayed", trace.trace_id(replayed))
+    c = engine.engine_counters(fresh)
+    print("counters", c.prefills, c.prompt_tokens, c.reused_tokens, c.generated_tokens, c.positions)
+    engine.engine_close(fresh)
+    bare = engine.engine_open({model!r})
+    try:
+        engine.engine_replay(bare, recorded)
+    except trace.IdentityMismatch as exc:
+        print("refused", exc.field, exc.recorded, exc.actual)
+    c = engine.engine_counters(bare)
+    print("counters", c.prefills, c.prompt_tokens, c.reused_tokens, c.generated_tokens, c.positions)
+    engine.engine_close(bare)
 
 
 main()
@@ -142,6 +180,7 @@ def test_stories15m_tokens_and_logits_equal_the_oracle(tmp_path, run_on_metal, m
         position += 1
         logits = oracle.forward(token, position)
         value_rows.append(logits)
+    assert constraint.tokens == REVISION_VALUES[ENGINE_REVISION]
     value = json.loads(constraint.text)
     assert list(value) == ["name", "age", "happy"]
     assert isinstance(value["name"], str) and len(value["name"]) <= 12
@@ -157,6 +196,24 @@ def test_stories15m_tokens_and_logits_equal_the_oracle(tmp_path, run_on_metal, m
         f"counters 2 {len(prompt) * 2 + BUDGET} {len(prompt) + BUDGET - 1} "
         f"{BUDGET + count} {len(rows) + count}"
     )
+    # The trace of the same call, written by CPython's json.
+    from scripts.llama2c_models import FILES
+
+    model_digest = FILES["stories15M.bin"]["sha256"]
+    tokenizer_digest = FILES["tokenizer.bin"]["sha256"]
+    lines.append(f"identity {model_digest} {tokenizer_digest} {ENGINE_REVISION}")
+    expected = trace.Trace(
+        trace.Identity(model_digest, tokenizer_digest, ENGINE_REVISION), "greedy",
+        prompt + produced, VALUE_BUDGET, SCHEMA, list(constraint.tokens),
+    )
+    expected_id = trace.trace_id(expected)
+    lines.append(trace.trace_text(expected))
+    lines.append(f"id {expected_id}")
+    lines.append(f"replayed {expected_id}")
+    value_prompt = len(prompt) + BUDGET
+    lines.append(f"counters 1 {value_prompt} 0 {count} {value_prompt + count - 1}")
+    lines.append(f"refused tokenizer {tokenizer_digest} None")
+    lines.append("counters 0 0 0 0 0")
     rows_path = tmp_path / "rows.bin"
     value_path = tmp_path / "value.bin"
     source = PROGRAM.format(

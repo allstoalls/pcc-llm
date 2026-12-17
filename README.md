@@ -26,6 +26,17 @@ subset is listed in `pcc_llm/grammar.py`:
 
 A schema outside the subset raises `ValueError`.
 
+Every call can be replayed. `engine_identity` reports the SHA-256 of the
+checkpoint and tokenizer files and the engine revision, which changes
+whenever a returned token could change. `engine_run` runs one greedy call,
+optionally constrained by a schema, and returns a trace with the identity,
+prompt, output budget, schema and returned tokens. `pcc_llm/trace.py` writes
+a trace as one canonical line of JSON, and the trace id is the SHA-256 of
+that line. `engine_replay` runs a trace again and returns the new trace. On
+an engine with the same identity, the new trace equals the recorded one. An
+engine with another identity raises `IdentityMismatch` before running
+anything.
+
 The plan for later engine work is the
 [engine plan](https://github.com/allstoalls/pcc/blob/main/docs/design/pcc-local-model-architecture.md#engine-plan-bounded-model-calls)
 in PCC's local-model design.
@@ -91,7 +102,8 @@ Use the same `PYTHONPATH` as above. The default host checks install the source
 package into a temporary PCC site, resolve an external consumer, lower all
 seven kernels to Metal source and compare the reference implementation
 against independent calculations. The schema automaton is checked against
-`json.loads` and an independent schema check. The second command checks the
+`json.loads` and an independent schema check, and the trace text against a
+line written by hand. The second command checks the
 real tokenizer and random walks over its allowed tokens. The last two commands
 require actual device execution.
 
@@ -105,12 +117,15 @@ uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -v -m 
 The Metal tests compile with host pcc0 and the self backend. They inspect
 declared Mach-O dependencies, execute the program and compare every token
 and every logit byte with the binary32 `LANES` oracle. The synthetic model
-needs no download. Its test also checks decoding with allowed tokens.
+needs no download. Its test also checks decoding with allowed tokens, a
+trace and its replay, and refused replays.
 
 The stories15M test requires both pinned files and checks 20 generated tokens
 and 24 logit rows. It then continues the story with a JSON value of a schema:
 the value tokens must be the oracle's masked choices, and every value row is
-compared. A missing requested prerequisite fails the test. Native pcc1 and
+compared. The same call is then recorded as a trace, and a new engine
+replays it from an empty cache. A missing requested prerequisite fails the
+test. Native pcc1 and
 Harness integration have separate acceptance criteria.
 
 ## Origin

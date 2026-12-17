@@ -59,6 +59,18 @@ The interface is L3's (PCC's docs/design/pcc-local-model-architecture.md):
   value is complete, it ends the sequence as ``engine_cancel`` does, so the
   value's last token is never run. If the sequence ends first, the value is
   incomplete: ``grammar.constraint_complete`` tells which.
+- ``engine_identity(engine)`` reports the engine's ``trace.Identity``: the
+  SHA-256 of the checkpoint and of the tokenizer file (None without one),
+  computed when the engine is opened, and ``ENGINE_REVISION``.
+- ``engine_run(engine, prompt, max_tokens, schema=None)`` runs one greedy
+  call and returns its ``trace.Trace``. It prefills ``prompt`` and decodes
+  until the sequence ends, or, with ``schema``, decodes one value as
+  ``engine_decode_value`` does. A schema outside the grammar's subset raises
+  ``ValueError`` before anything runs. The call ends its sequence.
+- ``engine_replay(engine, trace)`` runs a trace's call again and returns the
+  new trace. A trace of another identity raises ``trace.IdentityMismatch``
+  before anything runs. On an engine of the same identity, the replay returns
+  the recorded tokens, whatever the cache holds.
 - ``engine_cancel(engine)`` ends the current sequence; the engine stays open.
 - ``engine_counters(engine)`` reports what the engine has done since it was
   opened: sequences started, their prompt tokens, how many of those were
@@ -96,8 +108,19 @@ from pcc_llm.llama2c_tokenizer import (
     encode_text,
     load_tokenizer,
 )
+from pcc_llm.trace import (
+    Identity,
+    Trace,
+    file_sha256,
+    identity_check,
+    schema_copy,
+)
 
 ENGINE_OWNER = "pcc-inprocess"
+# The revision of everything that decides a returned token besides the model
+# and tokenizer files: the arithmetic, the decoding rules and the grammar. A
+# change that can change a returned token takes the next number.
+ENGINE_REVISION = "pcc-llm-engine-1"
 
 
 class ContextExceeded(ValueError):
@@ -343,8 +366,11 @@ class Engine:
             header = f.read(llama2c.HEADER_BYTES)
         config = llama2c.parse_header(header)
         self._tokenizer: Optional[Tokenizer] = None
+        tokenizer_digest: Optional[str] = None
         if tokenizer_path is not None:
             self._tokenizer = load_tokenizer(tokenizer_path, config.vocab_size)
+            tokenizer_digest = file_sha256(tokenizer_path)
+        self._identity = Identity(file_sha256(model_path), tokenizer_digest, ENGINE_REVISION)
         mapping = gpu.map_file(model_path)
         size = llama2c.checkpoint_bytes(config)
         if len(mapping) < size:
@@ -433,6 +459,10 @@ class Engine:
     def limits(self) -> Limits:
         self._check_open()
         return Limits(self.config.seq_len, self.config.seq_len - 1, 1)
+
+    def identity(self) -> Identity:
+        self._check_open()
+        return self._identity
 
     def prefill(self, tokens: list[int], max_tokens: int) -> None:
         self._check_open()
@@ -649,6 +679,39 @@ def engine_decode_value(engine: Engine, grammar: TokenGrammar) -> Constraint:
         constraint_advance(constraint, token)
     engine.cancel()
     return constraint
+
+
+def engine_identity(engine: Engine) -> Identity:
+    return engine.identity()
+
+
+def engine_run(
+    engine: Engine, prompt: list[int], max_tokens: int, schema=None,
+) -> Trace:
+    identity = engine.identity()
+    recorded = schema_copy(schema)
+    grammar: Optional[TokenGrammar] = None
+    if recorded is not None:
+        grammar = engine_grammar(engine, recorded)
+    engine.prefill(prompt, max_tokens)
+    tokens: list[int] = []
+    if grammar is None:
+        token = engine.decode("greedy", None)
+        while token is not None:
+            tokens.append(token)
+            token = engine.decode("greedy", None)
+    else:
+        constraint = engine_decode_value(engine, grammar)
+        for token in constraint.tokens:
+            tokens.append(token)
+    return Trace(identity, "greedy", list(prompt), max_tokens, recorded, tokens)
+
+
+def engine_replay(engine: Engine, trace: Trace) -> Trace:
+    identity_check(trace.identity, engine.identity())
+    if trace.sampling != "greedy":
+        raise ValueError(f"sampling {trace.sampling!r} is not supported; use 'greedy'")
+    return engine_run(engine, trace.prompt, trace.max_tokens, trace.schema)
 
 
 def engine_cancel(engine: Engine) -> None:
