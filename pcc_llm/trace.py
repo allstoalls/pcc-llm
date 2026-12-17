@@ -24,6 +24,10 @@ have equal ids, and the id names the call.
 identities differ. The exception names the first field that differs and both
 values.
 
+``identity_fingerprint(identity)`` is the SHA-256 of the identity's three
+fields as a JSON list. It names an identity in one string, as OpenAI's
+``system_fingerprint`` does.
+
 ``file_sha256(path)`` is the SHA-256 of a file, read in chunks.
 """
 
@@ -88,6 +92,11 @@ def file_sha256(path: str, chunk: int = CHUNK_BYTES) -> str:
                 break
             digest.update(data)
     return digest.hexdigest()
+
+
+def identity_fingerprint(identity: Identity) -> str:
+    text = json.dumps([identity.model, identity.tokenizer, identity.engine], separators=(",", ":"))
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
 
 
 def identity_check(recorded: Identity, actual: Identity) -> None:

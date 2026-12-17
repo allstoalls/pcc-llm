@@ -37,6 +37,16 @@ an engine with the same identity, the new trace equals the recorded one. An
 engine with another identity raises `IdentityMismatch` before running
 anything.
 
+`pcc_llm/chat.py` holds the OpenAI-compatible chat completions protocol that
+an engine process serves, without the HTTP server. It covers the
+`/v1/models` body, with the window, output budget and identity, and the
+request checks. A field or value that the engine cannot honor is refused,
+never ignored. It also writes the streamed server-sent events, sending text
+once its UTF-8 is complete, and the error bodies; a prompt and budget that do
+not fit the window are `context_length_exceeded`. `pcc_llm/chat_engine.py`
+runs a request on an engine: it refuses before sending anything, streams
+token by token and stops when the caller cancels.
+
 The plan for later engine work is the
 [engine plan](https://github.com/allstoalls/pcc/blob/main/docs/design/pcc-local-model-architecture.md#engine-plan)
 in PCC's local-model design.
@@ -119,6 +129,11 @@ declared Mach-O dependencies, execute the program and compare every token
 and every logit byte with the binary32 `LANES` oracle. The synthetic model
 needs no download. Its test also checks decoding with allowed tokens, a
 trace and its replay, and refused replays.
+
+The chat test answers six requests on stories15M. A streamed answer equals
+the oracle's tokens byte for byte. A cancelled answer stops after two tokens.
+An agent request and a message that fill the window are refused by the
+engine, and sampling other than greedy is refused before the engine is asked.
 
 The stories15M test requires both pinned files and checks 20 generated tokens
 and 24 logit rows. It then continues the story with a JSON value of a schema:
