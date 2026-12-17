@@ -4,7 +4,13 @@ A local inference engine for llama2.c checkpoints, compiled by PCC for Metal on
 Apple silicon. The engine maps weights read-only, keeps the KV cache and
 activations on the device, and reads back logits for greedy decoding. It
 supports one sequence at a time. It rejects a prompt and output budget that
-exceed the checkpoint's context window.
+exceed the checkpoint's context window. The refusal runs nothing.
+
+A new prompt runs only the positions whose keys and values the cache does not
+already hold. A conversation turn that resends the earlier turns therefore
+runs only its new tokens, and the logits equal those of a run from the first
+position. `engine_counters` reports the sequences, prompt tokens, reused
+tokens, generated tokens, device positions and refusals of an engine.
 
 PCC owns the GPU compiler, device runtime, tensor storage and resource lifetime.
 This package owns the model kernels, checkpoint layout, tokenizer, inference

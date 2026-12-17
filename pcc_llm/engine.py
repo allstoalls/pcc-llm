@@ -34,18 +34,31 @@ The interface is L3's (PCC's docs/design/pcc-local-model-architecture.md):
 - ``engine_prefill(engine, tokens, max_tokens)`` starts a sequence and runs
   the prompt. A prompt whose tokens and output budget exceed the window
   raises ``ContextExceeded`` before anything runs; the prompt is never
-  truncated.
+  truncated, and the refusal leaves the engine as it was.
+  The prompt runs from its first position whose key and value are not
+  already in the cache: the cache keeps every position an earlier sequence
+  ran, through a cancel or a refusal, until a later sequence runs a
+  different token at that position. The key and value of a position depend
+  only on the tokens up to it, so a prompt that extends an earlier sequence
+  or shares its beginning runs only its new positions, and every logit is
+  the one a run from position 0 gives. The last prompt token always runs:
+  its logits choose the first token.
 - ``engine_decode(engine, sampling="greedy")`` returns the next token, the
   first index of the largest logit, or None at the end: when that token is
   BOS, when ``max_tokens`` tokens have been returned, or after
   ``engine_cancel``. A returned token is run at the next call, so the last
   one is never run, as in llama2.c's generation.
 - ``engine_cancel(engine)`` ends the current sequence; the engine stays open.
+- ``engine_counters(engine)`` reports what the engine has done since it was
+  opened: sequences started, their prompt tokens, how many of those were
+  taken from the cache, tokens returned, positions run on the device and
+  prompts refused with ``ContextExceeded``.
 - ``engine_close(engine)`` releases the device tensors and the mapping. A
   later call other than ``engine_close`` raises ``ValueError``.
 
-With ``record_logits``, the engine keeps the logits of every position it ran
-in ``engine.rows``, as the little-endian binary32 bytes the device wrote.
+With ``record_logits``, the engine keeps the logits of every position the
+current sequence ran in ``engine.rows``, as the little-endian binary32 bytes
+the device wrote. Positions taken from the cache have no row.
 """
 
 from __future__ import annotations
@@ -91,6 +104,28 @@ class Limits:
         self.context_window = context_window
         self.output_budget = output_budget
         self.slots = slots
+
+
+class Counters:
+    """What an engine has done since it was opened.
+
+    ``prefills`` counts the sequences ``engine_prefill`` started and
+    ``prompt_tokens`` their prompt tokens, of which ``reused_tokens`` were
+    taken from the cache. ``generated_tokens`` counts the tokens
+    ``engine_decode`` returned. ``positions`` counts the positions run on the
+    device. ``context_refusals`` counts the prompts refused with
+    ``ContextExceeded``."""
+
+    def __init__(
+        self, prefills: int, prompt_tokens: int, reused_tokens: int,
+        generated_tokens: int, positions: int, context_refusals: int,
+    ) -> None:
+        self.prefills = prefills
+        self.prompt_tokens = prompt_tokens
+        self.reused_tokens = reused_tokens
+        self.generated_tokens = generated_tokens
+        self.positions = positions
+        self.context_refusals = context_refusals
 
 
 @gpu.kernel
@@ -245,6 +280,14 @@ def _swiglu(hb: gpu.ptr_f32, hb2: gpu.ptr_f32):
     hb[i] = value * hb2[i]
 
 
+def _shared_prefix(cached: list[int], tokens: list[int], limit: int) -> int:
+    """How many of the first ``limit`` tokens equal ``cached`` position by position."""
+    count = 0
+    while count < limit and count < len(cached) and cached[count] == tokens[count]:
+        count = count + 1
+    return count
+
+
 def _argmax(data: bytes, count: int) -> int:
     """The first index of the largest of ``count`` binary32 values."""
     best = 0
@@ -325,6 +368,14 @@ class Engine:
         self._last: Optional[bytes] = None
         self._pending = -1
         self._remaining = 0
+        # The token of every position whose key and value are in the cache.
+        self._cached: list[int] = []
+        self._prefills = 0
+        self._prompt_tokens = 0
+        self._reused_tokens = 0
+        self._generated_tokens = 0
+        self._positions = 0
+        self._context_refusals = 0
 
     def _weights(self, offsets: dict[str, int], name: str, first: int, count: int):
         tensor = self._mapping.tensor(gpu.f32, offsets[name] + first * 4, count)
@@ -363,13 +414,19 @@ class Engine:
                     f"token {token} is outside the vocabulary of {c.vocab_size}"
                 )
         if len(tokens) + max_tokens > c.seq_len:
+            self._context_refusals = self._context_refusals + 1
             raise ContextExceeded(len(tokens), max_tokens, c.seq_len)
+        reused = _shared_prefix(self._cached, tokens, len(tokens) - 1)
+        self._cached = self._cached[:reused]
         self.rows = []
-        self._pos = 0
+        self._pos = reused
         self._last = None
         self._pending = -1
         self._remaining = max_tokens
-        for token in tokens:
+        self._prefills = self._prefills + 1
+        self._prompt_tokens = self._prompt_tokens + len(tokens)
+        self._reused_tokens = self._reused_tokens + reused
+        for token in tokens[reused:]:
             self._run(token)
 
     def decode(self, sampling: str) -> Optional[int]:
@@ -391,12 +448,20 @@ class Engine:
             return None
         self._pending = token
         self._remaining = self._remaining - 1
+        self._generated_tokens = self._generated_tokens + 1
         return token
 
     def cancel(self) -> None:
         self._check_open()
         self._remaining = 0
         self._pending = -1
+
+    def counters(self) -> Counters:
+        self._check_open()
+        return Counters(
+            self._prefills, self._prompt_tokens, self._reused_tokens,
+            self._generated_tokens, self._positions, self._context_refusals,
+        )
 
     def close(self) -> None:
         if not self._open:
@@ -409,6 +474,8 @@ class Engine:
 
     def _run(self, token: int) -> None:
         logits = self._forward(token, self._pos)
+        self._cached.append(token)
+        self._positions = self._positions + 1
         self._pos = self._pos + 1
         self._last = logits
         if self.record_logits:
@@ -515,6 +582,10 @@ def engine_decode(engine: Engine, sampling: str = "greedy") -> Optional[int]:
 
 def engine_cancel(engine: Engine) -> None:
     engine.cancel()
+
+
+def engine_counters(engine: Engine) -> Counters:
+    return engine.counters()
 
 
 def engine_close(engine: Engine) -> None:
