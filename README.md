@@ -442,21 +442,31 @@ one sequence. Set `--batch-size` from 1 to 64. Each projection reuses a
 decoded weight across up to four positions. For aligned Q2_0, Q2_K,
 Q3_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S projections, each lane
 unpacks eight adjacent coefficients at a time. Other shapes and formats
-keep the scalar Metal decoder. Each 32-lane SIMD group reduces one
-output row in float32. Projections with a multiple of four rows pack
-four SIMD groups into a threadgroup. Other row counts use one, including
-small odd-sized vocabulary heads. Normalization and attention use one
-group per position and row or head. Attention sees only positions
+keep the scalar Metal decoder. During single-position decoding the
+eight-coefficient path reuses an input tile for two adjacent rows when
+the row count is divisible by eight. Each SIMD group has 32 lanes.
+The two rows have independent float32 accumulators in the original lane order.
+Multi-position projections and odd-sized vocabulary heads keep one row
+per SIMD group. Attention keeps each lane's query in registers and reads
+the key and value for each visible position together. It sees only positions
 up to the current query. A local ring retains up to the window length plus
 the batch size minus one, capped by the context. This protects old keys
 during a wrap even if the batch exceeds the window.
 
+Paired Q8_0 key and value projections share the input activation. The
+key still goes through head normalization and optional rotation. The
+value goes directly into its cache slot. One fused pass applies the
+post-branch RMS norm, adds the residual and prepares the next sublayer's
+normalized input when both norm weights are float32. These fusions use
+two file offsets in an existing mapping window. Separate passes handle
+other formats or a span larger than the existing overlap.
+
 The attention output gate and SwiGLU consume prior results in place. A
 large vocabulary uses a striped maximum followed by a reduction of the
-winners. Equal logits select the smallest token ID. The last position of
-a 52-layer Muse prompt takes 786 dispatches in seven command buffers,
-including the output head. A chunk without the head uses 782 dispatches.
-These are plan counts, independent of the weight values.
+winners. Equal logits select the smallest token ID. In the pinned 52-layer
+pack, 103 norm pairs and 52 key/value pairs reduce each decode step from
+786 dispatches in seven command buffers to 631 in five. A prefill chunk
+without the output head uses 627 dispatches.
 
 ```sh
 python -m examples.packed_model model.gguf --context 4096 --batch-size 8 --kv-dtype f16
@@ -560,16 +570,24 @@ python -m scripts.verify_muse_sequence "$model" muse.bin --last-target 1289 --at
 
 On the same M2 Max, both revisions ran the same fixed prompt with PCC
 `65eb6c959`, context 512, batch size 16, float32 KV and greedy decoding.
-Each process warmed up once. The order was baseline, specialized,
-specialized, baseline with 2, 2, 3 and 3 timed trials. Rates use the
-median duration per phase across five trials per revision. The first
-choice and all 20 following choices matched across trials. All 100
-full-vocabulary digests on the separate passage above also matched.
+Each process warmed up once. The order was baseline, fused, fused,
+baseline with 2, 2, 3 and 3 timed trials. Rates use the median duration
+per phase across five trials per revision. The first choice and all 20
+following choices matched across trials. All 100 full-vocabulary digests
+on the separate passage above also matched.
 
-| Version | Prefill (tokens/s) | Decode (tokens/s) | Peak observed Metal (GiB) | Driver peak RSS (MiB) |
-| --- | ---: | ---: | ---: | ---: |
-| [4571336](https://github.com/allstoalls/pcc-llm/commit/457133662ee69783bd562b0f8b8cd960ccc06535) | 13.66 | 3.16 | 11.0491 | 18.36 |
-| Specialized projections | 18.92 | 6.26 | 11.0494 | 19.39 |
+| Version | Prefill (tokens/s) | Decode (tokens/s) | Effective projection GB/s | Peak observed Metal (GiB) | Driver peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [adbf6fc](https://github.com/allstoalls/pcc-llm/commit/adbf6fc7efa92a1951fcfb59e981d50a63367a8a) | 13.83 | 5.11 | 46.45 | 11.0494 | 19.80 |
+| Fused projections and norms | 13.34 | 7.29 | 66.30 | 11.0494 | 19.78 |
+
+The plan's `decode_projection_bytes` counts the packed matrices read for
+one decode including the output head. It excludes embedding lookup, norms,
+KV traffic and gaps between tensors. The benchmark reports
+`effective_projection_gb_per_second` as 9,097,324,288 bytes times
+decode tokens/s divided by 1e9 for this checkpoint. This is a measure of
+useful work per second. Actual DRAM bandwidth depends on caching and
+other traffic and requires hardware counters.
 
 Use the first 32 IDs from the passage. Change `--repeats` to 3 for the
 last two processes. These are local warmed rates for one sequence.
@@ -608,10 +626,11 @@ embedding and output rows. Its restricted vocabulary and single block
 test only those computations. No full-model throughput or quality follows
 from the slice.
 
-Projection and batching references include [Strata's specialized GEMV](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/metal/kernels/gemv.metal),
+Projection and batching references include [Strata's fused normalization](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/metal/kernels/gr.metal),
+[Strata's specialized GEMV](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/metal/kernels/gemv.metal),
 [Strata's Metal prompt scheduling](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/metal/src/engine/prompt_chain.inc),
 [PMetal's batched command buffer](https://github.com/Epistates/pmetal/blob/f89d86fea3bd60e18c9f0a1ff3b949c5342ddbb3/crates/pmetal-metal/src/kernels/batched_command_buffer.rs)
-and [PMetal's tiled projections](https://github.com/Epistates/pmetal/blob/f89d86fea3bd60e18c9f0a1ff3b949c5342ddbb3/crates/pmetal-metal/src/kernels/metal4_ops.rs).
+and [PMetal's tiled quantized projections](https://github.com/Epistates/pmetal/blob/f89d86fea3bd60e18c9f0a1ff3b949c5342ddbb3/crates/pmetal-metal/src/kernels/metal4/quant_gemv_metal4.metal).
 
 Architecture references include the [Strata vendored Muse graph](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/third_party/strata-llama/src/models/muse-glimmer.cpp)
 and [PMetal's Muse attention and cache layout](https://github.com/Epistates/pmetal/blob/f89d86fea3bd60e18c9f0a1ff3b949c5342ddbb3/crates/pmetal-models/src/architectures/muse_glimmer.rs).

@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import struct
+from types import SimpleNamespace
 
 import pytest
 
@@ -134,14 +135,18 @@ def test_plan_bounds(tmp_path):
     path.write_bytes(muse_image())
     with open_pack(path) as pack:
         plan = MusePlan(pack, 8, batch_size=1)
-        assert plan.op_count == 35
+        assert plan.op_count == 33
         assert plan.floats - MusePlan(pack, 4, batch_size=1).floats == 4 * 2 * 128
         records = list(struct.iter_unpack("<3q3B5x12I4f", plan.records))
         assert [r[6] for r in records if r[3] == 1] == [13, 3, 11]
+        # The two within-block pairs fit. The cross-block pair exceeds
+        # the tiny fixture's overlap and uses the two standalone passes.
+        assert [r[6] for r in records if r[6] in (5, 6, 9)] == [5, 9, 6, 5, 9, 6]
+        assert [r[10] for r in records if r[4] & 64] == [42, 10, 11]
         for off, size, groups, kind, key, height, op, src, dst, _, code, _, _, extra, *_ in records:
             assert 0 <= off < off + size <= path.stat().st_size
             assert max(src, dst, extra) < plan.floats
-            assert key == (code + 1 if op in (2, 3) else 0)
+            assert (key & 63) == (code + 1 if op in (2, 3) else 0)
             if op == 2:
                 assert kind == 2 and height == 4 and groups * height in (128, 256)
             else:
@@ -151,6 +156,27 @@ def test_plan_bounds(tmp_path):
         for bad in [0, True, 9]:
             with pytest.raises(ValueError):
                 MusePlan(pack, bad)
+
+
+def test_paired_muse_bindings(tmp_path):
+    path = tmp_path / "paired.gguf"
+    path.write_bytes(muse_image(layers=1, paired_kv=True))
+    with open_pack(path) as pack:
+        plan = MusePlan(pack, 8, batch_size=5)
+        records = list(struct.iter_unpack("<3q3B5x12I4f", plan.records))
+        k, v = "blk.0.attn_k", "blk.0.attn_v"
+        a, b = (plan.layout.tensors[name].span for name in (k, v))
+        pair, = [r for r in records if r[6] == 10]
+        assert pair[0] + pair[14] == a.offset
+        assert pair[0] + pair[16] == b.offset
+        assert pair[1] == b.offset + b.size - a.offset <= plan.overlap
+        assert pair[3:6] == (2, 9, 4)
+        assert plan.paired_span(v, k, "Q8_0") == ((pair[0], pair[1]), b.offset-a.offset, 0)
+        assert plan.paired_span(k, v, "F32") is None
+        expected = sum(r[1] for r in records if r[6] in (2, 3)) + a.size + b.size
+        assert plan.describe()["decode_projection_bytes"] == expected
+        plan.overlap = pair[1] - 1
+        assert plan.paired_span(k, v, "Q8_0") is None
 
 
 def test_muse_batch_layout_and_budget(tmp_path):
@@ -218,6 +244,7 @@ def test_warm_measurement_excludes_first_iteration(monkeypatch):
     monkeypatch.setattr(measure_muse.time, "perf_counter_ns", lambda: next(ticks))
 
     class Model:
+        plan = SimpleNamespace(projection_bytes=1000)
         reused = 0
 
         def generate(self, tokens, count):
@@ -231,5 +258,6 @@ def test_warm_measurement_excludes_first_iteration(monkeypatch):
     assert result["generated_ids"] == [1, 2, 3]
     assert result["samples_ns"] == [(10, 20), (10, 20)]
     assert result["median_decode_ms_per_token"] == 0.00001
+    assert result["effective_projection_gb_per_second"] == 100
     with pytest.raises(ValueError):
         measure_muse.measure(Model(), [2], 0, 1)

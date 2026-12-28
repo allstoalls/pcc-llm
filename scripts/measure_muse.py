@@ -40,6 +40,9 @@ def measure(engine, prompt, steps, repeats):
         "median_prefill_ms": prompt_ns / 1e6, "median_decode_ms_per_token": decode_ns / (steps * 1e6),
         "prefill_tokens_per_second": len(prompt) * 1e9 / prompt_ns,
         "decode_tokens_per_second": steps * 1e9 / decode_ns,
+        # One byte/ns is one decimal GB/s. This measures useful packed
+        # weight throughput, independent of cache hits and other traffic.
+        "effective_projection_gb_per_second": engine.plan.projection_bytes * steps / decode_ns,
         "warmup_ns": warmup, "samples_ns": samples, "generated_ids": expected,
     }
 

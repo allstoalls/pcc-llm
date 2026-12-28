@@ -100,8 +100,13 @@ class _File:
     def read_at(self, offset, size):
         if min(offset, size) < 0 or offset + size > self.size:
             raise ValueError("range outside file")
-        self.stream.seek(offset)
-        data = self.stream.read(size)
+        # A native Metal mapping can seek the inherited descriptor to
+        # EOF. Buffered seek/read would then trust a stale file position.
+        if hasattr(os, "pread"):
+            data = os.pread(self.stream.fileno(), size, offset)
+        else:
+            self.stream.seek(offset)
+            data = self.stream.read(size)
         if len(data) != size:
             raise ValueError("short file read")
         return data

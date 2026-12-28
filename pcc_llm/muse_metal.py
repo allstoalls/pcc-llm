@@ -149,8 +149,9 @@ inline void store_projection(device float *arena, constant uint *p,
     }
 }
 
-// Key zero is the non-projection pipeline. Low seven bits select a
-// packed decoder and bit seven enables reuse across prompt positions.
+// The low six bits are the GGUF type plus one. Bit 6 pairs aligned
+// rows on single-position dispatches. Bit 7 tiles prompt positions
+// instead. Key zero handles operations outside projection.
 constant uint projection [[function_constant(0)]];
 
 kernel void muse(device const uchar *w [[buffer(0)]],
@@ -162,27 +163,54 @@ kernel void muse(device const uchar *w [[buffer(0)]],
     uint lane = tid.x, row = tid.y;
     uint batch = step[0], pitch = step[4];
     uint op = p[0], n = p[3], type = p[4], stride = p[5];
-    uint slot = op == 2 ? 4*tid.z : (op == 3 || op == 13 ? batch-1 : tid.z);
+    uint slot = (op == 2 || op == 10) ? 4*tid.z : (op == 3 || op == 13 ? batch-1 : tid.z);
     uint pos = step[2]+slot;
     uint window = p[8], kv = p[9], ring = p[11];
     auto table = grids + p[6];
     auto x = arena + p[1] + slot*pitch;
-    auto y = arena + p[2] + ((op == 3 || (ring && (op == 7 || op == 2))) ? 0 : slot*pitch);
+    auto y = arena + p[2] + ((op == 3 || op == 10 || (ring && (op == 7 || op == 2))) ? 0 : slot*pitch);
     auto extra = arena + p[7];
     float eps = as_type<float>(p[12]), base = as_type<float>(p[13]);
     if (projection != 0) {
-        uint format = (projection & 127u) - 1;
+        uint format = (projection & 63u) - 1;
         bool multi = projection >= 128;
+        // Two adjacent rows use the same two input vectors per lane.
+        bool pair = !multi && (projection & 64u) != 0;
+        if (pair) row *= 2;
         auto weights = w + ulong(row)*stride;
+        if (format == 8 && op == 10) {
+            // Paired Q8_0 projections share x. Keys still need head
+            // normalization and rotation. Values go directly to the ring.
+            uint take = multi ? min(batch-slot,4u) : 1;
+            float2 sums[4] = {};
+            #pragma unroll 4
+            for (uint j=lane; j<n; j+=32) {
+                float2 coeff = float2(weight(weights+p[8],j,8,table),
+                                      weight(weights+p[10],j,8,table));
+                sums[0] += coeff*x[j];
+                if (take>1) sums[1] += coeff*x[pitch+j];
+                if (take>2) sums[2] += coeff*x[2*pitch+j];
+                if (take>3) sums[3] += coeff*x[3*pitch+j];
+            }
+            for (uint t=0; t<take; ++t) {
+                float2 v = simd_sum(sums[t]);
+                if (lane == 0) {
+                    extra[(slot+t)*pitch+row] = v.x;
+                    store_projection(arena,p,slot+t,pos+t,pitch,row,v.y);
+                }
+            }
+            return;
+        }
         bool grouped = format == 10 || format == 11 || (format >= 16 && format <= 18)
                        || format == 21 || format == 22 || format == 42;
-        if (grouped && n%256 == 0 && pitch%4 == 0 && p[1]%4 == 0) {
+        if (pair || (grouped && n%256 == 0 && pitch%4 == 0 && p[1]%4 == 0)) {
             uint take = multi ? min(batch-slot,4u) : 1;
             float4 acc = 0;
             for (uint j=lane*8; j<n; j+=256) {
                 Eight a = group_weights(weights,j,format,table);
                 acc.x += dot8(a,x+j);
-                if (take>1) acc.y += dot8(a,x+pitch+j);
+                if (pair) acc.y += dot8(group_weights(weights+stride,j,format,table),x+j);
+                else if (take>1) acc.y += dot8(a,x+pitch+j);
                 if (take>2) acc.z += dot8(a,x+2*pitch+j);
                 if (take>3) acc.w += dot8(a,x+3*pitch+j);
             }
@@ -190,8 +218,13 @@ kernel void muse(device const uchar *w [[buffer(0)]],
             if (lane == 0) {
                 if (op == 3) {
                     float cap = as_type<float>(p[15]);
-                    float score = v.x * as_type<float>(p[14]);
-                    y[row] = cap > 0 ? cap*tanh(score/cap) : score;
+                    for (uint r=0; r<(pair ? 2u : 1u); ++r) {
+                        float score = v[r] * as_type<float>(p[14]);
+                        y[row+r] = cap > 0 ? cap*tanh(score/cap) : score;
+                    }
+                } else if (pair) {
+                    store_projection(arena,p,slot,pos,pitch,row,v.x);
+                    store_projection(arena,p,slot,pos,pitch,row+1,v.y);
                 } else {
                     for (uint t=0; t<take; ++t)
                         store_projection(arena,p,slot+t,pos+t,pitch,row,v[t]);
@@ -240,6 +273,27 @@ kernel void muse(device const uchar *w [[buffer(0)]],
             if (op == 6) value += y[j];
             y[j] = value;
         }
+    } else if (op == 9) {
+        // Each lane owns the same columns in all three passes. Keep the
+        // residual in y and replace the dead branch result in x.
+        auto post = reinterpret_cast<device const float *>(w+p[8]);
+        auto next = reinterpret_cast<device const float *>(w+p[9]);
+        float ss = 0;
+        #pragma unroll 8
+        for (uint j=lane; j<n; j+=32) ss += x[j]*x[j];
+        float inv = rsqrt(simd_sum(ss)/float(n) + eps);
+        ss = 0;
+        #pragma unroll 8
+        for (uint j=lane; j<n; j+=32) {
+            // Round the scaled branch before the residual add, as in op 6.
+            float value = x[j]*inv*post[j];
+            value += y[j];
+            y[j] = value;
+            ss += value*value;
+        }
+        inv = rsqrt(simd_sum(ss)/float(n) + base);
+        #pragma unroll 8
+        for (uint j=lane; j<n; j+=32) x[j] = y[j]*inv*next[j];
     } else if (op == 7) {
         x += row*n;
         auto keys = reinterpret_cast<device kv_t *>(y);
@@ -272,19 +326,29 @@ kernel void muse(device const uchar *w [[buffer(0)]],
         y += row*n;
         auto cache = reinterpret_cast<device kv_t *>(extra) + (row/p[10])*n;
         float m = -INFINITY, denom = 0;
-        float4 weighted = 0;
+        float4 weighted = 0, q = 0;
+        for (uint j=lane; j<n; j+=32) q[j/32] = x[j];
         uint start = pos+1 > window ? pos+1-window : 0;
+        uint index = start%ring;
         for (uint t=start; t<=pos; ++t) {
-            auto k = cache + ulong(t%ring)*2*kv;
+            auto k = cache + ulong(index)*2*kv;
+            index = index+1 == ring ? 0 : index+1;
             float qk = 0;
-            for (uint j=lane; j<n; j+=32) qk += x[j]*k[j];
+            float4 values = 0;
+            #pragma unroll
+            for (uint i=0; i<4; ++i) {
+                uint j = lane+32*i;
+                if (j<n) {
+                    qk += q[i]*k[j];
+                    values[i] = k[kv+j];
+                }
+            }
             float score = simd_sum(qk)*rsqrt(float(n));
             float next_m = max(m,score);
             float left = exp(m-next_m), right = exp(score-next_m);
             denom = denom*left + right;
             m = next_m;
-            for (uint j=lane; j<n; j+=32)
-                weighted[j/32] = weighted[j/32]*left + right*k[kv+j];
+            weighted = weighted*left + right*values;
         }
         for (uint j=lane; j<n; j+=32) y[j] = weighted[j/32]/denom;
     } else if (op == 11 || op == 12) {
@@ -344,6 +408,10 @@ class MusePlan:
         self.records = bytearray()
         self.floats = 0
         self.file_bytes = pack.sources[0].size
+        # Logical weight traffic for one decode with the vocabulary head.
+        # Count each matrix once, excluding gaps in shared Metal bindings.
+        self.projection_bytes = sum(w.span.size for name, w in c.tensors.items()
+                                    if name != "token_embd" and len(w.shape) == 2)
         self.overlap = 0
         width, ff, q, kv = c.width, c.hidden, c.heads * c.size, c.kv * c.size
         # Q/K projection scratch dies before attention output, and query
@@ -371,24 +439,34 @@ class MusePlan:
             ring = min(context, window + self.batch_size - 1)
             cache = self.alloc((2 if kv_dtype == "f32" else 1) * ring * kv)
             base = c.base if local else 0.0
-            self.add(5, x, z, width, prefix+"attn_norm", eps=c.eps)
+            if i == 0:
+                self.add(5, x, z, width, prefix+"attn_norm", eps=c.eps)
             self.add(2, z, scratch, width, prefix+"attn_q", rows=q)
             self.add(7, scratch, query, c.size, prefix+"attn_q_norm", rows=c.heads,
                      eps=c.eps, base=base)
-            self.add(2, z, scratch, width, prefix+"attn_k", rows=kv)
+            k, v = prefix+"attn_k", prefix+"attn_v"
+            pair = self.paired_span(k, v, "Q8_0")
+            if pair:
+                span, k_offset, v_offset = pair
+                self.add(10, z, cache, width, k, rows=kv, ring=ring, kv=kv, span=span,
+                         extra=scratch, window=k_offset, ratio=v_offset)
+            else:
+                self.add(2, z, scratch, width, k, rows=kv)
+                self.add(2, z, cache, width, v, rows=kv, ring=ring, kv=kv)
             self.add(7, scratch, cache, c.size, prefix+"attn_k_norm", rows=c.kv,
                      ring=ring, kv=kv, eps=c.eps, base=base)
-            self.add(2, z, cache, width, prefix+"attn_v", rows=kv, ring=ring, kv=kv)
             self.add(8, query, attended, c.size, rows=c.heads, extra=cache, window=window,
                      ring=ring, kv=kv, ratio=c.heads//c.kv)
             self.add(2, z, attended, width, prefix+"attn_gate", rows=q, extra=1)
             self.add(2, attended, residual, q, prefix+"attn_output", rows=width)
-            self.add(6, residual, x, width, prefix+"post_attention_norm", eps=1e-8)
-            self.add(5, x, z, width, prefix+"ffn_norm", eps=c.eps)
+            self.add_residual(residual, x, prefix+"post_attention_norm", prefix+"ffn_norm")
             self.add(2, z, hidden, width, prefix+"ffn_gate", rows=ff)
             self.add(2, z, hidden, width, prefix+"ffn_up", rows=ff, extra=2)
             self.add(2, hidden, residual, ff, prefix+"ffn_down", rows=width)
-            self.add(6, residual, x, width, prefix+"post_ffw_norm", eps=1e-8)
+            if i+1 < len(c.local):
+                self.add_residual(residual, x, prefix+"post_ffw_norm", f"blk.{i+1}.attn_norm")
+            else:
+                self.add(6, residual, x, width, prefix+"post_ffw_norm", eps=1e-8)
         self.kv_bytes = (self.floats - cache_start) * 4
         self.arena_bytes = self.floats * 4
         self.buffer_bytes = self.arena_bytes + len(_TABLES)
@@ -418,6 +496,7 @@ class MusePlan:
             "codebook_bytes": len(_TABLES),
             "buffer_bytes": self.buffer_bytes,
             "mapped_file_bytes": self.file_bytes,
+            "decode_projection_bytes": self.projection_bytes,
             "body_dispatches": self.body_count,
             "dispatches_with_head": self.op_count,
             "dispatches_per_command_limit": self.group_limit,
@@ -430,8 +509,31 @@ class MusePlan:
             raise ValueError("Muse session exceeds 32-bit arena indexing")
         return offset
 
+    def paired_span(self, first, second, encoding):
+        """Share a Metal weight binding only within the existing mapping overlap."""
+        a, b = self.layout.tensors[first], self.layout.tensors[second]
+        if a.encoding != encoding or b.encoding != encoding:
+            return None
+        start = min(a.span.offset, b.span.offset)
+        end = max(a.span.offset + a.span.size, b.span.offset + b.span.size)
+        if end-start > min(self.overlap, 0xffffffff):
+            return None
+        return (start, end-start), a.span.offset-start, b.span.offset-start
+
+    def add_residual(self, branch, x, post, following):
+        """Normalize the branch, add the skip and prepare the next sublayer."""
+        c = self.layout
+        pair = self.paired_span(post, following, "F32")
+        if pair:
+            span, post_offset, next_offset = pair
+            self.add(9, branch, x, c.width, span=span, window=post_offset, kv=next_offset,
+                     eps=1e-8, base=c.eps)
+        else:
+            self.add(6, branch, x, c.width, post, eps=1e-8)
+            self.add(5, x, branch, c.width, following, eps=c.eps)
+
     def add(self, op, src, dst, width, name=None, *, rows=1, extra=0, window=0,
-            kv=0, ratio=1, ring=0, eps=0.0, base=0.0, final=False):
+            kv=0, ratio=1, ring=0, eps=0.0, base=0.0, final=False, span=None):
         offset, size, code, stride, grid = 0, 1, 0, 0, 0
         if name:
             w = self.layout.tensors[name]
@@ -440,12 +542,21 @@ class MusePlan:
             grid = _OFFSETS.get(w.encoding, 0)
             offset, size = w.span.offset, w.span.size
             self.overlap = max(self.overlap, (size + 16383) // 16384 * 16384)
-        # One SIMD group per output row. Keep odd-sized heads exact.
-        kind = 1 if final else 2 if op == 2 else 0
-        key = code + 1 if op in (2, 3) else 0
-        if not 0 <= key < 128:
+        # The two fused ops use byte offsets relative to one binding.
+        # Op 9 uses slots 8 and 9 for post/next norm weights. Op 10
+        # keeps the KV width in slot 9 and uses slots 8 and 10 for K/V.
+        if span is not None:
+            offset, size = span
+        # Base grid covers one row per SIMD group, including odd heads.
+        # Only aligned single-position groups can halve this grid.
+        kind = 1 if final else 2 if op in (2, 10) else 0
+        key = code + 1 if op in (2, 3, 10) else 0
+        if not 0 <= key < 64:
             raise ValueError("invalid Muse projection format")
         height = 4 if key and rows % 4 == 0 else 1
+        if (key and code in (10, 11, 16, 17, 18, 21, 22, 42) and rows % 8 == 0
+                and width % 256 == 0 and self.pitch % 4 == src % 4 == 0):
+            key |= 64
         self.records.extend(struct.pack("<3q3B5x12I4f", offset, size, rows // height, kind, key, height,
                                         op, src, dst, width, code, stride, grid, extra,
                                         window, kv, ratio, ring, eps, base,

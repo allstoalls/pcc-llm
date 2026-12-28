@@ -92,3 +92,18 @@ def test_muse_resident(tmp_path):
         assert token == oracle[-1].index(max(oracle[-1]))
         assert logits == pytest.approx(oracle[-1], abs=0.002)
         assert half.command_buffers == 3
+
+    # K and V share one input tile, but only V may bypass head RMS and
+    # rotation. Exercise both a partial tile and a local cache wrap.
+    path.write_bytes(muse_image(layers=1, paired_kv=True))
+    with open_pack(path) as pack, MetalMuse(pack, runner, 8, batch_size=5) as fused:
+        expected = Muse(pack, reference_matvec, 8)
+        for item in tokens:
+            scores = expected.step(item)
+        choice, logits = fused.prefill(tokens, logits=True)
+        assert choice == scores.index(max(scores))
+        assert logits == pytest.approx(scores, abs=1e-5)
+        fused.reset()
+        for item in tokens[:-1]:
+            fused.step(item)
+        assert fused.step(tokens[-1], logits=True) == (choice, logits)

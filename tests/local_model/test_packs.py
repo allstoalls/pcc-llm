@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import os
 import struct
 
 import pytest
@@ -166,6 +167,19 @@ def test_routed_projection_and_exception_release(tmp_path):
         cache.clear()
         with pytest.raises(ValueError):
             topk_softmax([float("nan")], 1)
+
+
+@pytest.mark.skipif(not hasattr(os, "pread"), reason="requires positional file reads")
+def test_muse_reference_after_mapping_seek(tmp_path):
+    image = muse_image(layers=1, paired_kv=True)
+    path = tmp_path / "mapped.gguf"
+    path.write_bytes(image)
+    with open_pack(path) as pack:
+        span = pack.weights["blk.0.attn_q.weight"].span
+        fd = pack.sources[0].stream.fileno()
+        os.lseek(fd, 0, os.SEEK_END)
+        assert pack.read(span) == image[span.offset:span.offset+span.size]
+        assert os.lseek(fd, 0, os.SEEK_CUR) == len(image)
 
 
 def test_muse_mixed_windows_retry_and_reset(tmp_path):

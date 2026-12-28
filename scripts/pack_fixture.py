@@ -80,7 +80,7 @@ def packed_block(rng, code):
     raise ValueError(code)
 
 
-def muse_image(layers=2, head_size=64):
+def muse_image(layers=2, head_size=64, *, paired_kv=False):
     width = 256
     meta = {
         "general.architecture": "muse-glimmer",
@@ -119,6 +119,10 @@ def muse_image(layers=2, head_size=64):
         names = ("attn_q", "attn_k", "attn_v", "attn_gate", "attn_output",
                  "ffn_gate", "ffn_up", "ffn_down")
         for name, code in zip(names, types[layer % len(types)]):
+            if paired_kv:
+                # A full-width BF16 query makes the overlap large enough
+                # to bind both Q8_0 projections in the tiny fixture.
+                code = {"attn_q": 30, "attn_k": 8, "attn_v": 8}.get(name, code)
             weight(prefix + name, 128 if name in ("attn_k", "attn_v") else width, code)
     return gguf(meta, tensors)
 
