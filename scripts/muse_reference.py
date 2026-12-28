@@ -11,6 +11,23 @@ from pcc_llm.muse import MuseLayout
 from pcc_llm.packs import open_pack
 
 
+def passage(metadata):
+    """Pinned bilingual passage for the 100-position IQ2_S comparison."""
+    from pcc_llm.muse_tokenizer import MuseTokenizer
+
+    text = (
+        "The capital of France is Paris. The first five primes are 2, 3, 5, 7 and 11.\n"
+        "下面是一个 Python 函数，返回给定列表中所有偶数的平方。\n\n"
+        "def even_squares(values):\n    return [v * v for v in values if v % 2 == 0]\n\n"
+        "输入 [1, 2, 3, 4]，输出 [4, 16]。\n"
+        "A concise explanation of what the function returns and why the result"
+    )
+    ids = MuseTokenizer(metadata).encode(text)
+    if len(ids) != 101 or ids[-1] != 1289:
+        raise ValueError("unexpected tokenization for the Muse reference passage")
+    return ids[:-1]
+
+
 def reference(pack, tokens):
     import gguf
     import numpy as np
@@ -95,11 +112,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model")
     parser.add_argument("output")
-    parser.add_argument("--tokens", type=int, nargs="+", required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--tokens", type=int, nargs="+")
+    source.add_argument("--passage", action="store_true", help="use the pinned 100-position text")
     args = parser.parse_args()
     with open_pack(args.model) as pack:
-        logits = reference(pack, args.tokens)
-        descriptor = {"tokens": args.tokens, "model_bytes": pack.sources[0].size,
+        tokens = passage(pack.metadata) if args.passage else args.tokens
+        logits = reference(pack, tokens)
+        descriptor = {"tokens": tokens, "model_bytes": pack.sources[0].size,
                       "vocab": logits.shape[1], "layers": pack.metadata["muse-glimmer.block_count"]}
         with open(args.output, "xb") as target:
             target.write(json.dumps(descriptor).encode() + b"\n")

@@ -27,6 +27,7 @@ def measure(engine, prompt, steps, repeats):
         if engine.reused or first <= start or end <= first:
             raise RuntimeError("invalid or reused measurement")
         if expected is None:
+            warmup = first-start, end-first
             expected = ids
             continue
         if ids != expected:
@@ -39,7 +40,7 @@ def measure(engine, prompt, steps, repeats):
         "median_prefill_ms": prompt_ns / 1e6, "median_decode_ms_per_token": decode_ns / (steps * 1e6),
         "prefill_tokens_per_second": len(prompt) * 1e9 / prompt_ns,
         "decode_tokens_per_second": steps * 1e9 / decode_ns,
-        "samples_ns": samples, "generated_ids": expected,
+        "warmup_ns": warmup, "samples_ns": samples, "generated_ids": expected,
     }
 
 
@@ -48,16 +49,20 @@ def main():
     parser.add_argument("model")
     parser.add_argument("--tokens", type=int, nargs="+", required=True)
     parser.add_argument("--steps", type=int, default=8)
+    parser.add_argument("--context", type=int, help="reserved positions including the prompt")
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--kv-dtype", choices=("f32", "f16"), default="f32")
     args = parser.parse_args()
-    context = len(args.tokens) + args.steps
+    needed = len(args.tokens) + args.steps
+    context = needed if args.context is None else args.context
+    if args.steps < 1 or args.repeats < 1 or context < needed:
+        parser.error("expected positive steps, repeats and space for the full continuation")
     with open_pack(args.model) as pack, tempfile.TemporaryDirectory() as work:
         runner = build_muse_runner(work)
         with MetalMuse(pack, runner, context, batch_size=args.batch_size, kv_dtype=args.kv_dtype) as model:
             result = measure(model, args.tokens, args.steps, args.repeats)
-            result.update(plan=model.plan.describe(), counters=model.counters())
+            result.update(plan=model.plan.describe(), counters=model.counters(), memory=model.memory())
             print(json.dumps(result))
 
 

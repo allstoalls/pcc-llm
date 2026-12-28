@@ -100,7 +100,8 @@ def main():
                         result["tokens"] = model.generate(tokens, count)
                     result["metal_launches"] = model.launches
                     if args.stats:
-                        result.update(plan=model.plan.describe(), counters=model.counters())
+                        result.update(plan=model.plan.describe(), counters=model.counters(),
+                                      timing=model.last_generation, memory=model.memory())
         print(json.dumps(result, sort_keys=True, ensure_ascii=False))
 
 

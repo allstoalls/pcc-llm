@@ -1,7 +1,7 @@
 # pcc-llm
 
-Local inference for llama2.c and dense DeepSeek-Coder, written for PCC
-Metal on Apple silicon. Use the [DeepSeek-Coder tokenizer](#deepseek-coder-text-and-chat)
+Local inference for llama2.c, dense DeepSeek-Coder and Muse Glimmer 1.5 30B
+with PCC Metal on Apple silicon. Use the [DeepSeek-Coder tokenizer](#deepseek-coder-text-and-chat)
 offline, [inspect local packs and chat with Muse](#local-gguf-and-strata-packs)
 or [connect to an external Strata engine](#use-an-external-strata-engine).
 
@@ -330,8 +330,8 @@ uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -m 'me
 
 ## Local GGUF and Strata packs
 
-This experimental path opens local files directly. It has no downloader,
-server, Strata installation or implicit CPU fallback. Run the examples from
+This experimental path opens local files directly. Inference never fetches
+weights, starts a server or falls back to the CPU. Run the examples from
 a source checkout. Supply GGUF shards or raw Strata parts in order.
 
 ```sh
@@ -362,8 +362,8 @@ while open.
 | Qwen4-35B-A3B | Compact and Compact-v3 Strata | 894 each | Trunk access and raw expert cache |
 | Mistral 5 NemoChonk Nano | Compact Strata | 805 | Trunk access and raw expert cache |
 
-These counts come from metadata ranges. No full checkpoint has been
-qualified on this path. The counts cover Strata trunk tensors only.
+Muse was checked with the complete text checkpoint. Other directory counts
+come from metadata ranges. Strata counts cover trunk tensors only.
 Expert keys use the MoE directory ordinal and expert ID. Model-specific
 transforms, routing and attention must be implemented separately for each
 family. Only Muse has a token loop here. Use the external route below for
@@ -371,7 +371,23 @@ a model that requires the complete Strata runtime.
 
 ### Muse Glimmer 1.5 30B text chat
 
-Use one local Muse Glimmer GGUF. Chat requires the embedded Llama 4 byte
+The explicit download command below fetches the complete 52-layer text
+checkpoint used for the local checks, including the tokenizer and template.
+It does not fetch a vision adapter or speculative drafter. The 11,805,729,024
+byte file comes from [ISTA-DASLab revision 910b6e20](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/tree/910b6e20c9764098ef08b708df2e2be98a3c8394).
+The downloader resumes verified ranges and checks the full SHA-256 before
+publishing a local file. It refuses to replace a mismatched existing file.
+
+```sh
+python -m scripts.muse_model
+python -m scripts.muse_model --verify-only
+model="$HOME/Models/Muse-Glimmer-1.5-30B/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf"
+python -m examples.packed_model "$model" --prompt "What is the capital of Japan?" --count 256 --stats
+python -m scripts.check_muse_answers "$model"
+```
+
+The pinned SHA-256 is `fe871ecf9420538c62023caaa024f77c023e8df0509a75ae6e57b7282d2281d0`.
+For another local Muse GGUF, chat requires the embedded Llama 4 byte
 vocabulary, merges and [Meta's 1.5 chat template](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa/chat_template.jinja).
 The source checkout provides these commands.
 
@@ -400,7 +416,7 @@ Decoding is greedy. EOM separates messages, while EOT and EOS end a turn.
 ### Resident Metal execution
 
 For generation, put a PCC checkout with the freestanding Metal device
-runtime on `PYTHONPATH`. The batched checks used PCC `fed7b5d92`, CPython
+runtime on `PYTHONPATH`. The full checkpoint used PCC `65eb6c959`, CPython
 3.15.3 and Apple silicon. The Python host indexes the file, handles text
 and controls the session. The PCC self backend builds one arm64 executable
 with a private command pipe and the native Metal runtime. The executable
@@ -418,7 +434,10 @@ session before any output from that chunk can be reused.
 
 The default prefill chunk covers up to eight consecutive positions of
 one sequence. Set `--batch-size` from 1 to 64. Each projection reuses a
-decoded weight across up to four positions. Normalization and attention
+decoded weight across up to four positions. For aligned Q2_0, Q2_K,
+Q3_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S projections, each lane
+unpacks eight adjacent coefficients at a time. Other shapes and formats
+keep the scalar Metal decoder. Normalization and attention
 use one group per position and row or head. Attention sees only positions
 up to the current query. A local ring retains up to the window length plus
 the batch size minus one, capped by the context. This protects old keys
@@ -437,7 +456,16 @@ python -m examples.packed_model model.gguf --prompt "Hello" --count 64 --batch-s
 ```
 
 A context with no prompt prints the plan without opening Metal. `--stats`
-adds the plan and counters to a generation result. The buffer budget
+adds the plan, dispatch counters, last request times and memory readings.
+Prefill counts new prompt positions through the first choice. Decode counts
+subsequent positions, including control tokens. A fully reused prefix or
+a single choice has no rate for the skipped phase. Timing excludes model
+setup and tokenization. The native process samples Metal
+`currentAllocatedSize` after setup and each completed command buffer.
+The observed maximum includes the file-backed weight buffers. Host and
+driver peak RSS come from Darwin getrusage. The readings overlap and
+must not be added. Neither process RSS alone represents unified GPU
+memory. The buffer budget
 covers the GPU arena and IQ codebooks. It excludes the file mapping, host
 tokenizer, compiler, pipeline and driver memory. Check `mapped_file_bytes`
 separately. A budget refusal happens before the device session starts.
@@ -489,6 +517,32 @@ for the first command. Neither command fetches a checkpoint.
 ```sh
 uv run --no-project --python 3.14 --with transformers==5.27.1 --with tokenizers==0.23.3 --with jinja2 python -m scripts.verify_muse model.gguf /path/to/meta-files
 python -m scripts.verify_muse_metal model.gguf
+```
+
+#### Complete checkpoint validation
+
+On an M2 Max with 96 GiB of unified memory, the full IQ2_S checkpoint
+passed the four strict text checks in `scripts.check_muse_answers` with
+greedy decoding and low reasoning effort. They cover multiplication, a
+factual answer, extraction into a JSON object and a Python expression.
+The checker compares syntax trees without executing generated code. This
+is a small smoke test. It does not estimate performance on a broad task set.
+
+For a separate 100-position teacher-forced passage with English, Chinese
+and Python, all 100 Metal greedy choices matched the independent NumPy
+reference. Maximum absolute error across 20,204,800 logits was 0.000156
+rounded up. Model agreement with the actual next passage token was 63/100
+at rank one and 86/100 in the top five. Reference agreement measures the
+implementation. Next-token prediction depends on the selected passage.
+
+The following commands reproduce the numerical check with the pinned
+model. `scripts.verify_muse_sequence` streams one reference row at a time.
+It checks the entire vocabulary, the GPU choice against the returned
+logits and the GPU choice against the reference.
+
+```sh
+uv run --no-project --python 3.14 --with gguf==0.19.0 --with numpy python -m scripts.muse_reference "$model" muse.bin --passage
+python -m scripts.verify_muse_sequence "$model" muse.bin --last-target 1289 --atol 0.001
 ```
 
 #### Checking a local checkpoint

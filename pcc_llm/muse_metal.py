@@ -31,7 +31,8 @@ def build_muse_runner(directory):
     # compilation unit. Add a second process entry beside its packet entry.
     runtime = Path(metal_device.__file__).read_text()
     driver = Path(__file__).with_name("muse_device.py").read_text()
-    source.write_text(runtime + "\n\n" + driver[driver.index("@c_abi_export("):])
+    metrics = "from pcc.unsafe import darwin_current_rss_bytes, darwin_peak_rss_bytes\n\n"
+    source.write_text(runtime + "\n\n" + metrics + driver[driver.index("@c_abi_export("):])
     pipeline.compile_python(str(source), str(ir), emit_llvm_only=True,
                             python_library=True, backend="self", target_triple=metal_host.TARGET)
     obj = emit_owned_object(ir.read_text(), metal_host.TARGET)
@@ -43,6 +44,90 @@ def build_muse_runner(directory):
 # Arena offsets use 32-bit words. K and V are interleaved per position.
 # Projection groups unpack a weight once for up to four prompt positions.
 _KERNEL = """
+// One SIMD group consumes a 256-value superblock per iteration. The
+// sign mask and scales below are shared by a lane's eight consecutive
+// coefficients. Keep the original scalar decoder for other layouts.
+struct Eight {
+    float4 lo;
+    float4 hi;
+};
+
+inline Eight group_weights(device const uchar *row, uint col, uint type,
+                           device const uchar *table) {
+    uint tile = (col%256)/8, stripe = tile/4, k = tile%4;
+    uint4 shifts = uint4(0, 1, 2, 3);
+    if (type == 42) {
+        auto p = row + 18*(col/64);
+        auto q = p+2+(col%64)/4;
+        float d = fp16(p);
+        return {d*(float4((uint4(q[0]) >> (2*shifts)) & 3u)-1.0f),
+                d*(float4((uint4(q[1]) >> (2*shifts)) & 3u)-1.0f)};
+    }
+    if (type == 10 || type == 11) {
+        auto p = row + (col/256)*(type == 10 ? 84 : 110);
+        uint j = (col%32), g = tile/2;
+        auto q = p + (type == 10 ? 16 : 32) + 32*(stripe/4) + j;
+        uint shift = 2*(stripe%4);
+        uint4 a = uint4(q[0],q[1],q[2],q[3]);
+        uint4 b = uint4(q[4],q[5],q[6],q[7]);
+        float4 lo = float4((a >> shift)&3u), hi = float4((b >> shift)&3u);
+        if (type == 10) {
+            float d = fp16(p+80)*float(p[g]&15);
+            float m = fp16(p+82)*float(p[g]>>4);
+            return {lo*d-m, hi*d-m};
+        }
+        uint s = ((p[96+g%8] >> (4*(g/8))) & 15) | (((p[104+g%4] >> (2*(g/4))) & 3)<<4);
+        float d = fp16(p+108)*(float(s)-32);
+        auto h = p+j;
+        a = uint4(h[0],h[1],h[2],h[3]);
+        b = uint4(h[4],h[5],h[6],h[7]);
+        return {d*(lo-4.0f+4.0f*float4((a>>stripe)&1u)),
+                d*(hi-4.0f+4.0f*float4((b>>stripe)&1u))};
+    }
+    uint stride = type==16 ? 66 : type==17 ? 74 : type==18 ? 98 : type==21 ? 110 : 82;
+    auto p = row + stride*(col/256);
+    uint sign, index = 0;
+    float d = fp16(p);
+    if (type==16 || type==18) {
+        auto meta = p + (type==16 ? 6+8*stripe : 66+4*stripe);
+        uint v = uint(word(meta)) | (uint(word(meta+2))<<16);
+        sign = (v>>(7*k))&127;
+        d *= (float(v>>28)+0.5f)*(type==16 ? 0.25f : 0.5f);
+        if (type==16) index = p[2+8*stripe+k];
+    } else if (type==17) {
+        uint code = word(p+2+2*tile);
+        sign = code >> 9;
+        index = code & 511;
+        d *= (0.5f+float(bits(p+66,tile/2,4)))*0.25f;
+    } else if (type==22) {
+        sign = p[34+tile];
+        index = p[2+tile]+256*bits(p+66,tile,2);
+        d *= (0.5f+float(bits(p+74,tile/2,4)))*0.25f;
+    } else {
+        sign = p[74+tile];
+        d *= float(1+2*bits(p+106,stripe,4));
+    }
+    if (type<=18) sign |= (popcount(sign)&1u)<<7;
+    uint left = 2*index, right = left+1;
+    if (type==18 || type==21) {
+        left = p[2+tile*2];
+        right = p[3+tile*2];
+        if (type==21) {
+            left += 256*bits(p+66,2*tile,1);
+            right += 256*bits(p+66,2*tile+1,1);
+        }
+    }
+    auto codes = reinterpret_cast<device const uchar4 *>(table);
+    float4 lo = 1.0f-2.0f*float4((uint4(sign)>>shifts)&1u);
+    float4 hi = 1.0f-2.0f*float4((uint4(sign>>4)>>shifts)&1u);
+    return {d*lo*float4(codes[left]), d*hi*float4(codes[right])};
+}
+
+inline float dot8(Eight w, device const float *x) {
+    auto v = reinterpret_cast<device const float4 *>(x);
+    return dot(w.lo, v[0]) + dot(w.hi, v[1]);
+}
+
 inline void store_projection(device float *arena, constant uint *p,
                              uint slot, uint pos, uint pitch, uint row, float v) {
     if (p[11]) {
@@ -83,6 +168,31 @@ kernel void muse(device const uchar *w [[buffer(0)]],
         for (uint j=lane; j<n; j+=32) y[j] = weight(emb,j,type,table);
     } else if (op == 2 || op == 3) {
         auto weights = w + ulong(row)*stride;
+        bool grouped = type == 10 || type == 11 || (type >= 16 && type <= 18)
+                       || type == 21 || type == 22 || type == 42;
+        if (grouped && n%256 == 0 && pitch%4 == 0 && p[1]%4 == 0) {
+            uint take = op == 3 ? 1 : min(batch-slot,4u);
+            float4 acc = 0;
+            for (uint j=lane*8; j<n; j+=256) {
+                Eight a = group_weights(weights,j,type,table);
+                acc.x += dot8(a,x+j);
+                if (take>1) acc.y += dot8(a,x+pitch+j);
+                if (take>2) acc.z += dot8(a,x+2*pitch+j);
+                if (take>3) acc.w += dot8(a,x+3*pitch+j);
+            }
+            float4 v = simd_sum(acc);
+            if (lane == 0) {
+                if (op == 3) {
+                    float cap = as_type<float>(p[15]);
+                    float score = v.x * as_type<float>(p[14]);
+                    y[row] = cap > 0 ? cap*tanh(score/cap) : score;
+                } else {
+                    for (uint t=0; t<take; ++t)
+                        store_projection(arena,p,slot+t,pos+t,pitch,row,v[t]);
+                }
+            }
+            return;
+        }
         if (op == 2 && slot+1 < batch) {
             uint take = min(batch-slot,4u);
             float4 acc = 0;
@@ -352,6 +462,7 @@ class MetalMuse:
         self._history = []
         self._choice = None
         self.reused = 0
+        self.last_generation = None
         self.launches = 0
         self.command_buffers = 0
         self.batches = 0
@@ -449,6 +560,7 @@ class MetalMuse:
         """Start at position zero. Causal masks exclude all stale ring entries."""
         self.position = 0
         self._history.clear()
+        self.last_generation = None
         self._choice = None
         self.reused = 0
 
@@ -497,12 +609,36 @@ class MetalMuse:
         if self._choice is None or self._history != list(tokens[:self.position]):
             self.reset()
         self.reused = self.position
+        self.last_generation = None
+        start = time.perf_counter_ns()
         if self.position < len(tokens):
             self.prefill(tokens[self.position:], cancel=cancel)
+        first = time.perf_counter_ns()
         result = [self._choice]
         while len(result) < count and result[-1] not in self.stops:
             result.append(self.step(result[-1], cancel=cancel))
+        end = time.perf_counter_ns()
+        prompt, decode = len(tokens)-self.reused, len(result)-1
+        self.last_generation = {
+            "prefill_positions": prompt, "decode_positions": decode,
+            "prefill_ms": (first-start)/1e6, "decode_ms": (end-first)/1e6,
+            "prefill_tokens_per_second": prompt*1e9/(first-start) if prompt and first > start else None,
+            "decode_tokens_per_second": decode*1e9/(end-first) if decode and end > first else None,
+        }
         return result
+
+    def memory(self):
+        """Driver RSS and outstanding Metal allocations. These can overlap."""
+        import resource
+
+        request = struct.pack("<3q", 0, self.position, 3)
+        current, peak, allocated, high = struct.unpack("<4q", self._exchange(request, 32))
+        if min(current, peak, allocated, high) < 0:
+            raise RuntimeError("Muse memory counters unavailable")
+        return {"host_peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+                "driver_rss_bytes": current, "driver_peak_rss_bytes": peak,
+                "metal_allocated_bytes": allocated,
+                "metal_peak_observed_bytes": max(high, allocated)}
 
     def counters(self):
         return {"metal_launches": self.launches, "command_buffers": self.command_buffers,

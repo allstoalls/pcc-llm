@@ -14,6 +14,7 @@ from pcc.gpu_runtime.metal_device import (
     BINDING_KIND,
     BINDING_POINTER,
     COMMAND_BUFFER_COMPLETED,
+    CONTEXT_DEVICE,
     CONTEXT_QUEUE,
     MAPPING_BUFFERS,
     _check_launch,
@@ -41,6 +42,8 @@ from pcc.gpu_runtime.metal_device import (
 from pcc.unsafe import (
     calloc,
     cstr,
+    darwin_current_rss_bytes,
+    darwin_peak_rss_bytes,
     frame_address,
     free,
     load_i64,
@@ -150,10 +153,21 @@ def process(ctx, state, header, plan) -> i64:
     if send(command, 8) != 0:
         return 23
     position: i64 = 0
+    device = load_ptr(ctx, CONTEXT_DEVICE)
+    peak: i64 = _send_word(ctx, device, cstr("currentAllocatedSize"))
     while receive(command, 24) == 0:
         batch: i64 = load_i64(command, 0)
         pos: i64 = load_i64(command, 8)
         mode: i64 = load_i64(command, 16)
+        if batch == 0 and mode == 3:
+            # A separate request leaves the timed token path unchanged.
+            store_i64(command, 0, darwin_current_rss_bytes())
+            store_i64(command, 8, darwin_peak_rss_bytes())
+            store_i64(command, 16, _send_word(ctx, device, cstr("currentAllocatedSize")))
+            store_i64(command, 24, peak)
+            if send(command, 32) != 0:
+                return 36
+            continue
         if batch < 1 or batch > batch_limit or pos < 0 or pos > context - batch:
             return 24
         if mode < 0 or mode > 2 or (pos != 0 and pos != position):
@@ -200,6 +214,9 @@ def process(ctx, state, header, plan) -> i64:
             _send_void(ctx, buffer, cstr("waitUntilCompleted"))
             _wait_leave(ctx, wait)
             status: i64 = _send_word(ctx, buffer, cstr("status"))
+            allocated: i64 = _send_word(ctx, device, cstr("currentAllocatedSize"))
+            if allocated > peak:  # noqa: PLR1730 - freestanding integer comparison
+                peak = allocated
             _pool_pop(ctx, pool)
             if status != COMMAND_BUFFER_COMPLETED:
                 return 35

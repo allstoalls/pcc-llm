@@ -1,0 +1,125 @@
+"""Offline model acquisition, grading and per-position verification contracts."""
+
+import hashlib
+import io
+import json
+import math
+import struct
+from types import SimpleNamespace
+
+import pytest
+
+from scripts import muse_model as downloader
+from scripts.check_muse_answers import grade, run
+from scripts.verify_muse_sequence import compare, read_header, score
+
+
+@pytest.fixture
+def download(monkeypatch):
+    data = b"complete GGUF sample"
+    monkeypatch.setattr(downloader, "SIZE", len(data))
+    monkeypatch.setattr(downloader, "BLOCK", 5)
+    monkeypatch.setattr(downloader, "SHA256", hashlib.sha256(data).hexdigest())
+    monkeypatch.setattr(downloader, "FILENAME", "model.gguf")
+    return data
+
+
+def test_resume_revalidates_ranges(tmp_path, monkeypatch, download):
+    seen = []
+
+    def fetch(start, length):
+        seen.append(start)
+        return download[start:start+length]
+
+    part = tmp_path / "model.gguf.part"
+    log = tmp_path / "model.gguf.ranges"
+    part.write_bytes(download[:5]+b"wrong")
+    log.write_text("".join(f"{p} {hashlib.sha256(download[p:p+5]).hexdigest()}\n" for p in [0, 5]))
+    monkeypatch.setattr(downloader, "_range", fetch)
+    path = downloader.fetch(tmp_path, workers=2)
+    assert sorted(seen) == [5, 10, 15]
+    assert path.read_bytes() == download and not part.exists() and not log.exists()
+    seen.clear()
+    assert downloader.fetch(tmp_path) == path and not seen
+    path.write_bytes(b"x"*len(download))
+    with pytest.raises(ValueError, match="SHA-256"):
+        downloader.fetch(tmp_path)
+    assert not seen and path.read_bytes() == b"x"*len(download)
+
+
+def test_bad_digest_not_published(tmp_path, monkeypatch, download):
+    monkeypatch.setattr(downloader, "_range", lambda start, length: b"_" * length)
+    with pytest.raises(ValueError, match="SHA-256"):
+        downloader.fetch(tmp_path)
+    assert not (tmp_path / "model.gguf").exists()
+    assert not (tmp_path / "model.gguf.ranges").read_text()
+    monkeypatch.setattr(downloader, "_range", lambda start, length: download[start:start+length])
+    assert downloader.fetch(tmp_path).read_bytes() == download
+
+
+@pytest.mark.parametrize("code, bounds", [(200, "bytes 0-4/20"), (206, "bytes 5-9/20"), (206, "bytes 0-4/99")])
+def test_wrong_http_range(monkeypatch, download, code, bounds):
+    response = io.BytesIO(download[:5])
+    response.status = code
+    response.headers = {"Content-Range": bounds}
+    monkeypatch.setattr(downloader.urllib.request, "urlopen", lambda *a, **kw: response)
+    with pytest.raises(ValueError, match="byte range"):
+        downloader._range(0, 5)
+
+
+@pytest.mark.parametrize("name,answer,ok", [
+    ("arithmetic", "391\n", True),
+    ("arithmetic", "The answer is 391.", False),
+    ("fact", "Tokyo", True),
+    ("fact", "Tokyo.", False),
+    ("extraction", '{"quantity":3,"id":"A17","total":36}', True),
+    ("extraction", '{"quantity":3.0,"id":"A17","total":36}', False),
+    ("extraction", '{"quantity":1,"quantity":3,"id":"A17","total":36}', False),
+    ("extraction", "[]", False),
+    ("python", "[x ** 2 for x in xs if x % 2 == 0]", True),
+    ("python", "[x * x for x in xs if x % 2]", False),
+    ("python", "print(7)", False),
+    ("python", "not code!", False),
+])
+def test_strict_grading(name, answer, ok):
+    assert grade(name, answer) is ok
+
+
+def test_unfinished_answer_rejected():
+    model = SimpleNamespace(reset=lambda: None, memory=dict)
+
+    def complete(*args, **kwargs):
+        return {"message": {"content": "391"}, "finish_reason": "length", "usage": {}}
+
+    reply, = run(model, SimpleNamespace(complete=complete), ["arithmetic"], 16)
+    assert not reply["passed"]
+
+
+def test_token_rank_ties_and_shift():
+    assert score([2, 2, 1], 1)["rank"] == 2
+    assert score([0, 0, 0], 2)["nll"] == pytest.approx(math.log(3))
+    assert score([1, 3, 2], None) == {"choice": 1}
+    data = struct.pack("<6f", 0, 1, 2, 4, 3, 2)
+    model = SimpleNamespace(step=lambda t, **kw: (2, [0, 1, 2]) if t == 1 else (0, [4, 3, 2]))
+    result = compare(model, [1, 2], 3, io.BytesIO(data), 0)
+    assert result["top1"] == result["reference_agreement"] == 2
+    assert result["compared_logits"] == 6
+    assert result["max_absolute_error"] == 0
+    assert compare(model, [1, 2], 3, io.BytesIO(data))["scored_targets"] == 1
+    for raw in (data[:-1], data+b"x", struct.pack("<f", math.nan)+data[4:]):
+        with pytest.raises(ValueError):
+            compare(model, [1, 2], 3, io.BytesIO(raw))
+
+
+def test_reference_metadata():
+    pack = SimpleNamespace(weights={"output.weight": SimpleNamespace(shape=(3, 2))},
+                           sources=[SimpleNamespace(size=16)], metadata={"muse-glimmer.block_count": 2})
+    info = {"vocab": 3, "layers": 2, "model_bytes": 16, "tokens": [0, 1, 2]}
+
+    def header(**kwargs):
+        return read_header(io.BytesIO(json.dumps({**info, **kwargs}).encode()), pack)
+
+    assert header() == ([0, 1, 2], 3)
+    for changes in ({"vocab": 4}, {"layers": 1}, {"tokens": [3]}, {"tokens": [False]}):
+        with pytest.raises(ValueError):
+            header(**changes)

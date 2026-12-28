@@ -25,6 +25,8 @@ def test_muse_resident(tmp_path):
     errors = []
     with open_pack(path) as pack, MetalMuse(pack, runner, 8, batch_size=3) as engine:
         reference = Muse(pack, reference_matvec, 8)
+        memory = engine.memory()
+        assert memory['driver_rss_bytes'] > 0 and memory['metal_allocated_bytes'] >= engine.plan.arena_bytes
         prompt = [2, 7, 4, 8]
         for token in prompt:
             expected = reference.step(token)
@@ -36,6 +38,8 @@ def test_muse_resident(tmp_path):
         assert first == 4 * engine.plan.op_count
         assert engine.generate(prompt, 1) == [actual_token]
         assert engine.launches == first and engine.reused == 4
+        assert engine.last_generation["prefill_tokens_per_second"] is None
+        assert engine.last_generation["decode_tokens_per_second"] is None
         # Extending an identical prefix executes only new positions.
         prompt.append(actual_token)
         expected = reference.step(actual_token)
@@ -45,6 +49,9 @@ def test_muse_resident(tmp_path):
         before = engine.launches
         assert engine.generate([2, 7, 4], 2) == reference.generate([2, 7, 4], 2)
         assert engine.reused == 0 and engine.launches - before == 2 * engine.plan.op_count
+        assert engine.last_generation["prefill_positions"] == 3
+        assert engine.last_generation["decode_positions"] == 1
+        assert engine.last_generation["decode_tokens_per_second"] > 0
         # A batch wider than the two-position local window must preserve
         # the earliest query's old K/V entries until all queries finish.
         tokens = [7, 0, 2, 3, 4, 10, 8, 7]
@@ -66,6 +73,10 @@ def test_muse_resident(tmp_path):
         with pytest.raises(InterruptedError):
             engine.generate([2], 1, cancel=lambda: True)
         assert engine.launches == before
+        after = engine.memory()
+        assert after["driver_peak_rss_bytes"] >= memory["driver_peak_rss_bytes"] > 0
+        assert after["metal_allocated_bytes"] >= engine.plan.arena_bytes
+        assert after["metal_peak_observed_bytes"] >= after["metal_allocated_bytes"]
         print("PCC Metal", libraries, engine.launches, "launches, max logit error", max(errors))
     with pytest.raises(ValueError, match="closed"):
         engine.step(2)
