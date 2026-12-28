@@ -101,7 +101,9 @@ def matmul(x, w, base: int, n: int, d: int, reduction: str = SEQUENTIAL) -> list
     return out
 
 
-def rmsnorm(x, w, base: int, reduction: str = SEQUENTIAL) -> list[float]:
+def rmsnorm(
+    x, w, base: int, reduction: str = SEQUENTIAL, epsilon: float = RMS_EPS,
+) -> list[float]:
     size = len(x)
     if reduction == LANES:
         ss = lane_sum([f32(value * value) for value in x])
@@ -110,7 +112,7 @@ def rmsnorm(x, w, base: int, reduction: str = SEQUENTIAL) -> list[float]:
         for value in x:
             ss = f32(ss + f32(value * value))
     ss = f32(ss / float(size))
-    ss = f32(ss + RMS_EPS)
+    ss = f32(ss + epsilon)
     ss = f32(1.0 / sqrt_f32(ss))
     return [f32(w[base + j] * f32(ss * x[j])) for j in range(size)]
 
@@ -154,23 +156,26 @@ def argmax_allowed(logits, allowed) -> int:
     return best
 
 
-def _rotate(vec, i: int, c: float, s: float) -> None:
+def _rotate(vec, i: int, j: int, c: float, s: float) -> None:
     v0 = vec[i]
-    v1 = vec[i + 1]
+    v1 = vec[j]
     vec[i] = f32(f32(v0 * c) - f32(v1 * s))
-    vec[i + 1] = f32(f32(v0 * s) + f32(v1 * c))
+    vec[j] = f32(f32(v0 * s) + f32(v1 * c))
 
 
-def rope(q, k, cosines, sines, pos: int, head_size: int) -> None:
-    """Rotate ``q`` and ``k`` in place with the tables' row ``pos``."""
+def rope(q, k, cosines, sines, pos: int, head_size: int, split_half: bool = False) -> None:
+    """Rotate adjacent pairs (llama2.c) or the two halves of each head (HF)."""
     half = head_size // 2
-    for i in range(0, len(q), 2):
-        column = pos * half + (i % head_size) // 2
-        c = cosines[column]
-        s = sines[column]
-        _rotate(q, i, c, s)
-        if i < len(k):
-            _rotate(k, i, c, s)
+    for head in range(0, len(q), head_size):
+        for pair in range(half):
+            column = pos * half + pair
+            c = cosines[column]
+            s = sines[column]
+            i = head + (pair if split_half else 2 * pair)
+            j = i + (half if split_half else 1)
+            _rotate(q, i, j, c, s)
+            if i < len(k):
+                _rotate(k, i, j, c, s)
 
 
 def attention(
@@ -214,14 +219,18 @@ class Oracle:
     """The model of a checkpoint, run token by token with a KV cache."""
 
     def __init__(
-        self, config: Config, tensors: dict[str, tuple[float, ...]],
-        reduction: str = SEQUENTIAL,
+        self, config: Config, tensors: dict,
+        reduction: str = SEQUENTIAL, *, epsilon: float = RMS_EPS,
+        split_half: bool = False, stop_token: int | None = None,
     ) -> None:
         if reduction not in (SEQUENTIAL, LANES):
             raise ValueError(f"llama2.c oracle: unknown reduction {reduction!r}")
         self.config = config
         self.w = tensors
         self.reduction = reduction
+        self.epsilon = f32(epsilon)
+        self.split_half = split_half
+        self.stop_token = stop_token
         cache = config.seq_len * config.kv_dim
         self.key_cache = [[0.0] * cache for _ in range(config.n_layers)]
         self.value_cache = [[0.0] * cache for _ in range(config.n_layers)]
@@ -248,11 +257,11 @@ class Oracle:
         r = self.reduction
         x = list(w["token_embedding_table"][token * dim:(token + 1) * dim])
         for layer in range(c.n_layers):
-            xb = rmsnorm(x, w["rms_att_weight"], layer * dim, r)
+            xb = rmsnorm(x, w["rms_att_weight"], layer * dim, r, self.epsilon)
             q = matmul(xb, w["wq"], layer * dim * dim, dim, dim, r)
             k = matmul(xb, w["wk"], layer * kv_dim * dim, dim, kv_dim, r)
             v = matmul(xb, w["wv"], layer * kv_dim * dim, dim, kv_dim, r)
-            rope(q, k, w["freq_cis_real"], w["freq_cis_imag"], pos, c.head_size)
+            rope(q, k, w["freq_cis_real"], w["freq_cis_imag"], pos, c.head_size, self.split_half)
             keys = self.key_cache[layer]
             values = self.value_cache[layer]
             keys[pos * kv_dim:(pos + 1) * kv_dim] = k
@@ -260,18 +269,18 @@ class Oracle:
             xb = attention(q, keys, values, pos, c, r)
             out = matmul(xb, w["wo"], layer * dim * dim, dim, dim, r)
             x = [f32(x[i] + out[i]) for i in range(dim)]
-            xb = rmsnorm(x, w["rms_ffn_weight"], layer * dim, r)
+            xb = rmsnorm(x, w["rms_ffn_weight"], layer * dim, r, self.epsilon)
             hb = matmul(xb, w["w1"], layer * hidden * dim, dim, hidden, r)
             hb2 = matmul(xb, w["w3"], layer * hidden * dim, dim, hidden, r)
             out = matmul(swiglu(hb, hb2), w["w2"], layer * dim * hidden, hidden, dim, r)
             x = [f32(x[i] + out[i]) for i in range(dim)]
-        x = rmsnorm(x, w["rms_final_weight"], 0, r)
+        x = rmsnorm(x, w["rms_final_weight"], 0, r, self.epsilon)
         return matmul(x, w["wcls"], 0, dim, c.vocab_size, r)
 
     def generate(self, prompt: list[int], steps: int) -> tuple[list[int], list[list[float]]]:
         """llama2.c's greedy generation: the prompt is fed token by token, then
         each next token is the argmax of the logits, for at most ``steps``
-        positions or until the next token is ``BOS``. Returns the tokens
+        positions or until the configured stop token (llama2.c uses BOS). Returns the tokens
         produced after the prompt and the logits of every position run."""
         if not prompt:
             raise ValueError("llama2.c oracle: the prompt is empty")
@@ -292,7 +301,12 @@ class Oracle:
                 following = argmax(logits)
                 produced.append(following)
             pos += 1
-            if following == BOS:
+            # run.c stops at BOS even inside a prompt. A chat model can
+            # have EOS between earlier turns and stops only on generated EOS.
+            if self.stop_token is None:
+                if following == BOS:
+                    break
+            elif pos >= len(prompt) and following == self.stop_token:
                 break
             token = following
         return produced, rows

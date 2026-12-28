@@ -26,8 +26,9 @@ packages = ["pcc_llm"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-n 6 --dist=loadgroup -m 'not metal and not models and not gateway'"
+addopts = "-n 6 --dist=loadgroup -m 'not metal and not models and not gateway and not bf16'"
 markers = [
+    "bf16: require PCC with BF16 kernel support (13d74280 or later)",
     "gateway: require the pcc-gateway source package for host HTTP tests",
     "metal: compile with host PCC and execute on an Apple silicon Metal device",
     "models: require pinned stories15M and tokenizer files",

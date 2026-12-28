@@ -83,7 +83,47 @@ config, weights = read_checkpoint(data)
 print(config.dim, config.vocab_size)
 ```
 
-## Run a model
+## Inspect DeepSeek-Coder weights
+
+The dense [DeepSeek-Coder 1.3B Instruct checkpoint](https://huggingface.co/deepseek-ai/deepseek-coder-1.3b-instruct/tree/e063262dac8366fc1f28a4da0ff3c50ea66259ca)
+has a separate classifier and a single BF16 safetensors file. With the two
+files staged locally, run this from the repository root. It needs only
+Python's standard library and reads the header without reading any weights.
+
+```sh
+python -m examples.inspect_coder /path/to/config.json /path/to/model.safetensors
+```
+
+For that revision the expected result is 24 layers, width 2048, 16 heads,
+16384 positions and 219 tensors with 1,346,471,936 parameters. The reader
+checks shapes, layer names and exact payload coverage against the file size.
+It accepts nonempty BF16 tensors and a header up to 16 MiB. This structural
+check does not authenticate the file contents.
+
+`pcc_llm.coder_oracle.open_oracle(config_path, model_path, window)` is a
+CPython context manager for numerical tests. It maps the weights read-only,
+widens individual BF16 values on access and limits the cache and rotary
+tables to the requested window. It uses split-half RoPE, linear position
+scaling, the configured RMSNorm epsilon and the model's EOS token. Use
+small checkpoints for the reference forward pass.
+
+`pcc_llm.coder_weights.CoderWeights` binds BF16 views directly to a PCC
+file mapping. Its `classify` method projects one normalized hidden state
+into caller-owned f32 logits. Close the weights after the last launch.
+Keep the files unchanged while mapped. This path covers loading and the
+output projection. The tokenizer and full device forward pass are pending.
+
+For BF16 checks set `PYTHONPATH` to a checkout of
+[PCC 13d74280](https://github.com/allstoalls/pcc/tree/13d7428043c4f1911ad058b083fe659b940bf300).
+The first command checks the host and Metal source. The second needs
+Apple silicon, Metal and the shared performance lock.
+
+```sh
+uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -m 'not metal' tests/local_model/test_safetensors.py tests/local_model/test_deepseek_coder.py
+uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -m 'metal and bf16' tests/gpu_hardware/test_coder_weights.py
+```
+
+## Run a llama2.c model
 
 The engine and numerical oracle require PCC with GPU support. Use
 [PCC revision 0dba50e0f](https://github.com/allstoalls/pcc/tree/0dba50e0f9b7f049c4be80819af1400023f48285)
@@ -174,7 +214,7 @@ require actual device execution.
 ```sh
 uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -v tests/local_model
 uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -v -m models tests/local_model
-uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -v -m 'metal and not models and not gateway' tests/gpu_hardware
+uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -v -m 'metal and not models and not gateway and not bf16' tests/gpu_hardware
 uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -v -m 'metal and models' tests/gpu_hardware
 ```
 
