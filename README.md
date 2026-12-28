@@ -119,6 +119,47 @@ time. Import the engine with `from pcc_llm import engine`. The old
 `pcc.local_model` import has been retired. The [example](examples/generate.py)
 uses the in-process API. No HTTP server or GUI is required.
 
+## Loopback server
+
+`examples/serve.py` is the engine process entry point. It takes a model id,
+checkpoint path, tokenizer path and port, and binds only to `127.0.0.1`.
+The optional `pcc_llm.chat_server` module imports
+[pcc-gateway](https://github.com/allstoalls/pcc-gateway). The reader,
+tokenizer and in-process engine have no gateway dependency.
+
+One OS thread opens, uses and closes the engine. `GET /v1/models` reads its
+startup snapshot. `POST /v1/chat/completions` waits for acceptance before
+sending HTTP 200. The producer waits for the reader after each SSE chunk.
+A concurrent completion gets HTTP 503 with `engine_busy`, and a disconnect
+cancels the sequence. A failed device leaves the service unavailable.
+
+The host loopback test uses CPython sockets, the gateway's HTTP/1 connection
+and a test engine with fixed logits. Run it with the PCC sources above and
+a gateway checkout on the Python path. The host tests used gateway
+[d817383](https://github.com/allstoalls/pcc-gateway/tree/d8173835af73815549343497a9e3000e329672fb).
+
+```sh
+export PYTHONPATH="$PYTHONPATH:$(cd ../pcc-gateway && pwd)"
+uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -m gateway tests/local_model
+```
+
+**Native server qualification is pending.** The in-process compiler pin
+predates [PCC's support for waiting inside a generator](https://github.com/allstoalls/pcc/commit/f32f8d904).
+The gateway at d817383 also uses plain `next()` on a dynamic response
+iterator. Its consumer needs the resumable `virtual_thread.call(next, iterator)`
+boundary for a generator that waits. Keep these dependencies separate from
+the in-process gate until a pair passes the following test.
+
+Run the native test under the shared PCC performance lock on an Apple
+silicon host with Metal. It compiles the external entry point with host
+pcc0, serves a synthetic checkpoint on one carrier, checks an overflow,
+a second client during a stream, cancellation and retry, compares the
+response with the LANES oracle, and requires a clean stop on SIGTERM.
+
+```sh
+uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -m 'metal and gateway' tests/gpu_hardware/test_local_model_server.py
+```
+
 ## Validation
 
 Use the same `PYTHONPATH` as above. The default host checks install the source
@@ -133,7 +174,7 @@ require actual device execution.
 ```sh
 uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -v tests/local_model
 uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -v -m models tests/local_model
-uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -v -m 'metal and not models' tests/gpu_hardware
+uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -v -m 'metal and not models and not gateway' tests/gpu_hardware
 uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -v -m 'metal and models' tests/gpu_hardware
 ```
 

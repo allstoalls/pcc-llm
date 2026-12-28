@@ -79,3 +79,25 @@ def test_failed_device_is_unavailable_without_exposing_details(app, fixed_engine
         assert response.status == 503
         assert b"device detail" not in response.body
         assert json.loads(response.body)["error"]["code"] == "model_unavailable"
+
+
+def test_external_server_resolves_installed_engine_and_gateway(tmp_path, package_site, monkeypatch):
+    import os
+    from pathlib import Path
+    import shutil
+
+    import pcc_gateway
+    from pcc.frontends.python import pipeline_dependency_closure as closure
+
+    entry = tmp_path / "serve.py"
+    shutil.copyfile(Path(__file__).resolve().parents[2] / "examples/serve.py", entry)
+    gateway = Path(pcc_gateway.__file__).resolve().parent
+    monkeypatch.setenv("PCC_PACKAGE_SITE", os.pathsep.join([str(package_site), str(gateway.parent)]))
+    sources, modules = closure._collect_relative_module_closure(str(entry))
+    resolved = dict(zip(modules, sources, strict=True))
+    closure._expand_required_native_builtin_providers(sources, modules, resolved)
+    for name in ("chat_server", "chat_worker", "chat_exchange", "chat_engine", "chat", "engine", "grammar"):
+        assert Path(resolved["pcc_llm." + name]) == package_site / "pcc_llm" / (name + ".py")
+    assert Path(resolved["pcc_gateway.server"]) == gateway / "server.py"
+    assert Path(resolved["pcc_gateway.web.app"]) == gateway / "web" / "app.py"
+    assert "pcc_llm.llama2c_oracle" not in resolved
