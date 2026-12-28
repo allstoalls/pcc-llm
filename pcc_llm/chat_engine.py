@@ -18,12 +18,17 @@ stream stops without its final events.
 
 from __future__ import annotations
 
+from typing import Optional
+
+from pcc_llm.grammar import Constraint, constraint_complete, constraint_start
 from pcc_llm.chat import ChatCall, ChatStream, context_error, models_body, parse_chat
 from pcc_llm.engine import (
     ContextExceeded,
     Engine,
+    engine_bind_grammar,
     engine_cancel,
     engine_decode,
+    engine_decode_constrained,
     engine_detokenize,
     engine_identity,
     engine_limits,
@@ -35,7 +40,10 @@ from pcc_llm.engine import (
 class OpenedChat:
     """A request whose sequence the engine has started."""
 
-    def __init__(self, call: ChatCall, tokens: list[int], max_tokens: int) -> None:
+    def __init__(
+        self, call: ChatCall, tokens: list[int], max_tokens: int, constraint: Optional[Constraint],
+    ) -> None:
+        self.constraint = constraint
         self.call = call
         self.tokens = tokens
         self.max_tokens = max_tokens
@@ -56,11 +64,15 @@ def chat_open(engine: Engine, model_id: str, body: bytes) -> OpenedChat:
         max_tokens = engine_limits(engine).context_window - len(tokens)
         if max_tokens < 1:
             max_tokens = 1
+    constraint: Optional[Constraint] = None
+    if call.grammar is not None:
+        bound = engine_bind_grammar(engine, call.grammar)
+        constraint = constraint_start(bound, tokens[len(tokens) - 1])
     try:
         engine_prefill(engine, tokens, max_tokens)
     except ContextExceeded as exc:
         raise context_error(exc.window, exc.tokens, exc.max_tokens) from None
-    return OpenedChat(call, tokens, max_tokens)
+    return OpenedChat(call, tokens, max_tokens, constraint)
 
 
 def chat_stream(engine: Engine, opened: OpenedChat, call_id: str, created: int, write, cancel=None) -> None:
@@ -68,11 +80,21 @@ def chat_stream(engine: Engine, opened: OpenedChat, call_id: str, created: int, 
     write(stream.start())
     previous = opened.tokens[len(opened.tokens) - 1]
     count = 0
+    constraint = opened.constraint
+    reason = "stop"
     while True:
         if cancel is not None and cancel():
             engine_cancel(engine)
             return
-        token = engine_decode(engine)
+        if constraint is not None and constraint_complete(constraint):
+            break
+        if count == opened.max_tokens:
+            reason = "length"
+            break
+        if constraint is None:
+            token = engine_decode(engine)
+        else:
+            token = engine_decode_constrained(engine, constraint)
         if token is None:
             break
         count = count + 1
@@ -80,7 +102,4 @@ def chat_stream(engine: Engine, opened: OpenedChat, call_id: str, created: int, 
         if len(out) > 0:
             write(out)
         previous = token
-    reason = "stop"
-    if count == opened.max_tokens:
-        reason = "length"
     write(stream.finish(reason, len(opened.tokens), count))

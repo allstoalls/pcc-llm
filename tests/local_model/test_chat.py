@@ -68,6 +68,42 @@ def test_an_agent_request_is_joined_text():
     assert (call.max_tokens, call.include_usage) == (7, True)
 
 
+def test_response_format_compiles_without_changing_the_prompt():
+    from pcc_llm.grammar import grammar_accepts
+
+    plain = _parse()
+    assert plain.grammar is None
+    assert _parse(response_format={"type": "text"}).grammar is None
+    for strict in (True, False):
+        call = _parse(response_format={"type": "json_schema", "json_schema": {
+            "name": "extract_1-a", "description": "result", "strict": strict,
+            "schema": {"enum": ["yes"]},
+        }})
+        assert call.text == plain.text
+        assert grammar_accepts(call.grammar, b'"yes"')
+        assert not grammar_accepts(call.grammar, b'"no"')
+
+
+@pytest.mark.parametrize(("change", "field", "code"), [
+    ({"schema": None}, "schema", "invalid_value"),
+    ({"schema": {"type": "number"}}, "schema", "unsupported"),
+    ({"schema": {"type": "object", "required": [[]]}}, "schema", "unsupported"),
+    ({"schema": {"type": "string", "maxLength": 10**9}}, "schema", "unsupported"),
+    ({"name": "a b"}, "name", "invalid_value"),
+    ({"name": "x" * 65}, "name", "invalid_value"),
+    ({"description": 0}, "description", "invalid_value"),
+    ({"strict": 1}, "strict", "invalid_value"),
+    ({"extra": {}}, "extra", "unsupported"),
+])
+def test_bad_schema_is_a_typed_refusal(change, field, code):
+    spec = {"name": "x", "schema": {"type": "boolean"}}
+    spec.update(change)
+    with pytest.raises(chat.ChatError) as caught:
+        _parse(response_format={"type": "json_schema", "json_schema": spec})
+    error = caught.value
+    assert (error.status, error.code, error.param) == (400, code, "response_format.json_schema." + field)
+
+
 def test_budget_fields():
     assert _parse(max_completion_tokens=3).max_tokens == 3
     assert _parse(max_tokens=None).max_tokens is None
@@ -101,6 +137,11 @@ REFUSED = [
     (_body(max_tokens=2.0), 400, "invalid_value", "max_tokens"),
     (_body(max_completion_tokens=-1), 400, "invalid_value", "max_completion_tokens"),
     (_body(max_tokens=2, max_completion_tokens=2), 400, "invalid_value", "max_completion_tokens"),
+    (_body(response_format=True), 400, "invalid_value", "response_format"),
+    (_body(response_format={"type": "json_object"}), 400, "unsupported", "response_format.type"),
+    (_body(response_format={"type": "text", "json_schema": {}}), 400, "unsupported", "response_format.json_schema"),
+    (_body(response_format={"type": "json_schema"}), 400, "invalid_value", "response_format.json_schema"),
+    (_body(messages=[{"role": "user", "content": "\ud800"}]), 400, "invalid_value", "messages"),
     (_body(temperature=0.7), 400, "unsupported", "temperature"),
     (_body(temperature=False), 400, "unsupported", "temperature"),
     (_body(top_p=0.9), 400, "unsupported", "top_p"),

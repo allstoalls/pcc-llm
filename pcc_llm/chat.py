@@ -24,6 +24,8 @@ and raises ``ChatError`` for anything else:
   ``n`` only 1. ``seed`` and ``user`` change nothing and are accepted.
 - ``tools`` is a list of functions, and ``tool_choice`` may be ``"auto"`` or
   ``"none"``.
+- ``response_format`` may ask for ``text`` or for a named ``json_schema``
+  in the subset supported by ``grammar``. The schema always constrains decoding.
 - Any other field, or another value of these, is refused with
   ``unsupported`` and the field in ``param``: the engine never ignores a
   request it cannot honor.
@@ -53,14 +55,17 @@ from __future__ import annotations
 import json
 from typing import Optional
 
+from pcc_llm.grammar import Grammar, compile_schema
 from pcc_llm.trace import Identity, identity_fingerprint
 
 ROLES = ["system", "user", "assistant", "tool"]
 REQUEST_FIELDS = [
     "model", "messages", "stream", "stream_options", "max_tokens",
     "max_completion_tokens", "temperature", "top_p", "n", "seed", "user",
-    "tools", "tool_choice",
+    "tools", "tool_choice", "response_format",
 ]
+# One dense row of 256 transitions per state, shared by all nested schemas.
+MAX_CHAT_STATES = 8192
 
 
 class ChatError(ValueError):
@@ -77,10 +82,14 @@ class ChatError(ValueError):
 class ChatCall:
     """A checked request: its prompt text and how to answer it."""
 
-    def __init__(self, model: str, text: str, max_tokens: Optional[int], include_usage: bool) -> None:
+    def __init__(
+        self, model: str, text: str, max_tokens: Optional[int], include_usage: bool,
+        grammar: Optional[Grammar] = None,
+    ) -> None:
         self.model = model
         self.text = text
         self.max_tokens = max_tokens
+        self.grammar = grammar
         self.include_usage = include_usage
 
 
@@ -200,11 +209,54 @@ def _tool_text(tool, index: int) -> str:
     return json.dumps(function, separators=(",", ":"), ensure_ascii=False)
 
 
+def _response_grammar(value) -> Optional[Grammar]:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise _invalid("response_format", "'response_format' must be an object")
+    kind = value.get("type")
+    if kind != "text" and kind != "json_schema":
+        raise _unsupported("response_format.type", "only 'text' and 'json_schema' are supported")
+    for key in value:
+        if key != "type" and not (kind == "json_schema" and key == "json_schema"):
+            raise _unsupported(f"response_format.{key}", "unsupported response format field")
+    if kind == "text":
+        return None
+    param = "response_format.json_schema"
+    spec = value.get("json_schema")
+    if not isinstance(spec, dict):
+        raise _invalid(param, "'json_schema' must be an object")
+    for key in spec:
+        if key not in ("name", "description", "strict", "schema"):
+            raise _unsupported(f"{param}.{key}", "unsupported JSON schema field")
+    name = spec.get("name")
+    if not isinstance(name, str) or len(name) == 0 or len(name) > 64:
+        raise _invalid(param + ".name", "a schema name must have 1 to 64 characters")
+    for char in name:
+        if char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-":
+            raise _invalid(param + ".name", "use ASCII letters, digits, '_' or '-' in a schema name")
+    if "description" in spec and not isinstance(spec["description"], str):
+        raise _invalid(param + ".description", "a schema description must be a string")
+    if "strict" in spec and type(spec["strict"]) is not bool:
+        raise _invalid(param + ".strict", "'strict' must be a boolean")
+    schema = spec.get("schema")
+    if not isinstance(schema, dict):
+        raise _invalid(param + ".schema", "'schema' must be an object")
+    try:
+        return compile_schema(schema, MAX_CHAT_STATES)
+    except ValueError as exc:
+        raise _unsupported(param + ".schema", str(exc)) from None
+    except RecursionError:
+        raise _unsupported(param + ".schema", "the schema is nested too deeply") from None
+
+
 def parse_chat(body: bytes, model_id: str) -> ChatCall:
     """The checked request ``body``; ``ChatError`` for anything this engine
     does not serve as asked."""
     try:
         record = json.loads(body.decode("utf-8"))
+    except RecursionError:
+        raise _invalid("", "the request body is nested too deeply") from None
     except UnicodeDecodeError:
         raise _invalid("", "the request body is not UTF-8") from None
     except ValueError as exc:
@@ -274,7 +326,14 @@ def parse_chat(body: bytes, model_id: str) -> ChatCall:
             in_lead = False
             rest.append(text)
     parts = leading + tool_texts + rest
-    return ChatCall(model_id, "\n\n".join(parts), max_tokens, include_usage)
+    prompt = "\n\n".join(parts)
+    if "\0" in prompt:
+        raise _invalid("messages", "the prompt contains NUL")
+    try:
+        prompt.encode("utf-8")
+    except UnicodeEncodeError:
+        raise _invalid("messages", "the prompt contains an unpaired surrogate") from None
+    return ChatCall(model_id, prompt, max_tokens, include_usage, _response_grammar(record.get("response_format")))
 
 
 def _complete_utf8(data: bytes) -> int:
