@@ -13,12 +13,22 @@ from pcc.gpu_runtime.metal_device import (
     BINDING_INDEX,
     BINDING_KIND,
     BINDING_POINTER,
+    COMMAND_BUFFER_COMPLETED,
+    CONTEXT_QUEUE,
     MAPPING_BUFFERS,
+    _check_launch,
+    _encode_dispatch,
+    _pool_pop,
+    _pool_push,
+    _send,
+    _send_void,
+    _send_word,
+    _wait_enter,
+    _wait_leave,
     pcc_metal_device_buffer_contents,
     pcc_metal_device_buffer_create,
     pcc_metal_device_buffer_release,
     pcc_metal_device_close,
-    pcc_metal_device_dispatch_sync,
     pcc_metal_device_mapping_create,
     pcc_metal_device_mapping_locate,
     pcc_metal_device_mapping_release,
@@ -31,6 +41,7 @@ from pcc.gpu_runtime.metal_device import (
 from pcc.unsafe import (
     calloc,
     cstr,
+    frame_address,
     free,
     load_i64,
     load_ptr,
@@ -94,7 +105,15 @@ def process(ctx, state, header, plan) -> i64:
     records = stack_alloc(5 * BINDING_BYTES)
     grid = stack_alloc(24)
     group = stack_alloc(24)
-    command = stack_alloc(24)
+    batch_limit: i64 = load_i64(header, 80)
+    pitch: i64 = load_i64(header, 88)
+    final_ops: i64 = load_i64(header, 96)
+    group_limit: i64 = load_i64(header, 104)
+    if batch_limit < 1 or batch_limit > 64 or pitch < 1 or group_limit < 1:
+        return 29
+    if final_ops < 1 or final_ops >= count:
+        return 30
+    command = stack_alloc(536)
     loc = stack_alloc(16)
     # The ABI counts threadgroups, not threads. Exactly one 32-lane group per row.
     store_i64(grid, 0, 1)
@@ -104,7 +123,8 @@ def process(ctx, state, header, plan) -> i64:
     store_i64(group, 16, 1)
     bind_arg(records, 1, 1, arena, 0)
     bind_arg(records, 2, 1, tables, 0)
-    bind_arg(records, 4, 2, command, 16)
+    bind_arg(records, 4, 2, command, 24 + batch_limit * 8)
+    store_i64(grid, 16, batch_limit)
     # Resolve each tensor once. The first two plan words become a retained
     # buffer reference and its aligned byte offset for later positions.
     i: i64 = 0
@@ -118,32 +138,73 @@ def process(ctx, state, header, plan) -> i64:
             return 22
         store_ptr(row, 0, load_ptr(mapping, MAPPING_BUFFERS + 8 * load_i64(loc, 0)))
         store_i64(row, 8, load_i64(loc, 8))
+        # Validate the largest grid before publishing the session. Shorter
+        # batches only reduce z. The buffers and their offsets stay fixed.
+        bind_arg(records, 0, 1, load_ptr(row, 0), load_i64(row, 8))
+        bind_arg(records, 3, 2, ptr_add(row, 32), 64)
+        store_i64(grid, 8, load_i64(row, 16))
+        if _check_launch(ctx, pipeline, records, 5, grid, group) != 0:
+            return 31
         i = i + 1
     store_i64(command, 0, count)
     if send(command, 8) != 0:
         return 23
     position: i64 = 0
     while receive(command, 24) == 0:
-        token: i64 = load_i64(command, 0)
+        batch: i64 = load_i64(command, 0)
         pos: i64 = load_i64(command, 8)
         mode: i64 = load_i64(command, 16)
-        if token == -1:
-            return 0
-        if token < 0 or token >= vocab or pos < 0 or pos >= context:
+        if batch < 1 or batch > batch_limit or pos < 0 or pos > context - batch:
             return 24
-        if pos != 0 and pos != position:
+        if mode < 0 or mode > 2 or (pos != 0 and pos != position):
             return 25
+        if receive(ptr_add(command, 24), 8 * batch) != 0:
+            return 32
         i = 0
-        while i < count:
-            op = ptr_add(plan, i * 96)
-            if mode != 0 or load_i64(op, 24) == 0:
+        while i < batch:
+            token: i64 = load_i64(command, 24 + 8 * i)
+            if token < 0 or token >= vocab:
+                return 33
+            i = i + 1
+        store_i64(command, 16, pitch)
+        bind_arg(records, 4, 2, command, 24 + 8 * batch)
+        active: i64 = count
+        if mode == 0:
+            active = count - final_ops
+        i = 0
+        while i < active:
+            pool = _pool_push(ctx)
+            buffer = _send(ctx, load_ptr(ctx, CONTEXT_QUEUE), cstr("commandBuffer"))
+            if ptr_is_null(buffer):
+                _pool_pop(ctx, pool)
+                return 34
+            stop: i64 = i + group_limit
+            while i < active and i < stop:
+                op = ptr_add(plan, i * 96)
+                kind: i64 = load_i64(op, 24)
+                depth: i64 = batch
+                if kind == 1:
+                    depth = 1
+                elif kind == 2:
+                    depth = (batch + 3) // 4
                 bind_arg(records, 0, 1, load_ptr(op, 0), load_i64(op, 8))
                 bind_arg(records, 3, 2, ptr_add(op, 32), 64)
                 store_i64(grid, 8, load_i64(op, 16))
-                if pcc_metal_device_dispatch_sync(ctx, pipeline, records, 5, grid, group) != 0:
+                store_i64(grid, 16, depth)
+                if _encode_dispatch(ctx, buffer, pipeline, records, 5, grid, group) != 0:
+                    _pool_pop(ctx, pool)
                     return 26
-            i = i + 1
-        position = pos + 1
+                i = i + 1
+            _send_void(ctx, buffer, cstr("commit"))
+            wait: i64 = _wait_enter(ctx, frame_address())
+            _send_void(ctx, buffer, cstr("waitUntilCompleted"))
+            _wait_leave(ctx, wait)
+            status: i64 = _send_word(ctx, buffer, cstr("status"))
+            _pool_pop(ctx, pool)
+            if status != COMMAND_BUFFER_COMPLETED:
+                return 35
+        position = pos + batch
+        store_i64(command, 8, position)
         if mode == 0:
             if send(ptr_add(command, 8), 4) != 0:
                 return 28
@@ -185,9 +246,9 @@ def prepare(ctx, state, h, plan, src) -> i64:
 
 @c_abi_export("muse_main")
 def muse_main() -> i64:
-    header = stack_alloc(80)
+    header = stack_alloc(112)
     slot = stack_alloc(8)
-    if receive(header, 80) != 0:
+    if receive(header, 112) != 0:
         return 1
     count: i64 = load_i64(header, 48)
     size: i64 = load_i64(header, 40)

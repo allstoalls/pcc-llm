@@ -23,7 +23,7 @@ def test_muse_resident(tmp_path):
     path = tmp_path / "tiny.gguf"
     path.write_bytes(muse_image(layers=3, head_size=128))
     errors = []
-    with open_pack(path) as pack, MetalMuse(pack, runner, 8) as engine:
+    with open_pack(path) as pack, MetalMuse(pack, runner, 8, batch_size=3) as engine:
         reference = Muse(pack, reference_matvec, 8)
         prompt = [2, 7, 4, 8]
         for token in prompt:
@@ -44,7 +44,22 @@ def test_muse_resident(tmp_path):
         # Rewind past an evicted window. Recompute, skipping all intermediate logits.
         before = engine.launches
         assert engine.generate([2, 7, 4], 2) == reference.generate([2, 7, 4], 2)
-        assert engine.reused == 0 and engine.launches - before == 4 * engine.plan.op_count - 6
+        assert engine.reused == 0 and engine.launches - before == 2 * engine.plan.op_count
+        # A batch wider than the two-position local window must preserve
+        # the earliest query's old K/V entries until all queries finish.
+        tokens = [7, 0, 2, 3, 4, 10, 8, 7]
+        reference.reset()
+        oracle = [reference.step(token) for token in tokens]
+        engine.reset()
+        before = engine.counters()
+        token, logits = engine.prefill(tokens, logits=True)
+        assert token == oracle[-1].index(max(oracle[-1]))
+        assert logits == pytest.approx(oracle[-1], abs=1e-5)
+        assert engine.command_buffers - before["command_buffers"] == 3
+        assert engine.launches - before["metal_launches"] == 2*engine.plan.body_count + engine.plan.op_count
+        engine.reset()
+        assert engine.prefill(tokens[:4], project_last=False) is None
+        assert engine.prefill(tokens[4:], logits=True)[1] == pytest.approx(logits, abs=1e-6)
         before = engine.launches
         with pytest.raises(ValueError, match="budget"):
             engine.generate([2] * 8, 1)
@@ -54,3 +69,9 @@ def test_muse_resident(tmp_path):
         print("PCC Metal", libraries, engine.launches, "launches, max logit error", max(errors))
     with pytest.raises(ValueError, match="closed"):
         engine.step(2)
+    with open_pack(path) as pack, MetalMuse(pack, runner, 8, batch_size=5, kv_dtype="f16") as half:
+        half.prefill(tokens[:2], project_last=False)
+        token, logits = half.prefill(tokens[2:], logits=True)
+        assert token == oracle[-1].index(max(oracle[-1]))
+        assert logits == pytest.approx(oracle[-1], abs=0.002)
+        assert half.command_buffers == 3

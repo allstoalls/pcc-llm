@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import struct
 
 import pytest
@@ -132,13 +133,95 @@ def test_plan_bounds(tmp_path):
     path = tmp_path / "muse.gguf"
     path.write_bytes(muse_image())
     with open_pack(path) as pack:
-        plan = MusePlan(pack, 8)
-        assert plan.op_count == 39
-        assert plan.floats - MusePlan(pack, 4).floats == 4 * 2 * 128
+        plan = MusePlan(pack, 8, batch_size=1)
+        assert plan.op_count == 35
+        assert plan.floats - MusePlan(pack, 4, batch_size=1).floats == 4 * 2 * 128
         records = list(struct.iter_unpack("<4q12I4f", plan.records))
-        assert [r[4] for r in records if r[3]] == [5, 3, 11]
+        assert [r[4] for r in records if r[3] == 1] == [13, 3, 11]
         assert all(0 <= r[0] < r[0]+r[1] <= path.stat().st_size for r in records)
         assert all(max(r[5], r[6], r[11]) < plan.floats for r in records)
         for bad in [0, True, 9]:
             with pytest.raises(ValueError):
                 MusePlan(pack, bad)
+
+
+def test_muse_batch_layout_and_budget(tmp_path):
+    path = tmp_path / "tiny.gguf"
+    path.write_bytes(muse_image())
+    with open_pack(path) as pack:
+        plan = MusePlan(pack, 8, batch_size=3)
+        half = MusePlan(pack, 8, batch_size=3, kv_dtype="f16")
+        # Four local slots (2 visible + 2 extra) and 8 global slots.
+        assert plan.kv_bytes == (4 + 8) * 2 * 128 * 4
+        assert half.kv_bytes * 2 == plan.kv_bytes
+        assert plan.scratch_bytes == 3 * 4 * (256*2 + 256*2)
+        assert plan.buffer_bytes - half.buffer_bytes == half.kv_bytes
+        assert plan.describe()["mapped_file_bytes"] == path.stat().st_size
+        assert MusePlan(pack, 8, batch_size=3, budget_bytes=plan.buffer_bytes).buffer_bytes == plan.buffer_bytes
+        with pytest.raises(MemoryError):
+            MusePlan(pack, 8, batch_size=3, budget_bytes=plan.buffer_bytes-1)
+        assert MusePlan(pack, 8, batch_size=64).batch_size == 8
+        for bad in [0, True, -2, 65, 1.5]:
+            with pytest.raises(ValueError):
+                MusePlan(pack, 8, batch_size=bad)
+        with pytest.raises(ValueError):
+            MusePlan(pack, 8, kv_dtype="int4")
+        with pytest.raises(ValueError):
+            MusePlan(pack, 8, budget_bytes=False)
+
+
+def test_batch_validation_splits():
+    from scripts.verify_muse_batch import split_cases
+
+    cases = split_cases(16, 100)
+    assert len(set(cases)) == len(cases) == 100
+    assert all(0 <= cut < end <= 16 for end, cut in cases)
+    assert split_cases(17, 1) == [(17, 0)]
+    with pytest.raises(ValueError):
+        split_cases(3, 7)
+
+
+def test_reference_truncation_and_identity(tmp_path):
+    from scripts.verify_muse_batch import load_reference
+
+    path, data = tmp_path / "tiny.gguf", tmp_path / "ref"
+    path.write_bytes(muse_image())
+    with open_pack(path) as pack:
+        def write(values, **changes):
+            info = {"model_bytes": path.stat().st_size, "tokens": [1], "vocab": 11, "layers": 2, **changes}
+            data.write_bytes(json.dumps(info).encode()+b"\n"+values)
+
+        write(bytes(44))
+        ids, rows = load_reference(data, pack)
+        assert ids == [1] and rows[0] == (0.0,)*11
+        for raw in (bytes(43), bytes(45), struct.pack("<f", math.nan) + bytes(40)):
+            write(raw)
+            with pytest.raises(ValueError):
+                load_reference(data, pack)
+        write(bytes(44), layers=3)
+        with pytest.raises(ValueError):
+            load_reference(data, pack)
+
+
+def test_warm_measurement_excludes_first_iteration(monkeypatch):
+    from scripts import measure_muse
+
+    ticks = iter([0, 90, 200, 200, 210, 230, 230, 240, 260])
+    monkeypatch.setattr(measure_muse.time, "perf_counter_ns", lambda: next(ticks))
+
+    class Model:
+        reused = 0
+
+        def generate(self, tokens, count):
+            assert tokens == [2, 3] and count == 1
+            return [1]
+
+        def step(self, token):
+            return token+1
+
+    result = measure_muse.measure(Model(), [2, 3], 2, 2)
+    assert result["generated_ids"] == [1, 2, 3]
+    assert result["samples_ns"] == [(10, 20), (10, 20)]
+    assert result["median_decode_ms_per_token"] == 0.00001
+    with pytest.raises(ValueError):
+        measure_muse.measure(Model(), [2], 0, 1)

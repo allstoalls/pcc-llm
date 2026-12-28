@@ -40,28 +40,65 @@ def build_muse_runner(directory):
     return binary
 
 
-# All offsets in the arena are f32 indices. Each dispatch uses exactly
-# one SIMD group per output row, head, or vector.
-_SOURCE = DECODE_SOURCE + """
+# Arena offsets use 32-bit words. K and V are interleaved per position.
+# Projection groups unpack a weight once for up to four prompt positions.
+_KERNEL = """
+inline void store_projection(device float *arena, constant uint *p,
+                             uint slot, uint pos, uint pitch, uint row, float v) {
+    if (p[11]) {
+        auto cache = reinterpret_cast<device kv_t *>(arena+p[2]);
+        cache[(ulong(pos % p[11])*2+1)*p[9]+row] = kv_t(v);
+    } else {
+        uint dst = p[2]+slot*pitch+row;
+        // Each projected row has one writer. The attention gate consumes
+        // the completed attention row, and FFN up consumes its gate row.
+        if (p[7] == 1) v = arena[dst]/(1 + exp(-v));
+        if (p[7] == 2) {
+            float gate = arena[dst];
+            v = gate * (v/(1 + exp(-gate)));
+        }
+        arena[dst] = v;
+    }
+}
+
 kernel void muse(device const uchar *w [[buffer(0)]],
                  device float *arena [[buffer(1)]],
                  device const uchar *grids [[buffer(2)]],
                  constant uint *p [[buffer(3)]],
-                 constant uint4 &step [[buffer(4)]],
-                 uint2 tid [[thread_position_in_grid]]) {
-    uint lane = tid.x, row = tid.y, token = step.x, pos = step.z;
+                 constant uint *step [[buffer(4)]],
+                 uint3 tid [[thread_position_in_grid]]) {
+    uint lane = tid.x, row = tid.y;
+    uint batch = step[0], pitch = step[4];
     uint op = p[0], n = p[3], type = p[4], stride = p[5];
+    uint slot = op == 2 ? 4*tid.z : (op == 3 || op == 13 ? batch-1 : tid.z);
+    uint pos = step[2]+slot;
+    uint window = p[8], kv = p[9], ring = p[11];
     auto table = grids + p[6];
-    auto x = arena + p[1];
-    auto y = arena + p[2];
+    auto x = arena + p[1] + slot*pitch;
+    auto y = arena + p[2] + ((op == 3 || (ring && (op == 7 || op == 2))) ? 0 : slot*pitch);
     auto extra = arena + p[7];
-    uint window = p[8], kv = p[9];
     float eps = as_type<float>(p[12]), base = as_type<float>(p[13]);
     if (op == 1) {
-        auto emb = w + ulong(token)*stride;
+        auto emb = w + ulong(step[6+2*slot])*stride;
         for (uint j=lane; j<n; j+=32) y[j] = weight(emb,j,type,table);
     } else if (op == 2 || op == 3) {
         auto weights = w + ulong(row)*stride;
+        if (op == 2 && slot+1 < batch) {
+            uint take = min(batch-slot,4u);
+            float4 acc = 0;
+            for (uint j=lane; j<n; j+=32) {
+                float a = weight(weights,j,type,table);
+                acc.x += a*x[j];
+                acc.y += a*x[pitch+j];
+                if (take>2) acc.z += a*x[2*pitch+j];
+                if (take>3) acc.w += a*x[3*pitch+j];
+            }
+            float4 v = simd_sum(acc);
+            if (lane == 0)
+                for (uint t=0; t<take; ++t)
+                    store_projection(arena,p,slot+t,pos+t,pitch,row,v[t]);
+            return;
+        }
         float a = 0;
         for (uint j=lane; j<n; j+=32) a += x[j] * weight(weights,j,type,table);
         float v = simd_sum(a);
@@ -70,9 +107,11 @@ kernel void muse(device const uchar *w [[buffer(0)]],
             v *= as_type<float>(p[14]);
             if (cap > 0) v = cap * tanh(v / cap);
         }
-        if (window != 0) y += (pos%window)*2*kv;
-        if (lane == 0) y[row] = v;
-    } else if (op == 4 || op == 5 || op == 6) {
+        if (lane == 0) {
+            if (op == 3) y[row] = v;
+            else store_projection(arena,p,slot,pos,pitch,row,v);
+        }
+    } else if (op == 4 || op == 5 || op == 6 || op == 13) {
         float ss = 0;
         for (uint j=lane; j<n; j+=32) ss += x[j]*x[j];
         float inv = rsqrt(simd_sum(ss)/float(n) + eps);
@@ -84,8 +123,9 @@ kernel void muse(device const uchar *w [[buffer(0)]],
         }
     } else if (op == 7) {
         x += row*n;
-        y += row*n;
-        if (window != 0) y += (pos%window)*2*kv;
+        auto keys = reinterpret_cast<device kv_t *>(y);
+        if (ring) keys += ulong(pos%ring)*2*kv + row*n;
+        else y += row*n;
         float ss = 0;
         for (uint j=lane; j<n; j+=32) ss += x[j]*x[j];
         float inv = rsqrt(simd_sum(ss)/float(n) + eps);
@@ -95,8 +135,13 @@ kernel void muse(device const uchar *w [[buffer(0)]],
             if (base > 0) {
                 float angle = float(pos) * pow(base, -float(j)/float(n));
                 float c = cos(angle), s = sin(angle);
-                y[j] = a*c-b*s;
-                y[j+1] = a*s+b*c;
+                float first = a*c-b*s;
+                b = a*s+b*c;
+                a = first;
+            }
+            if (ring) {
+                keys[j] = kv_t(a);
+                keys[j+1] = kv_t(b);
             } else {
                 y[j] = a;
                 y[j+1] = b;
@@ -106,12 +151,12 @@ kernel void muse(device const uchar *w [[buffer(0)]],
         // Online softmax uses the same bounded storage for local and full attention.
         x += row*n;
         y += row*n;
-        extra += (row/p[10])*n;
+        auto cache = reinterpret_cast<device kv_t *>(extra) + (row/p[10])*n;
         float m = -INFINITY, denom = 0;
         float4 weighted = 0;
         uint start = pos+1 > window ? pos+1-window : 0;
         for (uint t=start; t<=pos; ++t) {
-            auto k = extra + (t%window)*2*kv;
+            auto k = cache + ulong(t%ring)*2*kv;
             float qk = 0;
             for (uint j=lane; j<n; j+=32) qk += x[j]*k[j];
             float score = simd_sum(qk)*rsqrt(float(n));
@@ -123,22 +168,24 @@ kernel void muse(device const uchar *w [[buffer(0)]],
                 weighted[j/32] = weighted[j/32]*left + right*k[kv+j];
         }
         for (uint j=lane; j<n; j+=32) y[j] = weighted[j/32]/denom;
-    } else if (op == 9 || op == 10) {
-        for (uint j=lane; j<n; j+=32) {
-            float g = extra[j];
-            float a = x[j]/(1 + exp(-g));
-            y[j] = op == 10 ? g*a : a;
-        }
-    } else if (op == 11) {
+    } else if (op == 11 || op == 12) {
+        // Reduce stripes of a large vocabulary, then their winning indices.
         float best = -INFINITY;
         uint which = ~0u;
-        for (uint j=lane; j<n; j+=32) {
-            if (x[j] > best) { best = x[j]; which = j; }
-            if (!isfinite(x[j])) best = INFINITY;
+        auto winners = reinterpret_cast<device uint *>(extra);
+        for (uint i=row*32+lane; i<n; i+=32*p[10]) {
+            uint j = op == 11 ? i : winners[i];
+            if (j == ~0u || !isfinite(x[j])) {
+                best = INFINITY;
+            } else if (x[j] > best || (x[j] == best && j < which)) {
+                best = x[j];
+                which = j;
+            }
         }
         float largest = simd_max(best);
         uint result = simd_min(best == largest ? which : ~0u);
-        if (lane == 0) y[0] = as_type<float>(isfinite(largest) ? result : ~0u);
+        if (lane == 0)
+            reinterpret_cast<device uint *>(y)[row] = isfinite(largest) ? result : ~0u;
     }
 }
 """
@@ -159,30 +206,51 @@ _TABLES, _OFFSETS = _codebooks()
 class MusePlan:
     """Static dispatches over one GGUF mapping and a session-owned arena."""
 
-    def __init__(self, pack, context):
+    group_limit = 128
+
+    def __init__(self, pack, context, *, batch_size=8, kv_dtype="f32", budget_bytes=None):
         self.layout = c = MuseLayout(pack)
         c.check_encodings()
         if len(pack.sources) != 1 or c.size > 128:
             raise ValueError("resident Muse requires one GGUF file and head size <= 128")
         if type(context) is not int or not 0 < context <= c.context:
             raise ValueError("invalid Muse context")
+        if type(batch_size) is not int or not 1 <= batch_size <= 64:
+            raise ValueError("Muse batch_size must be in 1..64")
+        if kv_dtype not in ("f32", "f16"):
+            raise ValueError("Muse kv_dtype must be f32 or f16")
         self.context = context
+        self.batch_size = min(batch_size, context)
+        self.kv_dtype = kv_dtype
         self.records = bytearray()
         self.floats = 0
         self.file_bytes = pack.sources[0].size
         self.overlap = 0
         width, ff, q, kv = c.width, c.hidden, c.heads * c.size, c.kv * c.size
-        x, z, residual = (self.alloc(width) for _ in range(3))
-        query, attended, gate = (self.alloc(q) for _ in range(3))
-        scratch = self.alloc(max(q, kv))
-        up, hidden = self.alloc(ff), self.alloc(ff)
+        # Q/K projection scratch dies before attention output, and query
+        # dies before the MLP. Gated projections consume their destination
+        # in place. Residual projections replace the dead normalized input.
+        x, z = self.alloc(width), self.alloc(width)
+        residual = z
+        scratch = attended = self.alloc(max(q, kv))
+        query = hidden = self.alloc(max(ff, q))
+        self.pitch = self.floats
+        self.alloc(self.pitch * (self.batch_size - 1))
+        self.scratch_bytes = self.floats * 4
+        stripes = min(256, (c.vocab + 1023) // 1024)
         self.output = self.alloc(c.vocab + 1)
+        winners = self.alloc(stripes) if stripes > 1 else self.output + c.vocab
+        cache_start = self.floats
         self.add(1, 0, z, width, "token_embd")
         self.add(4, z, x, width, eps=c.eps)
         for i, local in enumerate(c.local):
             prefix = f"blk.{i}."
             window = min(context, c.window) if local else context
-            cache = self.alloc(2 * window * kv)
+            # The earliest query of a batch still needs old keys while
+            # the last position's keys are being written. Extra slots
+            # keep them disjoint, even for batches wider than the window.
+            ring = min(context, window + self.batch_size - 1)
+            cache = self.alloc((2 if kv_dtype == "f32" else 1) * ring * kv)
             base = c.base if local else 0.0
             self.add(5, x, z, width, prefix+"attn_norm", eps=c.eps)
             self.add(2, z, scratch, width, prefix+"attn_q", rows=q)
@@ -190,24 +258,51 @@ class MusePlan:
                      eps=c.eps, base=base)
             self.add(2, z, scratch, width, prefix+"attn_k", rows=kv)
             self.add(7, scratch, cache, c.size, prefix+"attn_k_norm", rows=c.kv,
-                     window=window, kv=kv, eps=c.eps, base=base)
-            self.add(2, z, cache+kv, width, prefix+"attn_v", rows=kv, window=window, kv=kv)
+                     ring=ring, kv=kv, eps=c.eps, base=base)
+            self.add(2, z, cache, width, prefix+"attn_v", rows=kv, ring=ring, kv=kv)
             self.add(8, query, attended, c.size, rows=c.heads, extra=cache, window=window,
-                     kv=kv, ratio=c.heads//c.kv)
-            self.add(2, z, gate, width, prefix+"attn_gate", rows=q)
-            self.add(9, attended, attended, q, extra=gate)
+                     ring=ring, kv=kv, ratio=c.heads//c.kv)
+            self.add(2, z, attended, width, prefix+"attn_gate", rows=q, extra=1)
             self.add(2, attended, residual, q, prefix+"attn_output", rows=width)
             self.add(6, residual, x, width, prefix+"post_attention_norm", eps=1e-8)
             self.add(5, x, z, width, prefix+"ffn_norm", eps=c.eps)
             self.add(2, z, hidden, width, prefix+"ffn_gate", rows=ff)
-            self.add(2, z, up, width, prefix+"ffn_up", rows=ff)
-            self.add(10, up, hidden, ff, extra=hidden)
+            self.add(2, z, hidden, width, prefix+"ffn_up", rows=ff, extra=2)
             self.add(2, hidden, residual, ff, prefix+"ffn_down", rows=width)
             self.add(6, residual, x, width, prefix+"post_ffw_norm", eps=1e-8)
-        self.add(5, x, z, width, "output_norm", eps=c.eps, final=True)
+        self.kv_bytes = (self.floats - cache_start) * 4
+        self.arena_bytes = self.floats * 4
+        self.buffer_bytes = self.arena_bytes + len(_TABLES)
+        if budget_bytes is not None:
+            if type(budget_bytes) is not int or budget_bytes < 1:
+                raise ValueError("invalid Muse buffer budget")
+            if self.buffer_bytes > budget_bytes:
+                raise MemoryError(f"Muse needs {self.buffer_bytes} buffer bytes, budget {budget_bytes}")
+        self.body_count = len(self.records) // 96
+        self.add(13, x, z, width, "output_norm", eps=c.eps, final=True)
         self.add(3, z, self.output, width, "output", rows=c.vocab, final=True)
-        self.add(11, self.output, self.output+c.vocab, c.vocab, final=True)
+        self.add(11, self.output, winners, c.vocab, rows=stripes, ratio=stripes, final=True)
+        if stripes > 1:
+            self.add(12, self.output, self.output+c.vocab, stripes, extra=winners, final=True)
         self.op_count = len(self.records) // 96
+        if self.op_count > 65536:
+            raise ValueError("Muse dispatch plan too long")
+
+    def describe(self):
+        return {
+            "context": self.context,
+            "batch_size": self.batch_size,
+            "kv_dtype": self.kv_dtype,
+            "kv_bytes": self.kv_bytes,
+            "scratch_bytes": self.scratch_bytes,
+            "arena_bytes": self.arena_bytes,
+            "codebook_bytes": len(_TABLES),
+            "buffer_bytes": self.buffer_bytes,
+            "mapped_file_bytes": self.file_bytes,
+            "body_dispatches": self.body_count,
+            "dispatches_with_head": self.op_count,
+            "dispatches_per_command_limit": self.group_limit,
+        }
 
     def alloc(self, count):
         offset = self.floats
@@ -217,7 +312,7 @@ class MusePlan:
         return offset
 
     def add(self, op, src, dst, width, name=None, *, rows=1, extra=0, window=0,
-            kv=0, ratio=1, eps=0.0, base=0.0, final=False):
+            kv=0, ratio=1, ring=0, eps=0.0, base=0.0, final=False):
         offset, size, code, stride, grid = 0, 1, 0, 0, 0
         if name:
             w = self.layout.tensors[name]
@@ -226,16 +321,19 @@ class MusePlan:
             grid = _OFFSETS.get(w.encoding, 0)
             offset, size = w.span.offset, w.span.size
             self.overlap = max(self.overlap, (size + 16383) // 16384 * 16384)
-        self.records.extend(struct.pack("<4q12I4f", offset, size, rows, final,
+        kind = 1 if final else 2 if op == 2 else 0
+        self.records.extend(struct.pack("<4q12I4f", offset, size, rows, kind,
                                         op, src, dst, width, code, stride, grid, extra,
-                                        window, kv, ratio, 0, eps, base,
+                                        window, kv, ratio, ring, eps, base,
                                         self.layout.scale, self.layout.cap))
 
     def setup(self, fd):
-        source = _SOURCE.encode("utf8")
-        header = struct.pack("<10q", fd, self.file_bytes, self.overlap, self.floats*4,
+        scalar = "float" if self.kv_dtype == "f32" else "half"
+        source = (DECODE_SOURCE + f"\nusing kv_t = {scalar};\n" + _KERNEL).encode("utf8")
+        header = struct.pack("<14q", fd, self.file_bytes, self.overlap, self.arena_bytes,
                              len(_TABLES), len(source), self.op_count, self.output*4,
-                             self.layout.vocab, self.context)
+                             self.layout.vocab, self.context, self.batch_size, self.pitch,
+                             self.op_count-self.body_count, self.group_limit)
         return header + source + _TABLES + self.records
 
 
@@ -243,8 +341,10 @@ class MusePlan:
 class MetalMuse:
     """One resident sequence. Use as a context manager within open_pack()."""
 
-    def __init__(self, pack, runner, context, *, timeout=120):
-        self.plan = MusePlan(pack, context)
+    def __init__(self, pack, runner, context, *, timeout=120, batch_size=8,
+                 kv_dtype="f32", budget_bytes=None):
+        self.plan = MusePlan(pack, context, batch_size=batch_size, kv_dtype=kv_dtype,
+                             budget_bytes=budget_bytes)
         if timeout <= 0:
             raise ValueError("expected a positive device timeout")
         self.timeout = timeout
@@ -253,6 +353,9 @@ class MetalMuse:
         self._choice = None
         self.reused = 0
         self.launches = 0
+        self.command_buffers = 0
+        self.batches = 0
+        self.positions = 0
         self.stops = {pack.metadata.get("tokenizer.ggml." + name + "_token_id")
                       for name in ("eos", "eot")}
         fd = pack.sources[0].stream.fileno()
@@ -315,36 +418,69 @@ class MetalMuse:
             self.close()
             raise
 
-    def step(self, token, *, logits=False, prefill=False, cancel=None):
-        if self._process is None:
-            raise ValueError("closed Muse session")
+    def _submit(self, tokens, mode, cancel):
         n = self.plan.layout.vocab
-        if type(token) is not int or not 0 <= token < n:
-            raise ValueError("invalid Muse token")
-        if self.position >= self.plan.context:
-            raise ValueError("Muse context exceeded")
-        if prefill and logits:
-            raise ValueError("prefill skips logits")
-        mode = 0 if prefill else 2 if logits else 1
-        command = struct.pack("<3q", token, self.position, mode)
-        reply = self._exchange(command, 4 * (n+1 if logits else 1), cancel)
-        self.position += 1
-        self.launches += self.plan.op_count - (3 if prefill else 0)
-        self._history.append(token)
-        if prefill:
-            if struct.unpack("<I", reply)[0] != self.position - 1:
+        count = len(tokens)
+        command = struct.pack(f"<{count+3}q", count, self.position, mode, *tokens)
+        reply = self._exchange(command, 4 * (n+1 if mode == 2 else 1), cancel)
+        self.position += count
+        self.positions += count
+        self.batches += 1
+        ops = self.plan.op_count if mode else self.plan.body_count
+        self.launches += ops
+        self.command_buffers += (ops + self.plan.group_limit - 1) // self.plan.group_limit
+        self._history.extend(tokens)
+        if not mode:
+            self._choice = None
+            if struct.unpack("<I", reply)[0] != self.position:
                 self.close()
                 raise RuntimeError("invalid prefill acknowledgement")
-            self._choice = None
             return None
         choice, = struct.unpack_from("<I", reply, len(reply)-4)
         if choice >= n:
             self.close()
             raise ArithmeticError("nonfinite Muse logits")
         self._choice = choice
-        if logits:
+        if mode == 2:
             return choice, list(struct.unpack_from(f"<{n}f", reply))
         return choice
+
+    def reset(self):
+        """Start at position zero. Causal masks exclude all stale ring entries."""
+        self.position = 0
+        self._history.clear()
+        self._choice = None
+        self.reused = 0
+
+    def prefill(self, tokens, *, logits=False, project_last=True, cancel=None):
+        """Append tokens in chunks. Intermediate chunks never run the output head."""
+        if self._process is None:
+            raise ValueError("closed Muse session")
+        if not tokens or len(tokens) + self.position > self.plan.context:
+            raise ValueError("invalid Muse prefill length")
+        if any(type(t) is not int or not 0 <= t < self.plan.layout.vocab for t in tokens):
+            raise ValueError("invalid Muse token")
+        if logits and not project_last:
+            raise ValueError("prefill without a projection cannot return logits")
+        limit = self.plan.batch_size
+        for start in range(0, len(tokens), limit):
+            if cancel is not None and cancel():
+                raise InterruptedError("Muse inference cancelled")
+            chunk = tokens[start:start+limit]
+            if project_last and start + len(chunk) == len(tokens):
+                return self._submit(chunk, 2 if logits else 1, cancel)
+            self._submit(chunk, 0, cancel)
+
+    def step(self, token, *, logits=False, prefill=False, cancel=None):
+        if self._process is None:
+            raise ValueError("closed Muse session")
+        if type(token) is not int or not 0 <= token < self.plan.layout.vocab:
+            raise ValueError("invalid Muse token")
+        if self.position >= self.plan.context:
+            raise ValueError("Muse context exceeded")
+        if prefill and logits:
+            raise ValueError("prefill skips logits")
+        return self._submit([token], 0 if prefill else 2 if logits else 1, cancel)
 
     def generate(self, tokens, count, cancel=None):
         if (not tokens or type(count) is not int or count <= 0
@@ -359,18 +495,18 @@ class MetalMuse:
         # A circular local cache cannot rewind after a divergent turn. Only
         # reuse the complete retained prefix, with its last computed choice.
         if self._choice is None or self._history != list(tokens[:self.position]):
-            self.position = 0
-            self._history.clear()
-            self._choice = None
+            self.reset()
         self.reused = self.position
         if self.position < len(tokens):
-            for token in tokens[self.position:-1]:
-                self.step(token, prefill=True, cancel=cancel)
-            self.step(tokens[-1], cancel=cancel)
+            self.prefill(tokens[self.position:], cancel=cancel)
         result = [self._choice]
         while len(result) < count and result[-1] not in self.stops:
             result.append(self.step(result[-1], cancel=cancel))
         return result
+
+    def counters(self):
+        return {"metal_launches": self.launches, "command_buffers": self.command_buffers,
+                "positions": self.positions, "batches": self.batches, "reused": self.reused}
 
     def close(self):
         process, self._process = self._process, None

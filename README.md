@@ -400,7 +400,7 @@ Decoding is greedy. EOM separates messages, while EOT and EOS end a turn.
 ### Resident Metal execution
 
 For generation, put a PCC checkout with the freestanding Metal device
-runtime on `PYTHONPATH`. The local checks used PCC `5aca27dee`, CPython
+runtime on `PYTHONPATH`. The batched checks used PCC `fed7b5d92`, CPython
 3.15.3 and Apple silicon. The Python host indexes the file, handles text
 and controls the session. The PCC self backend builds one arm64 executable
 with a private command pipe and the native Metal runtime. The executable
@@ -409,8 +409,49 @@ activations and KV state accessible to the device throughout the session.
 Embedding lookup, RMS norms, Q/K rotation on local layers, global attention
 without rotation, grouped-query attention, gating, residuals, SwiGLU, logit
 softcap and greedy selection all execute in Metal. Prefill skips the output
-head except at the last prompt position. Dispatches are synchronous and
-prefill runs one position at a time. The host can request logits for tests.
+head except at the last prompt position. The host can request logits for
+tests. Multiple dispatches share a command buffer and one completion wait.
+Each command contains up to 128 dispatches. A failed command closes the
+session before any output from that chunk can be reused.
+
+#### Prompt batches and session memory
+
+The default prefill chunk covers up to eight consecutive positions of
+one sequence. Set `--batch-size` from 1 to 64. Each projection reuses a
+decoded weight across up to four positions. Normalization and attention
+use one group per position and row or head. Attention sees only positions
+up to the current query. A local ring retains up to the window length plus
+the batch size minus one, capped by the context. This protects old keys
+during a wrap even if the batch exceeds the window.
+
+The attention output gate and SwiGLU consume prior results in place. A
+large vocabulary uses a striped maximum followed by a reduction of the
+winners. Equal logits select the smallest token ID. The last position of
+a 52-layer Muse prompt takes 786 dispatches in seven command buffers,
+including the output head. A chunk without the head uses 782 dispatches.
+These are plan counts, independent of the weight values.
+
+```sh
+python -m examples.packed_model model.gguf --context 4096 --batch-size 8 --kv-dtype f16
+python -m examples.packed_model model.gguf --prompt "Hello" --count 64 --batch-size 8 --buffer-mib 512 --stats
+```
+
+A context with no prompt prints the plan without opening Metal. `--stats`
+adds the plan and counters to a generation result. The buffer budget
+covers the GPU arena and IQ codebooks. It excludes the file mapping, host
+tokenizer, compiler, pipeline and driver memory. Check `mapped_file_bytes`
+separately. A budget refusal happens before the device session starts.
+`--kv-dtype f32` is the default. The opt-in `f16` cache halves KV storage
+and retains float32 accumulation. It can change generated tokens.
+
+For the indexed GSQ-RCO IQ2_S 30B file, these are planned allocations at
+4,096 positions, in bytes. Larger batches use more transient storage.
+
+| Batch | KV precision | Scratch | KV | Arena and codebooks |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | f32 | 149,504 | 272,629,760 | 273,638,428 |
+| 8 | f32 | 1,196,032 | 273,188,864 | 275,244,060 |
+| 8 | f16 | 1,196,032 | 136,594,432 | 138,649,628 |
 
 Use the installed package from Python to reuse a conversation prefix.
 
@@ -449,6 +490,38 @@ for the first command. Neither command fetches a checkpoint.
 uv run --no-project --python 3.14 --with transformers==5.27.1 --with tokenizers==0.23.3 --with jinja2 python -m scripts.verify_muse model.gguf /path/to/meta-files
 python -m scripts.verify_muse_metal model.gguf
 ```
+
+#### Checking a local checkpoint
+
+To compare a model against an independent reference, give both commands
+the same local GGUF and use token IDs from its vocabulary. The NumPy
+reference runs the full tower in bounded weight tiles for up to 128 input
+positions. It writes a new file containing prompt IDs and float32 logits.
+Keep it local if the input is private. The Metal comparison checks every
+logit and the greedy choice at the selected boundaries. With multiple
+cases it splits prefill at distinct offsets, then checks the next forced
+token where available. There are at most `N * (N + 1) / 2` splits.
+
+```sh
+uv run --no-project --python 3.14 --with gguf==0.19.0 --with numpy python -m scripts.muse_reference model.gguf prompt.bin --tokens 200000 5098 4219 586 60 3892 7346
+python -m scripts.verify_muse_batch model.gguf prompt.bin --batch-size 8 --cases 1 --atol 0.0001
+python -m scripts.measure_muse model.gguf --tokens 200000 5098 4219 586 60 3892 7346 --steps 8 --repeats 5
+```
+
+The last command measures warmed prompt processing including the first
+choice, then fixed-length greedy decoding even across stop tokens. It
+excludes runner compilation, initial mapping and tokenization. Use an
+idle device. Report the checkpoint, context, batch and precision alongside
+any timings. The 100 split checks during development used a local slice
+of [the GSQ-RCO IQ2_S checkpoint](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/tree/910b6e20c9764098ef08b708df2e2be98a3c8394).
+It contained all of block zero, the final normalization, and 128 matching
+embedding and output rows. Its restricted vocabulary and single block
+test only those computations. No full-model throughput or quality follows
+from the slice.
+
+Batching references include [Strata's Metal prompt scheduling](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/metal/src/engine/prompt_chain.inc),
+[PMetal's batched command buffer](https://github.com/Epistates/pmetal/blob/f89d86fea3bd60e18c9f0a1ff3b949c5342ddbb3/crates/pmetal-metal/src/kernels/batched_command_buffer.rs)
+and [PMetal's tiled projections](https://github.com/Epistates/pmetal/blob/f89d86fea3bd60e18c9f0a1ff3b949c5342ddbb3/crates/pmetal-metal/src/kernels/metal4_ops.rs).
 
 Architecture references include the [Strata vendored Muse graph](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/third_party/strata-llama/src/models/muse-glimmer.cpp)
 and [PMetal's Muse attention and cache layout](https://github.com/Epistates/pmetal/blob/f89d86fea3bd60e18c9f0a1ff3b949c5342ddbb3/crates/pmetal-models/src/architectures/muse_glimmer.rs).

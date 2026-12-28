@@ -45,6 +45,11 @@ def main():
     mode.add_argument("--chat", action="store_true", help="read a Muse chat JSON object on stdin")
     parser.add_argument("--encode-only", action="store_true", help="render and encode without a GPU")
     parser.add_argument("--count", type=int, help="maximum new tokens")
+    parser.add_argument("--batch-size", type=int, default=8, help="prompt positions per chunk (1..64)")
+    parser.add_argument("--kv-dtype", choices=("f32", "f16"), default="f32")
+    parser.add_argument("--context", type=int, help="plan a session of this size, even without a prompt")
+    parser.add_argument("--buffer-mib", type=int, help="limit the Metal arena and codebook buffers")
+    parser.add_argument("--stats", action="store_true", help="include the plan and dispatch counters")
     args = parser.parse_args()
     with open_pack(*args.parts) as pack:
         result = describe(pack)
@@ -71,21 +76,31 @@ def main():
             parser.error("--encode-only requires --chat or --prompt")
         if args.encode_only:
             result = {"tokens": tokens}
-        elif tokens:
-            from pcc_llm.muse_metal import MetalMuse, build_muse_runner
+        elif tokens or args.context is not None:
+            from pcc_llm.muse_metal import MetalMuse, MusePlan, build_muse_runner
 
             count = args.count if args.count is not None else (256 if chat else 1)
-            if pack.architecture != "muse-glimmer" or count < 1 or len(tokens)+count > pack.metadata["muse-glimmer.context_length"]:
+            context = args.context if args.context is not None else len(tokens)+count
+            if (pack.architecture != "muse-glimmer" or count < 1
+                    or (tokens and len(tokens)+count > context)):
                 parser.error("generation requires Muse Glimmer and a valid context budget")
-            with (
-                tempfile.TemporaryDirectory() as work,
-                MetalMuse(pack, build_muse_runner(work), len(tokens)+count) as model,
-            ):
-                if chat:
-                    result = chat.complete_prompt(model, tokens, count)
-                else:
-                    result["tokens"] = model.generate(tokens, count)
-                result["metal_launches"] = model.launches
+            budget = None if args.buffer_mib is None else args.buffer_mib * (1 << 20)
+            options = {"batch_size": args.batch_size, "kv_dtype": args.kv_dtype, "budget_bytes": budget}
+            plan = MusePlan(pack, context, **options)
+            if not tokens:
+                result["plan"] = plan.describe()
+            else:
+                with (
+                    tempfile.TemporaryDirectory() as work,
+                    MetalMuse(pack, build_muse_runner(work), context, **options) as model,
+                ):
+                    if chat:
+                        result = chat.complete_prompt(model, tokens, count)
+                    else:
+                        result["tokens"] = model.generate(tokens, count)
+                    result["metal_launches"] = model.launches
+                    if args.stats:
+                        result.update(plan=model.plan.describe(), counters=model.counters())
         print(json.dumps(result, sort_keys=True, ensure_ascii=False))
 
 
