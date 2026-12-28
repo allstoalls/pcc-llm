@@ -13,7 +13,9 @@ serve, or a prompt and budget that the engine refuses as
 sequence greedily and passes each server-sent event's bytes to ``write``, as
 the tokens arrive. It ends the sequence. ``cancel()``, when given, is asked
 before each token; when it returns True the sequence is cancelled and the
-stream stops without its final events.
+stream stops without its final events. A failed write also ends the sequence.
+A JSON schema masks each step until one complete value (stop) or the token
+budget (length). An incomplete UTF-8 character at that limit is withheld.
 """
 
 from __future__ import annotations
@@ -76,7 +78,14 @@ def chat_open(engine: Engine, model_id: str, body: bytes) -> OpenedChat:
 
 
 def chat_stream(engine: Engine, opened: OpenedChat, call_id: str, created: int, write, cancel=None) -> None:
-    stream = ChatStream(call_id, created, opened.call.model, engine_identity(engine), opened.call.include_usage)
+    try:
+        stream = ChatStream(call_id, created, opened.call.model, engine_identity(engine), opened.call.include_usage)
+        _stream(engine, opened, stream, write, cancel)
+    finally:
+        engine_cancel(engine)
+
+
+def _stream(engine: Engine, opened: OpenedChat, stream: ChatStream, write, cancel) -> None:
     write(stream.start())
     previous = opened.tokens[len(opened.tokens) - 1]
     count = 0
@@ -84,7 +93,6 @@ def chat_stream(engine: Engine, opened: OpenedChat, call_id: str, created: int, 
     reason = "stop"
     while True:
         if cancel is not None and cancel():
-            engine_cancel(engine)
             return
         if constraint is not None and constraint_complete(constraint):
             break
@@ -102,4 +110,4 @@ def chat_stream(engine: Engine, opened: OpenedChat, call_id: str, created: int, 
         if len(out) > 0:
             write(out)
         previous = token
-    write(stream.finish(reason, len(opened.tokens), count))
+    write(stream.finish(reason, len(opened.tokens), count, constraint is None))

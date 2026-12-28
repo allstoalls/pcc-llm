@@ -401,11 +401,13 @@ class ChatStream:
         self.pending = self.pending[cut:]
         return self._delta({"content": text}, None)
 
-    def finish(self, reason: str, prompt_tokens: int, completion_tokens: int) -> bytes:
+    def finish(
+        self, reason: str, prompt_tokens: int, completion_tokens: int, flush_incomplete: bool = True,
+    ) -> bytes:
         out = b""
-        if len(self.pending) > 0:
+        if flush_incomplete and len(self.pending) > 0:
             out = self._delta({"content": self.pending.decode("utf-8", "replace")}, None)
-            self.pending = b""
+        self.pending = b""
         out = out + self._delta({}, reason)
         if self.include_usage:
             out = out + self._event([], {
