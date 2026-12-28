@@ -2,6 +2,7 @@
 
 import random
 import struct
+from itertools import pairwise
 
 
 def string(value):
@@ -16,7 +17,15 @@ def gguf(metadata, tensors):
         if isinstance(value, str):
             buf += struct.pack("<I", 8) + string(value)
         elif isinstance(value, list):
-            buf += struct.pack("<IIQ", 9, 7, len(value)) + bytes(value)
+            if value and isinstance(value[0], str):
+                buf += struct.pack("<IIQ", 9, 8, len(value))
+                for entry in value:
+                    buf += string(entry)
+            elif value and type(value[0]) is int:
+                buf += struct.pack("<IIQ", 9, 5, len(value))
+                buf += struct.pack(f"<{len(value)}i", *value)
+            else:
+                buf += struct.pack("<IIQ", 9, 7, len(value)) + bytes(value)
         elif isinstance(value, float):
             buf += struct.pack("<If", 6, value)
         else:
@@ -71,14 +80,15 @@ def packed_block(rng, code):
     raise ValueError(code)
 
 
-def muse_image(layers=2):
+def muse_image(layers=2, head_size=64):
     width = 256
     meta = {
         "general.architecture": "muse-glimmer",
         "muse-glimmer.block_count": layers, "muse-glimmer.context_length": 8,
         "muse-glimmer.embedding_length": width, "muse-glimmer.feed_forward_length": width,
-        "muse-glimmer.attention.head_count": 4, "muse-glimmer.attention.head_count_kv": 2,
-        "muse-glimmer.attention.key_length": 64, "muse-glimmer.attention.value_length": 64,
+        "muse-glimmer.attention.head_count": width // head_size,
+        "muse-glimmer.attention.head_count_kv": 128 // head_size,
+        "muse-glimmer.attention.key_length": head_size, "muse-glimmer.attention.value_length": head_size,
         "muse-glimmer.attention.sliding_window_pattern": [i % 2 == 0 for i in range(layers)],
         "muse-glimmer.attention.sliding_window": 2, "muse-glimmer.rope.freq_base": 500000.0,
         "muse-glimmer.attention.layer_norm_rms_epsilon": 1e-6,
@@ -105,7 +115,7 @@ def muse_image(layers=2):
         for name in ("attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"):
             norm(prefix + name, width)
         for name in ("attn_q_norm", "attn_k_norm"):
-            norm(prefix + name, 64)
+            norm(prefix + name, head_size)
         names = ("attn_q", "attn_k", "attn_v", "attn_gate", "attn_output",
                  "ffn_gate", "ffn_up", "ffn_down")
         for name, code in zip(names, types[layer % len(types)]):
@@ -125,3 +135,49 @@ def moe_image():
     tensors.append(("blk.0.ffn_gate_inp.weight", (3, 256), 0, bytes(3 * 256 * 4)))
     tensors.append(("blk.0.ffn_gate_inp_shexp.weight", (256,), 0, bytes(256 * 4)))
     return gguf({"general.architecture": "qwen35moe", "qwen35moe.expert_used_count": 2}, tensors)
+
+
+def muse_chat_image(metadata):
+    """A synthetic one-layer transition test using the user's real text metadata.
+
+    Only a few embedding and output rows are populated. The transition from
+    assistant through the public recipient to a fixed answer tests framing
+    and stopping. It has no learned language capability.
+    """
+    from pcc_llm.muse_chat import MuseChat
+
+    tok = MuseChat(metadata).tokenizer
+    meta = {k: v for k, v in metadata.items() if k.startswith("tokenizer.")}
+    dim = 16
+    vocab = tok.vocab_size
+    meta.update({
+        "general.architecture": "muse-glimmer",
+        "muse-glimmer.block_count": 1, "muse-glimmer.context_length": 1024,
+        "muse-glimmer.embedding_length": dim, "muse-glimmer.feed_forward_length": dim,
+        "muse-glimmer.attention.head_count": 2, "muse-glimmer.attention.head_count_kv": 1,
+        "muse-glimmer.attention.key_length": 8, "muse-glimmer.attention.value_length": 8,
+        "muse-glimmer.attention.sliding_window_pattern": [True],
+        "muse-glimmer.attention.sliding_window": 4, "muse-glimmer.rope.freq_base": 500000.0,
+        "muse-glimmer.attention.layer_norm_rms_epsilon": 1e-6,
+        "muse-glimmer.final_logit_softcapping": 20.0, "muse-glimmer.logit_scale": 0.2,
+    })
+    sequence = [tok.encode("<|start|>assistant", bos=False)[-1],
+                *tok.encode(" to=user<|message|>好<|eot|>", bos=False)]
+    if len(sequence) > dim or len(set(sequence)) != len(sequence):
+        raise ValueError("unexpected Muse transition vocabulary")
+    embedding = bytearray(vocab * dim * 2)
+    output = bytearray(len(embedding))
+    for i, (a, b) in enumerate(pairwise(sequence)):
+        struct.pack_into("<e", embedding, 2*(a*dim+i), 1)
+        struct.pack_into("<e", output, 2*(b*dim+i), 1)
+    tensors = [("token_embd.weight", (vocab, dim), 1, embedding),
+               ("output.weight", (vocab, dim), 1, output)]
+    for name in ("output_norm", "blk.0.attn_norm", "blk.0.post_attention_norm",
+                 "blk.0.ffn_norm", "blk.0.post_ffw_norm", "blk.0.attn_q_norm", "blk.0.attn_k_norm"):
+        size = 8 if name in ("blk.0.attn_q_norm", "blk.0.attn_k_norm") else dim
+        tensors.append((name + ".weight", (size,), 0, struct.pack("<f", 1) * size))
+    for name in ("attn_q", "attn_k", "attn_v", "attn_gate", "attn_output",
+                 "ffn_gate", "ffn_up", "ffn_down"):
+        rows = 8 if name in ("attn_k", "attn_v") else dim
+        tensors.append((f"blk.0.{name}.weight", (rows, dim), 1, bytes(rows*dim*2)))
+    return gguf(meta, tensors)

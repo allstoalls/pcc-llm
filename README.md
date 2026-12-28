@@ -2,7 +2,7 @@
 
 Local inference for llama2.c and dense DeepSeek-Coder, written for PCC
 Metal on Apple silicon. Use the [DeepSeek-Coder tokenizer](#deepseek-coder-text-and-chat)
-offline, [inspect local packs and run Muse token IDs](#local-gguf-and-strata-packs)
+offline, [inspect local packs and chat with Muse](#local-gguf-and-strata-packs)
 or [connect to an external Strata engine](#use-an-external-strata-engine).
 
 The in-process engine maps weights read-only, keeps the KV cache and
@@ -351,7 +351,7 @@ while open.
 
 | Model | Real directory checked | Indexed tensors | Local execution implemented |
 | --- | --- | ---: | --- |
-| Meta Muse Glimmer 1.5 30B | GSQ-RCO IQ2_S GGUF | 731 | Incremental token IDs, mixed attention windows, gated attention, SwiGLU and logit softcap |
+| Meta Muse Glimmer 1.5 30B | GSQ-RCO IQ2_S GGUF | 731 | Byte BPE, text chat, resident Metal prefill and greedy decoding |
 | DeepSeek-V4.1-Flash-1214 | GSQ-RCO IQ1_M, five GGUF shards | 1,042 | Expert matrix access, including the metadata-only first shard |
 | Qwen3.8-Flash-Next | GSQ-RCO IQ2_XS, two GGUF shards | 1,224 | Expert matrix access |
 | Qwen3.6-35B-A3B | Q8_0 GGUF | 733 | Routed and gated shared MLP |
@@ -369,25 +369,89 @@ transforms, routing and attention must be implemented separately for each
 family. Only Muse has a token loop here. Use the external route below for
 a model that requires the complete Strata runtime.
 
-### Muse token inference
+### Muse Glimmer 1.5 30B text chat
 
-Use a PCC checkout on `PYTHONPATH` with `pcc.gpu_runtime.metal_host`.
-The hardware check used PCC `8017faf670d`, Python 3.15.3 and Apple silicon.
-With a compatible local GGUF, pass token IDs from that exact tokenizer.
+Use one local Muse Glimmer GGUF. Chat requires the embedded Llama 4 byte
+vocabulary, merges and [Meta's 1.5 chat template](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa/chat_template.jinja).
+The source checkout provides these commands.
 
 ```sh
+python -m examples.packed_model model.gguf --prompt "Explain a circular buffer" --encode-only
+python -m examples.packed_model model.gguf --prompt "Explain a circular buffer" --count 512
+echo '{"messages":[{"role":"system","content":"Be concise."},{"role":"user","content":"Hello"}],"reasoning_effort":"low"}' | python -m examples.packed_model model.gguf --chat --count 256
 python -m examples.packed_model model.gguf --tokens 200000 42 --count 1
 ```
 
-This prints greedy token IDs. No chat template, tokenization, vision input
-or speculative decoding is applied. The CPython host keeps the KV state
-and computes attention, normalizations, activations and sampling. Packed
-matrix products run in a handwritten Metal kernel through the PCC native
-packet launcher. Each projection transfers chunks of up to 64 MiB and
-starts a launcher process per chunk. This path exercises correctness and
-has substantial per-token transfer and process costs. The device test
-uses a small synthetic three-layer GGUF, compares two successive logit
-vectors with a scalar reference and checks the greedy choices.
+`--encode-only` works without Metal. The chat JSON accepts `messages`,
+`tools`, `reasoning_effort`, `current_date`, `cutoff_date`,
+`deferred_render_mode` and `response_format`. The date defaults to the local
+date. Set it explicitly to reproduce a prompt. The effort options are
+`low`, `medium`, `high` and the template default `xhigh`. Tool descriptions,
+namespace deferral, calls, results and JSON schema instructions are rendered
+into the prompt. The command never executes a tool. Schema guidance here
+does not constrain individual token choices. Media inputs are refused.
+
+The response separates user-visible text, commentary and completed tool
+calls. A budget that expires before the public answer can return empty
+content with `finish_reason` set to `length`. Increase `--count` in that case.
+Chat defaults to 256 new tokens. The raw token mode defaults to one.
+Decoding is greedy. EOM separates messages, while EOT and EOS end a turn.
+
+### Resident Metal execution
+
+For generation, put a PCC checkout with the freestanding Metal device
+runtime on `PYTHONPATH`. The local checks used PCC `5aca27dee`, CPython
+3.15.3 and Apple silicon. The Python host indexes the file, handles text
+and controls the session. The PCC self backend builds one arm64 executable
+with a private command pipe and the native Metal runtime. The executable
+maps the open GGUF file, builds one pipeline and keeps packed weights,
+activations and KV state accessible to the device throughout the session.
+Embedding lookup, RMS norms, Q/K rotation on local layers, global attention
+without rotation, grouped-query attention, gating, residuals, SwiGLU, logit
+softcap and greedy selection all execute in Metal. Prefill skips the output
+head except at the last prompt position. Dispatches are synchronous and
+prefill runs one position at a time. The host can request logits for tests.
+
+Use the installed package from Python to reuse a conversation prefix.
+
+```python
+from tempfile import TemporaryDirectory
+
+from pcc_llm.muse_chat import MuseChat
+from pcc_llm.muse_metal import MetalMuse, build_muse_runner
+from pcc_llm.packs import open_pack
+
+with open_pack("model.gguf") as pack, TemporaryDirectory() as work:
+    chat = MuseChat(pack.metadata)
+    runner = build_muse_runner(work)
+    with MetalMuse(pack, runner, context=4096) as model:
+        messages = [{"role": "user", "content": "Explain a circular buffer."}]
+        reply = chat.complete(model, messages, 512, reasoning_effort="low")
+        print(reply["message"])
+```
+
+`model.generate` reuses an exact retained token prefix. Divergence starts
+at position zero so an overwritten local window is never read as history.
+Budget and token validation precede dispatch. Cancelling an in-flight device
+request closes the session. A device failure raises an error.
+
+The 52-layer GSQ-RCO IQ2_S directory passed shape, encoding and dispatch
+planning checks, including all 731 tensors. Its tokenizer matched the
+official 200,000 base and 2,048 special tokens and 439,802 ordered merges.
+The 100 offline comparisons below cover raw text and chat. The device tests
+use a random mixed-quantization model for numerical checks and a separate
+fixed transition model for two turns with real text metadata. They do not
+establish full-weight 30B quality, speed or memory use. Supply the local
+`tokenizer.json` and `chat_template.jinja` from Meta revision `4bc2b405`
+for the first command. Neither command fetches a checkpoint.
+
+```sh
+uv run --no-project --python 3.14 --with transformers==5.27.1 --with tokenizers==0.23.3 --with jinja2 python -m scripts.verify_muse model.gguf /path/to/meta-files
+python -m scripts.verify_muse_metal model.gguf
+```
+
+Architecture references include the [Strata vendored Muse graph](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/third_party/strata-llama/src/models/muse-glimmer.cpp)
+and [PMetal's Muse attention and cache layout](https://github.com/Epistates/pmetal/blob/f89d86fea3bd60e18c9f0a1ff3b949c5342ddbb3/crates/pmetal-models/src/architectures/muse_glimmer.rs).
 
 ### Packed operations
 
@@ -411,8 +475,8 @@ or `inkling_expert` for a physical Inkling expert with unquantized activations.
 Each call requires an explicit projection backend.
 
 ```sh
-python -m pytest -n 0 -x tests/local_model/test_packs.py tests/local_model/test_quant.py
-python -m pytest -n 0 -x -m metal tests/gpu_hardware/test_packed_metal.py
+python -m pytest -n 0 -x tests/local_model/test_packs.py tests/local_model/test_quant.py tests/local_model/test_muse_text.py
+python -m pytest -n 0 -x -m metal tests/gpu_hardware/test_packed_metal.py tests/gpu_hardware/test_muse_resident.py
 ```
 
 Format and execution references include Strata's

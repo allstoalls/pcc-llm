@@ -2,11 +2,12 @@
 
 import argparse
 import json
+import sys
 import tempfile
 from collections import Counter
 
 from pcc_llm.experts import ExpertCache
-from pcc_llm.muse import Muse, MuseLayout
+from pcc_llm.muse import MuseLayout
 from pcc_llm.packs import open_pack
 
 
@@ -38,24 +39,54 @@ def describe(pack):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("parts", nargs="+", help="model files in on-disk order")
-    parser.add_argument("--tokens", type=int, nargs="+", help="run these Muse token IDs")
-    parser.add_argument("--count", type=int, default=1, help="maximum new tokens")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--tokens", type=int, nargs="+", help="run these Muse token IDs")
+    mode.add_argument("--prompt", help="Muse user message")
+    mode.add_argument("--chat", action="store_true", help="read a Muse chat JSON object on stdin")
+    parser.add_argument("--encode-only", action="store_true", help="render and encode without a GPU")
+    parser.add_argument("--count", type=int, help="maximum new tokens")
     args = parser.parse_args()
     with open_pack(*args.parts) as pack:
         result = describe(pack)
-        if args.tokens:
-            from pcc.gpu_runtime.metal_host import build_packet_runner
+        tokens = args.tokens
+        chat = None
+        if args.prompt is not None or args.chat:
+            from pcc_llm.muse_chat import MuseChat
 
-            from pcc_llm.packed_metal import MetalMatvec
+            if pack.architecture != "muse-glimmer":
+                parser.error("chat requires Muse Glimmer")
+            request = json.load(sys.stdin) if args.chat else {
+                "messages": [{"role": "user", "content": args.prompt}]}
+            if not isinstance(request, dict) or "messages" not in request:
+                parser.error("expected an object with messages")
+            allowed = {"messages", "current_date", "cutoff_date", "reasoning_effort", "tools",
+                       "deferred_render_mode", "response_format"}
+            if request.keys() - allowed:
+                parser.error("unsupported chat field")
+            chat = MuseChat(pack.metadata)
+            if chat.tokenizer.vocab_size != result["vocab"]:
+                parser.error("Muse tokenizer and embedding sizes differ")
+            tokens = chat.encode_chat(**request)
+        elif args.encode_only:
+            parser.error("--encode-only requires --chat or --prompt")
+        if args.encode_only:
+            result = {"tokens": tokens}
+        elif tokens:
+            from pcc_llm.muse_metal import MetalMuse, build_muse_runner
 
-            if pack.architecture != "muse-glimmer" or args.count < 1:
-                parser.error("generation requires Muse Glimmer and a positive token count")
-            with tempfile.TemporaryDirectory() as work:
-                matvec = MetalMatvec(build_packet_runner(work))
-                model = Muse(pack, matvec, len(args.tokens) + args.count)
-                result["tokens"] = model.generate(args.tokens, args.count)
-                result["metal_launches"] = matvec.launches
-        print(json.dumps(result, sort_keys=True))
+            count = args.count if args.count is not None else (256 if chat else 1)
+            if pack.architecture != "muse-glimmer" or count < 1 or len(tokens)+count > pack.metadata["muse-glimmer.context_length"]:
+                parser.error("generation requires Muse Glimmer and a valid context budget")
+            with (
+                tempfile.TemporaryDirectory() as work,
+                MetalMuse(pack, build_muse_runner(work), len(tokens)+count) as model,
+            ):
+                if chat:
+                    result = chat.complete_prompt(model, tokens, count)
+                else:
+                    result["tokens"] = model.generate(tokens, count)
+                result["metal_launches"] = model.launches
+        print(json.dumps(result, sort_keys=True, ensure_ascii=False))
 
 
 if __name__ == "__main__":

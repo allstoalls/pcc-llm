@@ -8,10 +8,10 @@ splitter, including the thirteen single-byte additions in this checkpoint.
 from __future__ import annotations
 
 import hashlib
-import heapq
 import os
 import unicodedata
 
+from pcc_llm.byte_bpe import ByteBPE, _alphabet, _whitespace
 from pcc_llm.safetensors import json_object
 
 REVISION = "e063262dac8366fc1f28a4da0ff3c50ea66259ca"
@@ -20,23 +20,6 @@ FILES = {
     "tokenizer_config.json": "775f116ff1130a5b5bfc3cfdb594f9fcb5a5dc61d5a11ba92b2a7c078d66b7b7",
 }
 TEMPLATE_SHA256 = "993c0af704bad76aeba4263a5318f7873a06420a8eb7d40b72a49c39599c0a66"
-
-
-def _alphabet() -> dict[str, int]:
-    chars = {}
-    extra = 256
-    for byte in range(256):
-        if 33 <= byte <= 126 or 161 <= byte <= 172 or 174 <= byte <= 255:
-            chars[chr(byte)] = byte
-        else:
-            chars[chr(extra)] = byte
-            extra += 1
-    return chars
-
-
-def _whitespace(c: str) -> bool:
-    # Unicode White_Space, without Python's additional C0 separators.
-    return c.isspace() and not "\x1c" <= c <= "\x1f"
 
 
 def _split(text: str, stage: str) -> list[str]:
@@ -83,7 +66,7 @@ def split_pieces(text: str) -> list[str]:
     return pieces
 
 
-class CoderTokenizer:
+class CoderTokenizer(ByteBPE):
     """A validated vocabulary, byte decoder and bounded cache of BPE pieces."""
 
     def __init__(self, model: dict, added: list, config: dict, digest: str, default_system: str) -> None:
@@ -215,41 +198,6 @@ class CoderTokenizer:
     def remember_chat(self, completed: list[tuple[str, list[int]]]) -> None:
         """Commit a prompt only after the engine accepts its prefill."""
         self._history = completed
-
-    def _merge(self, data: bytes) -> list[int]:
-        # Adjacent IDs form a ranked pair. The leftmost surviving byte
-        # position breaks ties. Only two edges can change after each merge.
-        ids = [self.byte_ids[b] for b in data]
-        n = len(ids)
-        if n < 2:
-            return ids
-        prev = list(range(-1, n - 1))
-        following = list(range(1, n + 1))
-        queue = []
-        for i in range(n - 1):
-            rule = self.rules.get((ids[i], ids[i+1]))
-            if rule is not None:
-                queue.append((rule[0], i))
-        heapq.heapify(queue)
-        while queue:
-            rank, i = heapq.heappop(queue)
-            j = following[i]
-            if j == n or ids[i] < 0:
-                continue
-            rule = self.rules.get((ids[i], ids[j]))
-            if rule is None or rule[0] != rank:
-                continue
-            ids[i], ids[j] = rule[1], -1
-            following[i] = following[j]
-            if following[i] < n:
-                prev[following[i]] = i
-            for start in (prev[i], i):
-                if start >= 0 and following[start] < n:
-                    pair = (ids[start], ids[following[start]])
-                    edge = self.rules.get(pair)
-                    if edge is not None:
-                        heapq.heappush(queue, (edge[0], start))
-        return [i for i in ids if i >= 0]
 
     def _plain(self, text: str, result: list[int]) -> None:
         for piece in split_pieces(text):

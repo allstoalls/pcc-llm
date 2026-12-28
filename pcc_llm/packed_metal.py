@@ -17,7 +17,7 @@ _CODES.update({f"S{b}_K": 100 + b for b in (2, 3, 4, 5, 6, 8)})
 _CODES.update(S1_5=101, Q8_ROW=109, SF4=115)
 _CHUNK = 64 << 20
 
-_SOURCE = """
+DECODE_SOURCE = """
 #include <metal_stdlib>
 using namespace metal;
 
@@ -182,6 +182,9 @@ inline float weight(device const uchar *row, uint col, uint type, device const u
     return fp16(p)*float(v) + (affine ? fp16(p+2) : -fp16(p)*(five ? 16 : 8));
 }
 
+"""
+
+_SOURCE = DECODE_SOURCE + """
 kernel void packed_dot(device const uchar *w [[buffer(0)]],
                        device const float *x [[buffer(1)]],
                        device float *out [[buffer(2)]],
@@ -224,7 +227,7 @@ class MetalMatvec:
                 host.MetalBinding(2, "buffer", bytes(4 * rows), readback=True),
                 host.MetalBinding(3, "bytes", args),
                 host.MetalBinding(4, "buffer", GRIDS.get(encoding, b"\x00")),
-            ], grid=(32, rows, 1), threads=(32, 1, 1),
+            ], grid=(1, rows, 1), threads=(32, 1, 1),
         )
         result = host.run_launch_packet(self.runner, packet)
         if not result.completed or result.execution_width != 32:
