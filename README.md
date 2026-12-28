@@ -2,7 +2,8 @@
 
 Local inference for llama2.c and dense DeepSeek-Coder, written for PCC
 Metal on Apple silicon. Use the [DeepSeek-Coder tokenizer](#deepseek-coder-text-and-chat)
-offline or [connect to an external Strata engine](#use-an-external-strata-engine).
+offline, [inspect local packs and run Muse token IDs](#local-gguf-and-strata-packs)
+or [connect to an external Strata engine](#use-an-external-strata-engine).
 
 The in-process engine maps weights read-only, keeps the KV cache and
 activations on the device, and reads back logits for greedy decoding. It
@@ -326,6 +327,101 @@ response with the LANES oracle, and requires a clean stop on SIGTERM.
 ```sh
 uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -m 'metal and gateway' tests/gpu_hardware/test_local_model_server.py
 ```
+
+## Local GGUF and Strata packs
+
+This experimental path opens local files directly. It has no downloader,
+server, Strata installation or implicit CPU fallback. Run the examples from
+a source checkout. Supply GGUF shards or raw Strata parts in order.
+
+```sh
+python -m examples.packed_model model.gguf
+python -m examples.packed_model model-00001-of-00002.gguf model-00002-of-00002.gguf
+python -m examples.packed_model model.strata.part-aa model.strata.part-ab
+```
+
+The default command reports storage and geometry without evaluating a
+token. Python 3.14+ includes Zstandard. For Strata on Python 3.13 install
+`pcc-llm[strata]`. The index reads GGUF v3 metadata and tensor directories,
+or the Strata section table, compressed manifest and expert directory.
+It checks offsets, lengths, overlap, split order and tensor geometry.
+Strata verifies SHA-256 for the two index sections. Weight checksums and
+whole-file integrity are outside this check. Keep the files unchanged
+while open.
+
+| Model | Real directory checked | Indexed tensors | Local execution implemented |
+| --- | --- | ---: | --- |
+| Meta Muse Glimmer 1.5 30B | GSQ-RCO IQ2_S GGUF | 731 | Incremental token IDs, mixed attention windows, gated attention, SwiGLU and logit softcap |
+| DeepSeek-V4.1-Flash-1214 | GSQ-RCO IQ1_M, five GGUF shards | 1,042 | Expert matrix access, including the metadata-only first shard |
+| Qwen3.8-Flash-Next | GSQ-RCO IQ2_XS, two GGUF shards | 1,224 | Expert matrix access |
+| Qwen3.6-35B-A3B | Q8_0 GGUF | 733 | Routed and gated shared MLP |
+| Ornith-1.5-35B-A3B | Q4_K_M GGUF | 753 | Routed and gated shared MLP |
+| Inkling 2 Mini | SQ-10 Strata | 646 | Individual S_K and SF4 experts with SITU activation |
+| Tencent Hy4-Flash | SQ-64 Strata | 1,433 | Trunk access and raw expert cache |
+| Ling 3.2 Air | Split Strata | 873 | Trunk access and raw expert cache |
+| Qwen4-35B-A3B | Compact and Compact-v3 Strata | 894 each | Trunk access and raw expert cache |
+| Mistral 5 NemoChonk Nano | Compact Strata | 805 | Trunk access and raw expert cache |
+
+These counts come from metadata ranges. No full checkpoint has been
+qualified on this path. The counts cover Strata trunk tensors only.
+Expert keys use the MoE directory ordinal and expert ID. Model-specific
+transforms, routing and attention must be implemented separately for each
+family. Only Muse has a token loop here. Use the external route below for
+a model that requires the complete Strata runtime.
+
+### Muse token inference
+
+Use a PCC checkout on `PYTHONPATH` with `pcc.gpu_runtime.metal_host`.
+The hardware check used PCC `8017faf670d`, Python 3.15.3 and Apple silicon.
+With a compatible local GGUF, pass token IDs from that exact tokenizer.
+
+```sh
+python -m examples.packed_model model.gguf --tokens 200000 42 --count 1
+```
+
+This prints greedy token IDs. No chat template, tokenization, vision input
+or speculative decoding is applied. The CPython host keeps the KV state
+and computes attention, normalizations, activations and sampling. Packed
+matrix products run in a handwritten Metal kernel through the PCC native
+packet launcher. Each projection transfers chunks of up to 64 MiB and
+starts a launcher process per chunk. This path exercises correctness and
+has substantial per-token transfer and process costs. The device test
+uses a small synthetic three-layer GGUF, compares two successive logit
+vectors with a scalar reference and checks the greedy choices.
+
+### Packed operations
+
+`pcc_llm.packs.open_pack` owns the file handles for the context lifetime.
+`read_row` returns one compressed row, including its scale for Q8_ROW.
+`pcc_llm.quant.decode_row` decodes storage values before any model-specific
+rotation. GGUF storage support includes F32, F16, BF16, Q2_0, Q4_0/1,
+Q5_0/1, Q8_0, Q2_K through Q6_K, IQ1_S/M, IQ2_XXS/XS/S, IQ3_XXS/S,
+IQ4_NL/XS and NVFP4. Strata has Q8_ROW, S1_5, S2_K through S6_K, S8_K
+and an SF4 adapter. An indexed encoding without a decoder fails explicitly.
+The IQ lookup data and upstream MIT notice live in `pcc_llm/iq_tables.py`.
+
+`pcc_llm.experts.ExpertCache(pack, budget_bytes)` keeps host-side packed
+expert bodies for a single sequence. Use `with cache.acquire(layer, expert)`
+to pin a body or the three GGUF matrices. The resident byte budget excludes
+one staged incoming expert, caller-held references and launch scratch.
+A failed read leaves previous entries intact. The cache reports `used`,
+`hits`, `misses` and `evictions`. Use `qwen_moe` for a normalized Qwen35MoE
+MLP input, `routed_ffn` for GGUF SwiGLU with explicit expert coefficients,
+or `inkling_expert` for a physical Inkling expert with unquantized activations.
+Each call requires an explicit projection backend.
+
+```sh
+python -m pytest -n 0 -x tests/local_model/test_packs.py tests/local_model/test_quant.py
+python -m pytest -n 0 -x -m metal tests/gpu_hardware/test_packed_metal.py
+```
+
+Format and execution references include Strata's
+[GGUF geometry](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/include/strata/artifact/gguf_reader.hpp),
+[expert cache](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/include/strata/core/expert_cache.hpp),
+[Inkling loop](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/src/inkling2/inkling2_loop.cpp),
+PMetal's [GGUF reader](https://github.com/Epistates/pmetal/blob/f89d86fea3bd60e18c9f0a1ff3b949c5342ddbb3/crates/pmetal-gguf/src/reader.rs)
+and [K-quant decoder](https://github.com/Epistates/pmetal/blob/f89d86fea3bd60e18c9f0a1ff3b949c5342ddbb3/crates/pmetal-gguf/src/k_quant_dequant.rs),
+and the [Muse graph in llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/src/models/muse-glimmer.cpp).
 
 ## Use an external Strata engine
 

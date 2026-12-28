@@ -9,6 +9,7 @@ dependencies = []
 
 [project.optional-dependencies]
 compiler = ["python-cc>=0.1.8"]
+strata = ["backports.zstd>=1.0; python_version < '3.14'"]
 
 [project.urls]
 Repository = "https://github.com/allstoalls/pcc-llm"
