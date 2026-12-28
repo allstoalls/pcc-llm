@@ -41,6 +41,11 @@ def build_muse_runner(directory):
     return binary
 
 
+# Reserve a non-GGUF key for the staged residual pass. One Muse row
+# and the broadcast inverse RMS use at most 26 KiB plus one float.
+_NORM_KEY = 63
+_MAX_STAGED_WIDTH = 6656
+
 # Arena offsets use 32-bit words. K and V are interleaved per position.
 # Projection groups unpack a weight once for up to four prompt positions.
 _KERNEL = """
@@ -149,10 +154,10 @@ inline void store_projection(device float *arena, constant uint *p,
     }
 }
 
-// The low six bits are the GGUF type plus one. Bit 6 pairs aligned
-// rows on single-position dispatches. Bit 7 tiles prompt positions
-// instead. Key zero handles operations outside projection.
-constant uint projection [[function_constant(0)]];
+// Projection keys use the low six bits for GGUF type + 1. Bit 6
+// pairs rows and bit 7 tiles positions. Zero and NORM_KEY select
+// the generic and staged residual paths.
+constant uint variant [[function_constant(0)]];
 
 kernel void muse(device const uchar *w [[buffer(0)]],
                  device float *arena [[buffer(1)]],
@@ -171,11 +176,45 @@ kernel void muse(device const uchar *w [[buffer(0)]],
     auto y = arena + p[2] + ((op == 3 || op == 10 || (ring && (op == 7 || op == 2))) ? 0 : slot*pitch);
     auto extra = arena + p[7];
     float eps = as_type<float>(p[12]), base = as_type<float>(p[13]);
-    if (projection != 0) {
-        uint format = (projection & 63u) - 1;
-        bool multi = projection >= 128;
-        // Two adjacent rows use the same two input vectors per lane.
-        bool pair = !multi && (projection & 64u) != 0;
+    threadgroup float shared[NORM_WIDTH + 1];
+    if (variant == NORM_KEY) {
+        // Parallelize the memory passes. Only the first SIMD group
+        // performs each reduction to retain the original FP32 order.
+        uint idx = row*32+lane;
+        auto post = reinterpret_cast<device const float *>(w+p[8]);
+        auto next = reinterpret_cast<device const float *>(w+p[9]);
+        #pragma unroll 4
+        for (uint j=idx; j<n; j+=256) shared[j] = x[j];
+        for (uint pass=0; pass<2; ++pass) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (row==0) {
+                float ss = 0;
+                #pragma unroll 8
+                for (uint j=lane; j<n; j+=32) ss += shared[j]*shared[j];
+                float inv = rsqrt(simd_sum(ss)/float(n)+(pass==0 ? eps : base));
+                if (lane==0) shared[n] = inv;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv = shared[n];
+            if (pass==0) {
+                #pragma unroll 4
+                for (uint j=idx; j<n; j+=256) {
+                    float v = shared[j]*inv*post[j];
+                    v += y[j];
+                    y[j] = v;
+                    shared[j] = v;
+                }
+            } else {
+                #pragma unroll 4
+                for (uint j=idx; j<n; j+=256) x[j] = shared[j]*inv*next[j];
+            }
+        }
+        return;
+    }
+    if (variant != 0) {
+        uint format = (variant & 63u) - 1;
+        bool multi = variant >= 128;
+        bool pair = (variant & 64u) != 0;
         if (pair) row *= 2;
         auto weights = w + ulong(row)*stride;
         if (format == 8 && op == 10) {
@@ -197,6 +236,30 @@ kernel void muse(device const uchar *w [[buffer(0)]],
                 if (lane == 0) {
                     extra[(slot+t)*pitch+row] = v.x;
                     store_projection(arena,p,slot+t,pos+t,pitch,row,v.y);
+                }
+            }
+            return;
+        }
+        if (pair && multi) {
+            // One 2x4 tile per SIMD group. Alias missing positions to
+            // the first one, then only publish live columns.
+            uint take = min(4u,batch-slot);
+            auto x1 = take>1 ? x+pitch : x;
+            auto x2 = take>2 ? x+2*pitch : x;
+            auto x3 = take>3 ? x+3*pitch : x;
+            float4 a = 0, b = 0;
+            for (uint j=lane*8; j<n; j+=256) {
+                Eight u = group_weights(weights,j,format,table);
+                Eight v = group_weights(weights+stride,j,format,table);
+                a += float4(dot8(u,x+j),dot8(u,x1+j),dot8(u,x2+j),dot8(u,x3+j));
+                b += float4(dot8(v,x+j),dot8(v,x1+j),dot8(v,x2+j),dot8(v,x3+j));
+            }
+            a = simd_sum(a);
+            b = simd_sum(b);
+            if (lane == 0) {
+                for (uint t=0; t<take; ++t) {
+                    store_projection(arena,p,slot+t,pos+t,pitch,row,a[t]);
+                    store_projection(arena,p,slot+t,pos+t,pitch,row+1,b[t]);
                 }
             }
             return;
@@ -548,15 +611,18 @@ class MusePlan:
         if span is not None:
             offset, size = span
         # Base grid covers one row per SIMD group, including odd heads.
-        # Only aligned single-position groups can halve this grid.
+        # The driver halves y for paired rows in either batch mode.
         kind = 1 if final else 2 if op in (2, 10) else 0
         key = code + 1 if op in (2, 3, 10) else 0
-        if not 0 <= key < 64:
+        if not 0 <= key < _NORM_KEY:
             raise ValueError("invalid Muse projection format")
         height = 4 if key and rows % 4 == 0 else 1
         if (key and code in (10, 11, 16, 17, 18, 21, 22, 42) and rows % 8 == 0
                 and width % 256 == 0 and self.pitch % 4 == src % 4 == 0):
             key |= 64
+        if op == 9 and 256 <= width <= _MAX_STAGED_WIDTH:
+            # Eight SIMD groups in one threadgroup per position.
+            key, rows, height = _NORM_KEY, 8, 8
         self.records.extend(struct.pack("<3q3B5x12I4f", offset, size, rows // height, kind, key, height,
                                         op, src, dst, width, code, stride, grid, extra,
                                         window, kv, ratio, ring, eps, base,
@@ -564,7 +630,10 @@ class MusePlan:
 
     def setup(self, fd):
         scalar = "float" if self.kv_dtype == "f32" else "half"
-        source = (DECODE_SOURCE + f"\nusing kv_t = {scalar};\n" + _KERNEL).encode("utf8")
+        staged_width = min(self.layout.width, _MAX_STAGED_WIDTH)
+        source = (DECODE_SOURCE + f"\nusing kv_t = {scalar};\n"
+                  + f"#define NORM_KEY {_NORM_KEY}\n#define NORM_WIDTH {staged_width}\n"
+                  + _KERNEL).encode("utf8")
         header = struct.pack("<14q", fd, self.file_bytes, self.overlap, self.arena_bytes,
                              len(_TABLES), len(source), self.op_count, self.output*4,
                              self.layout.vocab, self.context, self.batch_size, self.pitch,

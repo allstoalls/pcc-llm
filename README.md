@@ -421,10 +421,11 @@ runtime on `PYTHONPATH`. The full checkpoint used PCC `65eb6c959`, CPython
 and controls the session. The PCC self backend builds one arm64 executable
 with a private command pipe and the native Metal runtime. The executable
 maps the open GGUF file and keeps packed weights, activations and KV
-state accessible to the device throughout the session. It builds one
-shared pipeline for operations outside matrix projection. For each
-projection format in the pack, Metal function constants select the
-decoder at setup. Only body projections with a batch limit above one
+state accessible to the device throughout the session. It builds a
+shared pipeline for general operations and a dedicated pipeline for
+eligible fused residuals. For each projection format in the pack,
+Metal function constants select the decoder at setup. Only body
+projections with a batch limit above one
 also need a multi-position pipeline. The output head always uses the
 single-position pipeline. Pipeline compilation adds startup work.
 Embedding lookup, RMS norms, Q/K rotation on local layers, global attention
@@ -442,12 +443,15 @@ one sequence. Set `--batch-size` from 1 to 64. Each projection reuses a
 decoded weight across up to four positions. For aligned Q2_0, Q2_K,
 Q3_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S projections, each lane
 unpacks eight adjacent coefficients at a time. Other shapes and formats
-keep the scalar Metal decoder. During single-position decoding the
-eight-coefficient path reuses an input tile for two adjacent rows when
-the row count is divisible by eight. Each SIMD group has 32 lanes.
-The two rows have independent float32 accumulators in the original lane order.
-Multi-position projections and odd-sized vocabulary heads keep one row
-per SIMD group. Attention keeps each lane's query in registers and reads
+keep the scalar Metal decoder. For those eight formats with aligned inputs
+and a multiple of eight rows, each 32-lane SIMD group processes two
+adjacent output rows. During prefill the group applies both rows to
+four positions. This reuses
+each activation across rows and each unpacked weight across positions.
+A partial tile points unused columns at a valid input and stores only
+live outputs. Decode keeps two rows and one position. Other shapes use
+one row per SIMD group. Each result retains the original float32 lane
+order. Attention keeps each lane's query in registers and reads
 the key and value for each visible position together. It sees only positions
 up to the current query. A local ring retains up to the window length plus
 the batch size minus one, capped by the context. This protects old keys
@@ -460,6 +464,13 @@ post-branch RMS norm, adds the residual and prepares the next sublayer's
 normalized input when both norm weights are float32. These fusions use
 two file offsets in an existing mapping window. Separate passes handle
 other formats or a span larger than the existing overlap.
+
+For fused residual widths from 256 through 6,656, eight SIMD groups
+stage the row in threadgroup memory and share the elementwise work.
+The first group performs both reductions in the same order as the
+single-group path. The full model uses 26,628 bytes of threadgroup
+storage per such group of 256 threads. Other widths retain the original
+single-group implementation.
 
 The attention output gate and SwiGLU consume prior results in place. A
 large vocabulary uses a striped maximum followed by a reduction of the
@@ -568,18 +579,18 @@ python -m scripts.verify_muse_sequence "$model" muse.bin --last-target 1289 --at
 
 #### Metal throughput on the full checkpoint
 
-On the same M2 Max, both revisions ran the same fixed prompt with PCC
+On the same M2 Max, three revisions ran a 32-token prompt with PCC
 `65eb6c959`, context 512, batch size 16, float32 KV and greedy decoding.
-Each process warmed up once. The order was baseline, fused, fused,
-baseline with 2, 2, 3 and 3 timed trials. Rates use the median duration
-per phase across five trials per revision. The first choice and all 20
-following choices matched across trials. All 100 full-vocabulary digests
-on the separate passage above also matched.
+Each process warmed up once. The first three ran in table order with two
+timed trials each. Three fresh processes ran in reverse order with three
+trials each. Rates use the median of five durations per phase and revision.
+The first choice and all 20 following choices matched across trials.
 
 | Version | Prefill (tokens/s) | Decode (tokens/s) | Effective projection GB/s | Peak observed Metal (GiB) | Driver peak RSS (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| [adbf6fc](https://github.com/allstoalls/pcc-llm/commit/adbf6fc7efa92a1951fcfb59e981d50a63367a8a) | 13.83 | 5.11 | 46.45 | 11.0494 | 19.80 |
-| Fused projections and norms | 13.34 | 7.29 | 66.30 | 11.0494 | 19.78 |
+| [adbf6fc](https://github.com/allstoalls/pcc-llm/commit/adbf6fc7efa92a1951fcfb59e981d50a63367a8a) | 19.15 | 6.27 | 57.02 | 11.0494 | 19.59 |
+| [eaed5ff](https://github.com/allstoalls/pcc-llm/commit/eaed5ff42f61959f328453d2c839ae8ea5478971) | 20.16 | 9.87 | 89.82 | 11.0494 | 19.33 |
+| Paired prefill and staged RMS | 29.91 | 11.37 | 103.46 | 11.0494 | 19.64 |
 
 The plan's `decode_projection_bytes` counts the packed matrices read for
 one decode including the output head. It excludes embedding lookup, norms,
@@ -590,12 +601,26 @@ useful work per second. Actual DRAM bandwidth depends on caching and
 other traffic and requires hardware counters.
 
 Use the first 32 IDs from the passage. Change `--repeats` to 3 for the
-last two processes. These are local warmed rates for one sequence.
+last three processes. These are local warmed rates for one sequence.
 
 ```sh
 python -m scripts.measure_muse "$model" --context 512 --batch-size 16 --kv-dtype f32 \
   --steps 20 --repeats 2 --tokens 200000 954 7963 323 11698 373 13796 26 589 1660 5305 55390 583 220 30 24 \
   220 31 24 220 33 24 220 35 341 220 825 335 29933 32057 13940 89380
+```
+
+All 100 sequential vocabulary digests matched `eaed5ff`. The following
+100 short prefix cases also matched that revision's sequential digests
+both at the prompt boundary and after the next forced token.
+
+For short prompts, keep the full reference passage and limit the
+prefix length. Each case includes the first decode after the split
+prompt when the reference has another row. Compare the two row digests
+to positions `length - 1` and `length` in the sequential report. The limit
+does not truncate the reference or remove the next decode target.
+
+```sh
+python -m scripts.verify_muse_batch "$model" muse.bin --batch-size 16 --max-prefix 32 --cases 100 --atol 0.001
 ```
 
 #### Checking a local checkpoint

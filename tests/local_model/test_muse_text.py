@@ -146,6 +146,9 @@ def test_plan_bounds(tmp_path):
         for off, size, groups, kind, key, height, op, src, dst, _, code, _, _, extra, *_ in records:
             assert 0 <= off < off + size <= path.stat().st_size
             assert max(src, dst, extra) < plan.floats
+            if op == 9:
+                assert (key, groups, height) == (63, 1, 8)
+                continue
             assert (key & 63) == (code + 1 if op in (2, 3) else 0)
             if op == 2:
                 assert kind == 2 and height == 4 and groups * height in (128, 256)
@@ -156,6 +159,16 @@ def test_plan_bounds(tmp_path):
         for bad in [0, True, 9]:
             with pytest.raises(ValueError):
                 MusePlan(pack, bad)
+
+
+@pytest.mark.parametrize("width, key, height", [(255, 0, 1), (256, 63, 8), (6656, 63, 8), (6657, 0, 1)])
+def test_staged_residual_limits(width, key, height):
+    plan = MusePlan.__new__(MusePlan)
+    plan.layout = SimpleNamespace(cap=0.0, scale=1.0)
+    plan.records = bytearray()
+    plan.add(9, 0, width, width, span=(0, 8*width))
+    entry = struct.unpack("<3q3B5x12I4f", plan.records)
+    assert entry[2:7] == (1, 0, key, height, 9)
 
 
 def test_paired_muse_bindings(tmp_path):
@@ -211,8 +224,27 @@ def test_batch_validation_splits():
     assert len(set(cases)) == len(cases) == 100
     assert all(0 <= cut < end <= 16 for end, cut in cases)
     assert split_cases(17, 1) == [(17, 0)]
+    assert split_cases(100, 100, max_prefix=16) == cases
+    for limit in (0, 18):
+        with pytest.raises(ValueError, match="prefix limit"):
+            split_cases(17, 1, limit)
     with pytest.raises(ValueError):
         split_cases(3, 7)
+
+
+def test_prefix_limit_preserves_first_decode():
+    from scripts.verify_muse_batch import check
+
+    rows = [(0.0, 1.0), (2.0, 0.0), (1.0, 3.0)]
+    model = SimpleNamespace(
+        reset=lambda: None, counters=lambda: {"batches": 0, "command_buffers": 0},
+        batches=2, command_buffers=2,
+        prefill=lambda ids, **kwargs: (0, rows[1]) if ids == [0, 1] else None,
+        step=lambda token, **kwargs: (1, rows[2]) if token == 0 else None,
+    )
+    case, = check(model, [0, 1, 0], rows, 1, 0.0, max_prefix=2)
+    assert case["logits_sha256"] == hashlib.sha256(struct.pack("<2f", *rows[1])).hexdigest()
+    assert case["decode_logits_sha256"] == hashlib.sha256(struct.pack("<2f", *rows[2])).hexdigest()
 
 
 def test_reference_truncation_and_identity(tmp_path):

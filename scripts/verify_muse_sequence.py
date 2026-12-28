@@ -16,6 +16,14 @@ from pcc_llm.muse_metal import MetalMuse, build_muse_runner
 from pcc_llm.packs import open_pack
 
 
+def logits_digest(logits):
+    """Hash the entire device row in vocabulary order as little-endian float32."""
+    values = array.array("f", logits)
+    if sys.byteorder == "big":
+        values.byteswap()
+    return hashlib.sha256(values).hexdigest()
+
+
 def score(logits, target):
     best = max(range(len(logits)), key=logits.__getitem__)
     maximum = logits[best]
@@ -64,13 +72,8 @@ def compare(model, tokens, vocab, stream, last_target=None):
             raise AssertionError(f"device argmax disagrees at position {pos}")
         ref = max(range(vocab), key=expected.__getitem__)
         error = max(abs(a-b) for a, b in zip(expected, logits, strict=True))
-        # Compare Metal revisions independently of the reference tolerance.
-        # Hash the device values in vocabulary order, in little-endian f32.
-        actual = array.array("f", logits)
-        if sys.byteorder == "big":
-            actual.byteswap()
         row.update(position=pos, input=token, reference=ref, max_error=error,
-                   logits_sha256=hashlib.sha256(actual).hexdigest())
+                   logits_sha256=logits_digest(logits))
         rows.append(row)
     if stream.read(1):
         raise ValueError("extra data after the last reference row")

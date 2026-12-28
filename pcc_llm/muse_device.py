@@ -244,9 +244,8 @@ def process(ctx, state, header, plan, src) -> i64:
                 bind_arg(records, 0, 1, load_ptr(op, 0), load_i64(op, 8))
                 bind_arg(records, 3, 2, ptr_add(op, 32), 64)
                 groups: i64 = load_i64(op, 16)
-                # Only single-position projections with bit 6 set
-                # produce two adjacent output rows per SIMD group.
-                if variant >= 64 and variant < 128:
+                # Paired rows halve y for both decode and tiled prefill.
+                if (variant & 64) != 0:
                     groups = groups // 2
                 store_i64(grid, 8, groups)
                 store_i64(grid, 16, depth)

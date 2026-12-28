@@ -93,6 +93,16 @@ def test_muse_resident(tmp_path):
         assert logits == pytest.approx(oracle[-1], abs=0.002)
         assert half.command_buffers == 3
 
+    # Test all tail sizes, including a second tile with only one live
+    # position. Compare every vocabulary score and the following step.
+    with open_pack(path) as pack, MetalMuse(pack, runner, 8, batch_size=8) as tiled:
+        serial = [tiled.step(item, logits=True) for item in tokens]
+        for length in range(1, len(tokens)+1):
+            tiled.reset()
+            assert tiled.prefill(tokens[:length], logits=True) == serial[length-1]
+            if length < len(tokens):
+                assert tiled.step(tokens[length], logits=True) == serial[length]
+
     # K and V share one input tile, but only V may bypass head RMS and
     # rotation. Exercise both a partial tile and a local cache wrap.
     path.write_bytes(muse_image(layers=1, paired_kv=True))
