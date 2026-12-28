@@ -166,6 +166,8 @@ def test_refused_texts(schema, text):
         ({"type": "object", "properties": [], "required": []}, "properties is an object"),
         ({"type": "object", "properties": {}, "required": [], "additionalProperties": True},
          "additionalProperties false"),
+        (dict(NUMBER, required=["n", "n"]), "required repeats"),
+        (dict(NUMBER, required=[{}]), "required holds property names"),
         ({"type": "array"}, "needs items"),
         ({"type": "array", "items": {"type": "integer"}, "maxItems": 3}, "'maxItems'"),
         ({"type": "array", "items": {"type": "number"}}, "'number'"),
@@ -186,6 +188,15 @@ def test_refused_texts(schema, text):
 def test_schemas_outside_the_subset_are_refused(schema, message):
     with pytest.raises(ValueError, match=message):
         grammar.compile_schema(schema)
+
+
+def test_state_limit_applies_to_the_whole_grammar():
+    size = len(grammar.compile_schema(PERSON).accepting)
+    assert len(grammar.compile_schema(PERSON, size).table) == 256 * size
+    with pytest.raises(ValueError, match="states"):
+        grammar.compile_schema(PERSON, size - 1)
+    with pytest.raises(ValueError, match="states"):
+        grammar.compile_schema({"type": "string", "maxLength": 10**9}, 10)
 
 
 def test_integer_range_of_4096_values_is_accepted():

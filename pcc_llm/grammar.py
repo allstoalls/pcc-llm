@@ -60,7 +60,8 @@ class Grammar:
     """A deterministic automaton over bytes: 256 transitions per state, of
     which ``-1`` is none, and the states where a complete value ends."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_states: int = 0) -> None:
+        self.max_states = max_states
         self.table: list[int] = []
         self.accepting: list[bool] = []
         self.start = _DEAD
@@ -90,10 +91,11 @@ class Constraint:
         self.text = b""
 
 
-def compile_schema(schema) -> Grammar:
+def compile_schema(schema, max_states: int = 0) -> Grammar:
     """The automaton of the JSON values of ``schema``; ``ValueError`` for a
-    schema outside the supported subset."""
-    grammar = Grammar()
+    schema outside the supported subset. A positive max_states limits the
+    number of 256-entry rows allocated for the entire schema."""
+    grammar = Grammar(max_states)
     final = _new_state(grammar)
     grammar.accepting[final] = True
     if not isinstance(schema, dict):
@@ -218,6 +220,8 @@ def json_string(text: str) -> bytes:
 
 def _new_state(grammar: Grammar) -> int:
     state = len(grammar.accepting)
+    if grammar.max_states > 0 and state >= grammar.max_states:
+        raise ValueError(f"grammar: more than {grammar.max_states} states")
     grammar.accepting.append(False)
     grammar.table.extend([_DEAD] * 256)
     return state
@@ -465,16 +469,22 @@ def _build(grammar: Grammar, schema, follow: int) -> int:
             raise ValueError("grammar: required is a list")
         if "additionalProperties" in schema and schema["additionalProperties"] is not False:
             raise ValueError("grammar: only additionalProperties false is supported")
+        seen: dict[str, bool] = {}
+        for name in required:
+            if not isinstance(name, str):
+                raise ValueError("grammar: required holds property names")
+            if name in seen:
+                raise ValueError(f"grammar: required repeats {name!r}")
+            if name not in properties:
+                raise ValueError(f"grammar: required property {name!r} has no schema")
+            seen[name] = True
         names: list[str] = []
         values: list = []
         for name in properties:
-            if name not in required:
+            if name not in seen:
                 raise ValueError(f"grammar: property {name!r} is optional; every property is required")
             names.append(name)
             values.append(properties[name])
-        for name in required:
-            if name not in properties:
-                raise ValueError(f"grammar: required property {name!r} has no schema")
         return _object(grammar, names, values, follow)
     if kind == "array":
         _check_keywords(schema, ["type", "items"])
