@@ -47,6 +47,19 @@ not fit the window are `context_length_exceeded`. `pcc_llm/chat_engine.py`
 runs a request on an engine: it refuses before sending anything, streams
 token by token and stops when the caller cancels.
 
+For structured output, set `response_format` in the streamed chat request.
+For example, this field asks for one of two JSON strings.
+
+```json
+{"type":"json_schema","json_schema":{"name":"decision","strict":true,"schema":{"enum":["yes","no"]}}}
+```
+
+The schema always constrains the tokens. The chat endpoint accepts the
+subset above with at most 8192 automaton states. An unsupported schema gives
+HTTP 400 before prefill. A complete value ends with `stop`, including on
+the last budgeted token. Treat `length` as an incomplete value. Explicit
+`{"type":"text"}` and an omitted format both select ordinary greedy decoding.
+
 The plan for later engine work is the
 [engine plan](https://github.com/allstoalls/pcc/blob/main/docs/design/pcc-local-model-architecture.md#engine-plan)
 in PCC's local-model design.
@@ -130,10 +143,12 @@ and every logit byte with the binary32 `LANES` oracle. The synthetic model
 needs no download. Its test also checks decoding with allowed tokens, a
 trace and its replay, and refused replays.
 
-The chat test answers six requests on stories15M. A streamed answer equals
+The chat test answers eight requests on stories15M. A streamed answer equals
 the oracle's tokens byte for byte. A cancelled answer stops after two tokens.
 An agent request and a message that fill the window are refused by the
-engine, and sampling other than greedy is refused before the engine is asked.
+engine. Sampling other than greedy and an unsupported response schema are
+refused before prefill. A boolean response must match the masked oracle up
+to and including a stop on the last budgeted token.
 
 The stories15M test requires both pinned files and checks 20 generated tokens
 and 24 logit rows. It then continues the story with a JSON value of a schema:

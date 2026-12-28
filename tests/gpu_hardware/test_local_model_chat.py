@@ -1,7 +1,7 @@
 """Chat completions on stories15M with Metal, against the oracle.
 
 A pcc-compiled program opens the engine with the pinned stories15M checkpoint
-and tokenizer and answers six requests with ``chat_engine``. It writes each
+and tokenizer and answers eight requests with ``chat_engine``. It writes each
 answer's bytes to a file and prints the HTTP status and the engine's counters:
 
 1. ``GET /v1/models``: the window, the output budget and the identity.
@@ -16,6 +16,8 @@ answer's bytes to a file and prints the HTTP status and the engine's counters:
 5. A temperature of 0.7: ``unsupported``, before the engine is asked.
 6. A user message that fills the window, without a budget: the budget of 1
    does not fit, and the engine refuses it.
+7. An unsupported response schema, refused without another prefill.
+8. A boolean schema with the exact budget needed by the masked oracle.
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ import json
 
 import pytest
 
-from pcc_llm import chat, llama2c, llama2c_oracle, llama2c_tokenizer, trace
+from pcc_llm import chat, grammar, llama2c, llama2c_oracle, llama2c_tokenizer, trace
 
 pytestmark = [pytest.mark.metal, pytest.mark.models, pytest.mark.xdist_group(name="metal")]
 
@@ -161,16 +163,40 @@ def test_chat_completions_equal_the_oracle(tmp_path, run_on_metal, model_files):
     filled_tokens = len(tokenizer.encode(chat.parse_chat(filled, MODEL_ID).text, True, False))
     assert filled_tokens >= window
 
+    invalid = _request(response_format={"type": "json_schema", "json_schema": {
+        "name": "answer", "schema": {"type": "number"},
+    }})
+    schema = {"type": "boolean"}
+    bound = grammar.token_grammar(grammar.compile_schema(schema), tokenizer)
+    value = grammar.constraint_start(bound, prompt[-1])
+    logits = rows[len(prompt) - 1]
+    stream = chat.ChatStream("chatcmpl-1", CREATED, MODEL_ID, identity, True)
+    constrained = stream.start()
+    while not grammar.constraint_complete(value):
+        token = llama2c_oracle.argmax_allowed(logits, grammar.constraint_allowed(value))
+        constrained += stream.piece(tokenizer.decode(value.prev, token))
+        grammar.constraint_advance(value, token)
+        if not grammar.constraint_complete(value):
+            logits = oracle.forward(token, len(prompt) + len(value.tokens) - 1)
+    assert type(json.loads(value.text)) is bool
+    count = len(value.tokens)
+    constrained += stream.finish("stop", len(prompt), count)
+    masked = _request(max_tokens=count, response_format={"type": "json_schema", "json_schema": {
+        "name": "answer", "schema": schema, "strict": True,
+    }})
+
     expected_bodies = [
         full,
         cancelled,
         chat.error_body(chat.context_error(window, agent_tokens, 16)),
         chat.error_body(_refusal(hot)),
         chat.error_body(chat.context_error(window, filled_tokens, 1)),
+        chat.error_body(_refusal(invalid)),
+        constrained,
     ]
-    paths = [tmp_path / f"answer{index}.bin" for index in range(5)]
-    requests = [(story, str(paths[0]), -1), (story, str(paths[1]), 2), (agent, str(paths[2]), -1),
-                (hot, str(paths[3]), -1), (filled, str(paths[4]), -1)]
+    inputs = [(story, -1), (story, 2), (agent, -1), (hot, -1), (filled, -1), (invalid, -1), (masked, -1)]
+    paths = [tmp_path / f"answer{index}.bin" for index in range(len(inputs))]
+    requests = [(body, str(path), stop) for (body, stop), path in zip(inputs, paths, strict=True)]
     ran = len(prompt) + BUDGET - 1
     lines = [
         "status 200", f"counters 1 5 0 {BUDGET} {ran} 0",
@@ -178,6 +204,8 @@ def test_chat_completions_equal_the_oracle(tmp_path, run_on_metal, model_files):
         "status 400", f"counters 2 10 4 {BUDGET + 2} {ran + 2} 1",
         "status 400", f"counters 2 10 4 {BUDGET + 2} {ran + 2} 1",
         "status 400", f"counters 2 10 4 {BUDGET + 2} {ran + 2} 2",
+        "status 400", f"counters 2 10 4 {BUDGET + 2} {ran + 2} 2",
+        "status 200", f"counters 3 15 8 {BUDGET + 2 + count} {ran + 2 + count} 2",
         "after None",
     ]
     models_path = tmp_path / "models.json"
@@ -207,4 +235,8 @@ def test_chat_completions_equal_the_oracle(tmp_path, run_on_metal, model_files):
     assert b"[DONE]" not in written[1] and len(stopped) == 4
     error = json.loads(written[2])["error"]
     assert (error["code"], error["param"]) == ("context_length_exceeded", "messages")
+    masked_records = _events(written[6])
+    assert masked_records[-2]["choices"][0]["finish_reason"] == "stop"
+    assert masked_records[-1]["usage"]["completion_tokens"] == count
+    assert json.loads(written[5])["error"]["code"] == "unsupported"
     print(f"stories15M chat: {text!r}")
