@@ -5,6 +5,7 @@ import platform
 import pytest
 from pcc import inspect_artifact
 
+from pcc_llm import muse_metal
 from pcc_llm.muse import Muse
 from pcc_llm.muse_metal import MetalMuse, build_muse_runner
 from pcc_llm.packs import open_pack
@@ -102,6 +103,24 @@ def test_muse_resident(tmp_path):
             assert tiled.prefill(tokens[:length], logits=True) == serial[length-1]
             if length < len(tokens):
                 assert tiled.step(tokens[length], logits=True) == serial[length]
+
+    # Compare every logit across score tiles, full slabs, tails and
+    # repeated ring wraps. The fallback uses the original key layout.
+    ends = (1, 31, 32, 33, 37, 45, 63, 64, 65, 255, 256, 257, 301)
+    path.write_bytes(muse_image(layers=2, head_size=128, context=ends[-1], window=37))
+    stream = [i % 11 for i in range(ends[-1])]
+
+    def replay(cache_type):
+        with open_pack(path) as pack, MetalMuse(
+            pack, runner, len(stream), batch_size=8, kv_dtype=cache_type
+        ) as model:
+            return [model.prefill(stream[model.position:end], logits=True) for end in ends]
+
+    for dtype in ("f32", "f16"):
+        parallel = replay(dtype)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(muse_metal, "_ATTENTION_WIDTH", 0)
+            assert parallel == replay(dtype)
 
     # K and V share one input tile, but only V may bypass head RMS and
     # rotation. Exercise both a partial tile and a local cache wrap.

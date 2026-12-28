@@ -171,6 +171,24 @@ def test_staged_residual_limits(width, key, height):
     assert entry[2:7] == (1, 0, key, height, 9)
 
 
+@pytest.mark.parametrize("dtype", ["f32", "f16"])
+def test_muse_attention_cache_layout(tmp_path, dtype):
+    path = tmp_path / "cache.gguf"
+    path.write_bytes(muse_image(head_size=128, context=301, window=37))
+    with open_pack(path) as pack:
+        plan = MusePlan(pack, 301, batch_size=8, kv_dtype=dtype)
+        records = list(struct.iter_unpack("<3q3B5x12I4f", plan.records))
+        keys = [r for r in records if r[6] == 7 and r[17]]
+        attention = [r for r in records if r[6] == 8]
+        assert len(keys) == len(attention) == 2
+        for key, op, window, ring in zip(keys, attention, [37, 301], [44, 301], strict=True):
+            assert key[8] == op[13] and key[8] % 32 == 0
+            assert key[16] == 4
+            assert op[2:6] == (2, 0, 62, 4)
+            assert op[14:18] == (window, 128, 2, ring)
+        assert plan.kv_bytes == (44 + 301) * 2 * 128 * (4 if dtype == "f32" else 2)
+
+
 def test_paired_muse_bindings(tmp_path):
     path = tmp_path / "paired.gguf"
     path.write_bytes(muse_image(layers=1, paired_kv=True))

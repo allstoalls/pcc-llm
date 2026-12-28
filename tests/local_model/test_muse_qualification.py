@@ -11,7 +11,77 @@ import pytest
 
 from scripts import muse_model as downloader
 from scripts.check_muse_answers import grade, run
+from scripts.measure_muse_chat import intervals, measure, strata_runs, trajectory
 from scripts.verify_muse_sequence import compare, read_header, score
+
+
+def test_contiguous_decode_intervals():
+    assert intervals([], 20) == []
+    assert intervals([100_000_000, 150_000_000, 50_000_000], 2) == [
+        {"first_step": 1, "steps": 2, "tokens_per_second": 8.0},
+        {"first_step": 3, "steps": 1, "tokens_per_second": 20.0},
+    ]
+    for samples, width in (([0], 1), ([1], 0)):
+        with pytest.raises(ValueError):
+            intervals(samples, width)
+
+
+def test_natural_chat_measurement():
+    warmups = []
+    resets = []
+    model = SimpleNamespace(
+        plan=SimpleNamespace(context=12, batch_size=2), reset=lambda: resets.append(1),
+        generate=lambda ids, count: warmups.append((ids, count)), reused=0,
+        step_ns=[10, 20, 30], last_generation={"decode_positions": 3},
+        memory=lambda: {"peak": 100}, trajectory="same",
+    )
+
+    def complete(engine, prompt, count):
+        assert engine is model and prompt == [1, 2, 3] and count == 6
+        return {"finish_reason": "stop"}
+
+    chat = SimpleNamespace(complete_prompt=complete)
+    runs = measure(chat, model, [1, 2, 3], 6, 2, 2)
+    first = next(runs)
+    assert warmups == [([1, 2], 3)] and len(resets) == 2
+    assert first["finish_reason"] == "stop" and first["intervals"][-1]["steps"] == 1
+    model.trajectory = "changed"
+    with pytest.raises(RuntimeError, match="trajectory"):
+        next(runs)
+    model.reused = 1
+    with pytest.raises(RuntimeError, match="inconsistent"):
+        next(measure(chat, model, [1, 2, 3], 6, 1, 2))
+    with pytest.raises(ValueError):
+        next(measure(chat, model, [1, 2, 3], 10, 1, 2))
+
+
+def test_strata_chat_uses_identical_ids_without_prefix_reuse(monkeypatch):
+    prompt = list(range(80))
+    args = SimpleNamespace(strata="strata-glimmer", model="local.gguf", kv_dtype="f16",
+                           batch_size=64, context=128, repeats=1, count=8)
+    answer = {"n": 80, "ids": [8, 9, 10], "seconds": 0.25, "pp_s": 0.5, "cached_tokens": 0}
+
+    def run_cli(command, **kwargs):
+        assert command[command.index("--suffix")+1] == "0"
+        assert command[command.index("--kv-swa")+1] == "fp16"
+        warmup, actual = map(json.loads, kwargs["input"].splitlines())
+        assert warmup["ids"] == prompt[:64]
+        assert actual == {"ids": prompt, "temperature": 0, "reuse": False, "max_tokens": 8}
+        return SimpleNamespace(stdout="\n".join(map(json.dumps, [{"ready": True}, {"ids": [5]}, answer])))
+
+    monkeypatch.setattr("scripts.measure_muse_chat.subprocess.run", run_cli)
+    chat = SimpleNamespace(response=lambda ids: {"content": "ok"})
+    result, = strata_runs(chat, prompt, args)
+    assert result["timing"]["prefill_tokens_per_second"] == 160
+    assert result["timing"]["decode_tokens_per_second"] == 8
+    assert result["trajectory_sha256"] == trajectory(answer["ids"])
+    assert "ids" not in result
+    answer["cached_tokens"] = 1
+    with pytest.raises(RuntimeError, match="cached"):
+        list(strata_runs(chat, prompt, args))
+    args.kv_dtype = "f32"
+    with pytest.raises(ValueError, match="f16"):
+        list(strata_runs(chat, prompt, args))
 
 
 @pytest.fixture

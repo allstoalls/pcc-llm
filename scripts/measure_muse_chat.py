@@ -1,0 +1,154 @@
+"""Time natural-stop Muse chat turns and contiguous decode intervals.
+
+Supply one examples.packed_model --chat request on stdin. Run each turn
+from position zero. Retain the public answer and a digest of all generated
+token IDs so equal answers cannot conceal different amounts of work.
+"""
+
+import argparse
+import hashlib
+import json
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from pcc_llm.muse_chat import MuseChat
+from pcc_llm.muse_metal import MetalMuse, build_muse_runner
+from pcc_llm.packs import open_pack
+
+
+def intervals(samples, width):
+    """Cover every step. Distinguish a short tail from full intervals."""
+    if width < 1 or any(ns <= 0 for ns in samples):
+        raise ValueError("expected positive interval width and durations")
+    rows = []
+    for start in range(0, len(samples), width):
+        part = samples[start:start+width]
+        rows.append({"first_step": start+1, "steps": len(part),
+                     "tokens_per_second": len(part)*1e9/sum(part)})
+    return rows
+
+
+def trajectory(ids):
+    return hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids)).hexdigest()
+
+
+class TimedMuse(MetalMuse):
+    def generate(self, tokens, count, *, cancel=None):
+        self.step_ns = []
+        ids = super().generate(tokens, count, cancel=cancel)
+        self.trajectory = trajectory(ids)
+        return ids
+
+    def step(self, token, **options):
+        start = time.perf_counter_ns()
+        choice = super().step(token, **options)
+        self.step_ns.append(time.perf_counter_ns()-start)
+        return choice
+
+
+def measure(chat, model, prompt, count, repeats, width):
+    if not prompt or min(count, repeats, width) < 1 or len(prompt)+count > model.plan.context:
+        raise ValueError("expected a prompt, positive counts and enough context")
+    # Touch every layer, prefill and decode pipelines, and the output head.
+    model.reset()
+    model.generate(prompt[:min(len(prompt), model.plan.batch_size)], min(3, count))
+    reference = None
+    for _ in range(repeats):
+        model.reset()
+        result = chat.complete_prompt(model, prompt, count)
+        timing = model.last_generation
+        if model.reused or len(model.step_ns) != timing["decode_positions"]:
+            raise RuntimeError("inconsistent chat measurement")
+        if reference is None:
+            reference = model.trajectory
+        if model.trajectory != reference:
+            raise RuntimeError("chat trajectory changed between trials")
+        yield {**result, "timing": timing, "memory": model.memory(),
+               "trajectory_sha256": model.trajectory, "step_ns": model.step_ns,
+               "intervals": intervals(model.step_ns, width)}
+
+
+def strata_runs(chat, prompt, args):
+    """Use the upstream binary's own clocks and the same rendered IDs over stdio."""
+    if args.kv_dtype != "f16" or not 64 <= args.batch_size <= 2048:
+        raise ValueError("Strata Metal comparison needs f16 KV and a prefill chunk in 64..2048")
+    if min(args.count, args.repeats) < 1 or len(prompt)+args.count > args.context:
+        raise ValueError("invalid Strata measurement budget")
+    command = [args.strata, "--model", args.model, "--ctx", str(args.context),
+               "--kv", "fp16", "--kv-swa", "fp16", "--prefill-chunk", str(args.batch_size),
+               "--parallel", "1", "--temp", "0", "--suffix", "0", "--serve-stdio"]
+
+    def turn(ids, count):
+        return json.dumps({"ids": ids, "max_tokens": count, "temperature": 0, "reuse": False}) + "\n"
+
+    warmup = turn(prompt[:args.batch_size], min(3, args.count))
+    requests = warmup + turn(prompt, args.count)*args.repeats
+    run = subprocess.run(command, input=requests, text=True, stdout=subprocess.PIPE, check=True)
+    records = [json.loads(line) for line in run.stdout.splitlines()]
+    if (len(records) != args.repeats+2 or not records[0].get("ready")
+            or not records[1].get("ids")):
+        raise RuntimeError("invalid Strata startup or warmup")
+    for row in records[2:]:
+        ids = row.get("ids")
+        if not ids or row["n"] != len(prompt) or row["cached_tokens"] != 0:
+            raise RuntimeError("inconsistent or cached Strata turn")
+        steps = len(ids)-1
+        yield {
+            "engine": "strata-glimmer", "message": chat.response(ids),
+            "trajectory_sha256": trajectory(ids),
+            "timing": {"prefill_positions": len(prompt), "decode_positions": steps,
+                       "prefill_ms": row["pp_s"]*1000, "decode_ms": row["seconds"]*1000,
+                       "prefill_tokens_per_second": len(prompt)/row["pp_s"],
+                       "decode_tokens_per_second": steps/row["seconds"] if steps else None},
+        }
+
+
+def build(directory, compiler):
+    if compiler is None:
+        command = None
+    elif compiler == "pcc0":
+        command = [sys.executable, "-m", "pcc"]
+    else:
+        command = [compiler]
+    start = time.perf_counter_ns()
+    runner = build_muse_runner(directory, compiler=command)
+    elapsed = time.perf_counter_ns()-start
+    artifacts = [Path(directory)/"muse_runner.py", Path(directory)/"muse_runner.ll", runner]
+    return runner, {"compiler": compiler or "host API", "build_ms": elapsed/1e6,
+                    "sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in artifacts}}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model")
+    engine = parser.add_mutually_exclusive_group()
+    engine.add_argument("--compiler", help="pcc0 or path to a native pcc1 (default: host API)")
+    engine.add_argument("--strata", help="path to upstream strata-glimmer for an external comparison")
+    parser.add_argument("--kv-dtype", choices=("f32", "f16"), default="f32")
+    parser.add_argument("--context", type=int, default=4608)
+    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--count", type=int, default=256)
+    parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument("--interval", type=int, default=20)
+    args = parser.parse_args()
+    request = json.load(sys.stdin)
+    with open_pack(args.model) as pack, tempfile.TemporaryDirectory() as work:
+        chat = MuseChat(pack.metadata)
+        prompt = chat.encode_chat(**request)
+        if args.strata:
+            for result in strata_runs(chat, prompt, args):
+                print(json.dumps(result, ensure_ascii=False), flush=True)
+            return
+        runner, receipt = build(work, args.compiler)
+        with TimedMuse(pack, runner, args.context, batch_size=args.batch_size, kv_dtype=args.kv_dtype) as model:
+            for result in measure(chat, model, prompt, args.count, args.repeats, args.interval):
+                print(json.dumps({**result, "plan": model.plan.describe(), "build": receipt},
+                                 ensure_ascii=False), flush=True)
+
+
+if __name__ == "__main__":
+    main()

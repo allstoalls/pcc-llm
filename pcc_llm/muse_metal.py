@@ -15,8 +15,12 @@ from .packed_metal import _CODES, DECODE_SOURCE
 from .quant import row_bytes
 
 
-def build_muse_runner(directory):
-    """Build a single verified freestanding image, including the actual PCC runtime."""
+def build_muse_runner(directory, *, compiler=None):
+    """Build the freestanding device image with the host API or an explicit PCC CLI.
+
+    The selected frontend emits library IR. The same PCC object emitter
+    and Mach-O linker finish both paths. CLI failures are fatal.
+    """
     from pcc.backend.macho_exec import link_executable
     from pcc.backend.owned_object_emit import emit_owned_object
     from pcc.frontends.python import pipeline
@@ -33,16 +37,25 @@ def build_muse_runner(directory):
     driver = Path(__file__).with_name("muse_device.py").read_text()
     metrics = "from pcc.unsafe import darwin_current_rss_bytes, darwin_peak_rss_bytes\n\n"
     source.write_text(runtime + "\n\n" + metrics + driver[driver.index("@c_abi_export("):])
-    pipeline.compile_python(str(source), str(ir), emit_llvm_only=True,
-                            python_library=True, backend="self", target_triple=metal_host.TARGET)
+    if compiler is None:
+        pipeline.compile_python(str(source), str(ir), emit_llvm_only=True,
+                                python_library=True, backend="self", target_triple=metal_host.TARGET)
+    else:
+        if not isinstance(compiler, (list, tuple)) or not compiler:
+            raise ValueError("expected a PCC command")
+        ir.unlink(missing_ok=True)
+        subprocess.run([*compiler, "--no-cache", "--backend=self", "--python-library",
+                        "--target", metal_host.TARGET, f"--emit-llvm={ir}", str(source)],
+                       check=True, timeout=120)
     obj = emit_owned_object(ir.read_text(), metal_host.TARGET)
     binary.write_bytes(link_executable([obj], entry="_muse_main", identifier=b"pcc-muse"))
     binary.chmod(0o755)
     return binary
 
 
-# Reserve a non-GGUF key for the staged residual pass. One Muse row
-# and the broadcast inverse RMS use at most 26 KiB plus one float.
+# Two keys outside the GGUF type range select specialized compute passes.
+_ATTENTION_WIDTH = 128
+_ATTENTION_KEY = 62
 _NORM_KEY = 63
 _MAX_STAGED_WIDTH = 6656
 
@@ -64,28 +77,31 @@ inline Eight group_weights(device const uchar *row, uint col, uint type,
     if (type == 42) {
         auto p = row + 18*(col/64);
         auto q = p+2+(col%64)/4;
-        float d = fp16(p);
-        return {d*(float4((uint4(q[0]) >> (2*shifts)) & 3u)-1.0f),
-                d*(float4((uint4(q[1]) >> (2*shifts)) & 3u)-1.0f)};
+        float d = float(*reinterpret_cast<device const half *>(p));
+        uchar2 packed = *reinterpret_cast<device const uchar2 *>(q);
+        return {d*(float4((uint4(packed.x) >> (2*shifts)) & 3u)-1.0f),
+                d*(float4((uint4(packed.y) >> (2*shifts)) & 3u)-1.0f)};
     }
     if (type == 10 || type == 11) {
         auto p = row + (col/256)*(type == 10 ? 84 : 110);
         uint j = (col%32), g = tile/2;
         auto q = p + (type == 10 ? 16 : 32) + 32*(stripe/4) + j;
         uint shift = 2*(stripe%4);
-        uint4 a = uint4(q[0],q[1],q[2],q[3]);
-        uint4 b = uint4(q[4],q[5],q[6],q[7]);
+        auto qp = reinterpret_cast<device const packed_uchar4 *>(q);
+        uint4 a = uint4(qp[0]);
+        uint4 b = uint4(qp[1]);
         float4 lo = float4((a >> shift)&3u), hi = float4((b >> shift)&3u);
         if (type == 10) {
-            float d = fp16(p+80)*float(p[g]&15);
-            float m = fp16(p+82)*float(p[g]>>4);
+            half2 scales = *reinterpret_cast<device const half2 *>(p+80);
+            float d = float(scales.x)*float(p[g]&15);
+            float m = float(scales.y)*float(p[g]>>4);
             return {lo*d-m, hi*d-m};
         }
         uint s = ((p[96+g%8] >> (4*(g/8))) & 15) | (((p[104+g%4] >> (2*(g/4))) & 3)<<4);
-        float d = fp16(p+108)*(float(s)-32);
-        auto h = p+j;
-        a = uint4(h[0],h[1],h[2],h[3]);
-        b = uint4(h[4],h[5],h[6],h[7]);
+        float d = float(*reinterpret_cast<device const half *>(p+108))*(float(s)-32);
+        auto h = reinterpret_cast<device const packed_uchar4 *>(p+j);
+        a = uint4(h[0]);
+        b = uint4(h[1]);
         return {d*(lo-4.0f+4.0f*float4((a>>stripe)&1u)),
                 d*(hi-4.0f+4.0f*float4((b>>stripe)&1u))};
     }
@@ -155,8 +171,8 @@ inline void store_projection(device float *arena, constant uint *p,
 }
 
 // Projection keys use the low six bits for GGUF type + 1. Bit 6
-// pairs rows and bit 7 tiles positions. Zero and NORM_KEY select
-// the generic and staged residual paths.
+// pairs rows and bit 7 tiles positions. ATTENTION_KEY and NORM_KEY
+// have dedicated layouts. Zero selects the generic path.
 constant uint variant [[function_constant(0)]];
 
 kernel void muse(device const uchar *w [[buffer(0)]],
@@ -177,6 +193,80 @@ kernel void muse(device const uchar *w [[buffer(0)]],
     auto extra = arena + p[7];
     float eps = as_type<float>(p[12]), base = as_type<float>(p[13]);
     threadgroup float shared[NORM_WIDTH + 1];
+    threadgroup float scores[256];
+    if (variant == ATTENTION_KEY) {
+        // Four SIMD groups cooperate on a 128-channel head. In the
+        // score pass each group handles every fourth history position.
+        // In the value pass each thread owns one output channel.
+        uint sg = row%4, head = row/4;
+        uint channel = sg*32+lane;
+        x += head*128;
+        y += head*128;
+        auto cache = reinterpret_cast<device kv_t *>(extra) + (head/p[10])*128;
+        float4 q = float4(x[lane],x[lane+32],x[lane+64],x[lane+96]);
+        uint start = pos+1 > window ? pos+1-window : 0;
+        uint length = pos+1-start;
+        uint index = start%ring;
+        float m = -INFINITY, denom = 0, weighted = 0;
+        for (uint offset=0; offset<length; offset+=256) {
+            uint live = min(256u,length-offset);
+            #pragma unroll 8
+            for (uint j=sg; j<live; j+=4) {
+                uint r = index+j;
+                if (r>=ring) r -= ring;
+                auto k = reinterpret_cast<device const vec<kv_t,4> *>(cache + ulong(r)*2*kv);
+                float4 keys = float4(k[lane]);
+                float dotq = 0;
+                dotq += q.x*keys.x;
+                dotq += q.y*keys.y;
+                dotq += q.z*keys.z;
+                dotq += q.w*keys.w;
+                float score = simd_sum(dotq)*rsqrt(float(n));
+                if (lane==0) scores[j] = score;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint block=0; block<live; block+=32) {
+                uint count = min(32u,live-block);
+                float score = lane<count ? scores[block+lane] : -INFINITY;
+                // Prefix maxima reproduce the serial online softmax's
+                // running maximum at each position. Do not regroup the
+                // floating-point sums, even for full, contiguous blocks.
+                float peak = max(m,score);
+                #pragma unroll
+                for (uint span=1; span<32; span*=2)
+                    peak = max(peak,simd_shuffle(peak,ushort(lane>=span ? lane-span : 0)));
+                float prev = simd_shuffle(peak,ushort(lane ? lane-1 : 0));
+                float left = exp((lane ? prev : m)-peak), right = exp(score-peak);
+                m = simd_shuffle(peak,31);
+                if (count == 32 && index+32 <= ring) {
+                    auto values = cache + (ulong(index)*2+1)*kv + channel;
+                    #pragma unroll
+                    for (uint j=0; j<32; ++j) {
+                        float value = values[ulong(j)*2*kv];
+                        float a = simd_shuffle(left,ushort(j));
+                        float b = simd_shuffle(right,ushort(j));
+                        denom = denom*a+b;
+                        weighted = weighted*a+b*value;
+                    }
+                } else {
+                    for (uint j=0; j<count; ++j) {
+                        uint r = index+j;
+                        if (r>=ring) r -= ring;
+                        float value = cache[ulong(r)*2*kv+kv+channel];
+                        float a = simd_shuffle(left,ushort(j));
+                        float b = simd_shuffle(right,ushort(j));
+                        denom = denom*a+b;
+                        weighted = weighted*a+b*value;
+                    }
+                }
+                index += count;
+                if (index>=ring) index -= ring;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        y[channel] = weighted/denom;
+        return;
+    }
     if (variant == NORM_KEY) {
         // Parallelize the memory passes. Only the first SIMD group
         // performs each reduction to retain the original FP32 order.
@@ -269,6 +359,7 @@ kernel void muse(device const uchar *w [[buffer(0)]],
         if (pair || (grouped && n%256 == 0 && pitch%4 == 0 && p[1]%4 == 0)) {
             uint take = multi ? min(batch-slot,4u) : 1;
             float4 acc = 0;
+            #pragma unroll 2
             for (uint j=lane*8; j<n; j+=256) {
                 Eight a = group_weights(weights,j,format,table);
                 acc.x += dot8(a,x+j);
@@ -376,8 +467,16 @@ kernel void muse(device const uchar *w [[buffer(0)]],
                 a = first;
             }
             if (ring) {
-                keys[j] = kv_t(a);
-                keys[j+1] = kv_t(b);
+                if (p[10] == 4) {
+                    // Put the four components consumed by one score lane
+                    // in one vector. The values retain their channel order.
+                    uint at = (j%32)*4 + j/32;
+                    keys[at] = kv_t(a);
+                    keys[at+4] = kv_t(b);
+                } else {
+                    keys[j] = kv_t(a);
+                    keys[j+1] = kv_t(b);
+                }
             } else {
                 y[j] = a;
                 y[j+1] = b;
@@ -490,6 +589,10 @@ class MusePlan:
         stripes = min(256, (c.vocab + 1023) // 1024)
         self.output = self.alloc(c.vocab + 1)
         winners = self.alloc(stripes) if stripes > 1 else self.output + c.vocab
+        if c.size == _ATTENTION_WIDTH:
+            # Align the first KV row to one 32-lane float read. Subsequent
+            # rows retain this alignment for both float and half caches.
+            self.alloc((-self.floats) % 32)
         cache_start = self.floats
         self.add(1, 0, z, width, "token_embd")
         self.add(4, z, x, width, eps=c.eps)
@@ -614,12 +717,19 @@ class MusePlan:
         # The driver halves y for paired rows in either batch mode.
         kind = 1 if final else 2 if op in (2, 10) else 0
         key = code + 1 if op in (2, 3, 10) else 0
-        if not 0 <= key < _NORM_KEY:
+        if not 0 <= key < _ATTENTION_KEY:
             raise ValueError("invalid Muse projection format")
         height = 4 if key and rows % 4 == 0 else 1
         if (key and code in (10, 11, 16, 17, 18, 21, 22, 42) and rows % 8 == 0
                 and width % 256 == 0 and self.pitch % 4 == src % 4 == 0):
             key |= 64
+        # The key writer and attention consumer must agree on layout.
+        # For op 7 the otherwise unused ratio slot is the key vector width.
+        if width == _ATTENTION_WIDTH:
+            if op == 7 and ring:
+                ratio = 4
+            if op == 8:
+                key, rows, height = _ATTENTION_KEY, rows*4, 4
         if op == 9 and 256 <= width <= _MAX_STAGED_WIDTH:
             # Eight SIMD groups in one threadgroup per position.
             key, rows, height = _NORM_KEY, 8, 8
@@ -632,6 +742,7 @@ class MusePlan:
         scalar = "float" if self.kv_dtype == "f32" else "half"
         staged_width = min(self.layout.width, _MAX_STAGED_WIDTH)
         source = (DECODE_SOURCE + f"\nusing kv_t = {scalar};\n"
+                  + f"#define ATTENTION_KEY {_ATTENTION_KEY}\n"
                   + f"#define NORM_KEY {_NORM_KEY}\n#define NORM_WIDTH {staged_width}\n"
                   + _KERNEL).encode("utf8")
         header = struct.pack("<14q", fd, self.file_bytes, self.overlap, self.arena_bytes,

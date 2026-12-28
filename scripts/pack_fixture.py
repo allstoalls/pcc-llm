@@ -80,17 +80,17 @@ def packed_block(rng, code):
     raise ValueError(code)
 
 
-def muse_image(layers=2, head_size=64, *, paired_kv=False):
+def muse_image(layers=2, head_size=64, *, paired_kv=False, context=8, window=2):
     width = 256
     meta = {
         "general.architecture": "muse-glimmer",
-        "muse-glimmer.block_count": layers, "muse-glimmer.context_length": 8,
+        "muse-glimmer.block_count": layers, "muse-glimmer.context_length": context,
         "muse-glimmer.embedding_length": width, "muse-glimmer.feed_forward_length": width,
         "muse-glimmer.attention.head_count": width // head_size,
         "muse-glimmer.attention.head_count_kv": 128 // head_size,
         "muse-glimmer.attention.key_length": head_size, "muse-glimmer.attention.value_length": head_size,
         "muse-glimmer.attention.sliding_window_pattern": [i % 2 == 0 for i in range(layers)],
-        "muse-glimmer.attention.sliding_window": 2, "muse-glimmer.rope.freq_base": 500000.0,
+        "muse-glimmer.attention.sliding_window": window, "muse-glimmer.rope.freq_base": 500000.0,
         "muse-glimmer.attention.layer_norm_rms_epsilon": 1e-6,
         "muse-glimmer.final_logit_softcapping": 20.0, "muse-glimmer.logit_scale": 0.2,
     }

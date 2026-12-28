@@ -451,9 +451,16 @@ each activation across rows and each unpacked weight across positions.
 A partial tile points unused columns at a valid input and stores only
 live outputs. Decode keeps two rows and one position. Other shapes use
 one row per SIMD group. Each result retains the original float32 lane
-order. Attention keeps each lane's query in registers and reads
-the key and value for each visible position together. It sees only positions
-up to the current query. A local ring retains up to the window length plus
+order.
+
+For a 128-channel attention head, four SIMD groups cooperate. Each group
+computes scores for every fourth visible key, storing up to 256 scores
+in threadgroup memory. A 32-lane prefix maximum reproduces the running
+maximum for each position. The value and denominator updates still run
+in time order. Each lane reads its four key components in a single
+vector. Values keep their channel order. Other head sizes keep the
+serial implementation. Attention sees only positions up to the current
+query. A local ring retains up to the window length plus
 the batch size minus one, capped by the context. This protects old keys
 during a wrap even if the batch exceeds the window.
 
@@ -502,13 +509,14 @@ separately. A budget refusal happens before the device session starts.
 and retains float32 accumulation. It can change generated tokens.
 
 For the indexed GSQ-RCO IQ2_S 30B file, these are planned allocations at
-4,096 positions, in bytes. Larger batches use more transient storage.
+4,096 positions, in bytes. The arena includes 100 bytes of padding to
+align the KV cache to 128 bytes. Larger batches use more transient storage.
 
 | Batch | KV precision | Scratch | KV | Arena and codebooks |
 | ---: | --- | ---: | ---: | ---: |
-| 1 | f32 | 149,504 | 272,629,760 | 273,638,428 |
-| 8 | f32 | 1,196,032 | 273,188,864 | 275,244,060 |
-| 8 | f16 | 1,196,032 | 136,594,432 | 138,649,628 |
+| 1 | f32 | 149,504 | 272,629,760 | 273,638,528 |
+| 8 | f32 | 1,196,032 | 273,188,864 | 275,244,160 |
+| 8 | f16 | 1,196,032 | 136,594,432 | 138,649,728 |
 
 Use the installed package from Python to reuse a conversation prefix.
 
@@ -577,7 +585,7 @@ uv run --no-project --python 3.14 --with gguf==0.19.0 --with numpy python -m scr
 python -m scripts.verify_muse_sequence "$model" muse.bin --last-target 1289 --atol 0.001
 ```
 
-#### Metal throughput on the full checkpoint
+#### Earlier 32-token baseline at 91a0161
 
 On the same M2 Max, three revisions ran a 32-token prompt with PCC
 `65eb6c959`, context 512, batch size 16, float32 KV and greedy decoding.
@@ -590,7 +598,7 @@ The first choice and all 20 following choices matched across trials.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | [adbf6fc](https://github.com/allstoalls/pcc-llm/commit/adbf6fc7efa92a1951fcfb59e981d50a63367a8a) | 19.15 | 6.27 | 57.02 | 11.0494 | 19.59 |
 | [eaed5ff](https://github.com/allstoalls/pcc-llm/commit/eaed5ff42f61959f328453d2c839ae8ea5478971) | 20.16 | 9.87 | 89.82 | 11.0494 | 19.33 |
-| Paired prefill and staged RMS | 29.91 | 11.37 | 103.46 | 11.0494 | 19.64 |
+| [91a0161](https://github.com/allstoalls/pcc-llm/commit/91a01619b998128b1fdc1b66ccf5dd2f266b163c) | 29.91 | 11.37 | 103.46 | 11.0494 | 19.64 |
 
 The plan's `decode_projection_bytes` counts the packed matrices read for
 one decode including the output head. It excludes embedding lookup, norms,
@@ -623,6 +631,82 @@ does not truncate the reference or remove the next decode target.
 python -m scripts.verify_muse_batch "$model" muse.bin --batch-size 16 --max-prefix 32 --cases 100 --atol 0.001
 ```
 
+#### Metal attention and chat throughput
+
+The complete 52-layer IQ2_S model ran on the same M2 Max with float32
+KV, batch size 16 and greedy decoding. Each chat started at position
+zero after a separate warmup. The 203-token Python repair question ran
+three times per revision. A 4,096-token lookup and code generation
+question crossed the 2,048-token sliding window and ran once per
+revision. Counts include control tokens. The rates use total positions
+divided by total phase time. A passing interval has 20 consecutive
+decode steps above 10 tokens/s on average.
+
+| Prompt tokens | Engine | Prefill tokens/s | Decode tokens/s | Passing intervals | Peak observed Metal GiB |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 203 | 91a0161 | 22.62 | 8.44 | 0/15 | 11.0494 |
+| 203 | Tiled attention | 22.40 | 8.81 | 0/15 | 11.0494 |
+| 4096 | 91a0161 | 21.72 | 3.60 | 0/5 | 11.2663 |
+| 4096 | Tiled attention | 22.16 | 8.07 | 0/5 | 11.2663 |
+
+Both revision pairs produced identical token sequences. These are local
+measurements. Compare revisions within the same run since machine load
+and power conditions can move the absolute rates.
+
+#### Comparing real chat turns
+
+Supply a chat request with an explicit date, a fixed reasoning effort and
+the same messages to every run. The benchmark warms a short prefix, resets
+state, measures through natural stop or the generation limit and disables
+prefix reuse. It returns the public answer, a digest of all generated IDs
+and separate prefill and decode rates. For PCC, it also reports per-step
+durations and contiguous intervals. A short trailing interval is labeled
+by its actual step count. Model setup, compilation and tokenization are
+outside the inference times.
+
+Use a PCC source tree matching the native compiler on PYTHONPATH. The
+default build uses the host API. Selecting pcc0 invokes the current Python
+interpreter with the PCC module. An explicit pcc1 path uses that binary.
+Both CLI paths emit freestanding library IR with the self backend and
+caching disabled. The same PCC object emitter and Mach-O linker then
+build the driver. The chat host and compilation harness run on CPython.
+The reported build time includes driver generation and linking.
+
+```sh
+python -m scripts.measure_muse_chat "$model" --context 4608 --batch-size 16 --repeats 3 < request.json
+python -m scripts.measure_muse_chat "$model" --compiler pcc0 --kv-dtype f16 --batch-size 64 < request.json
+python -m scripts.measure_muse_chat "$model" --compiler "$pcc1" --kv-dtype f16 --batch-size 64 < request.json
+python -m scripts.measure_muse_chat "$model" --strata "$glimmer" --kv-dtype f16 --batch-size 64 < request.json
+```
+
+The optional external comparison sends the same rendered prompt IDs to
+the official strata-glimmer binary over stdio with one slot, greedy
+selection, no draft model and suffix speculation disabled. It uses the
+engine's own prefill and decode clocks. The upstream Metal engine uses
+a minimum prefill chunk of 64 and supports FP16 KV. Confirm both the
+generated lengths and the answers when comparing different engines.
+
+On the same M2 Max, the following comparison used matching PCC frontend
+revisions, the same full IQ2_S file, FP16 KV, chunk size 64, one sequence
+and identical prompt IDs. The official [Strata Glimmer 0.1.94 Metal build](https://github.com/Niko1221/Strata/releases/tag/v0.2.42)
+ran without a draft model. The shorter question ran twice per engine,
+the longer one once. Rates exclude engine startup and weight repacking.
+
+| Input tokens | Engine | Prefill tokens/s | Decode tokens/s | Output tokens |
+| ---: | --- | ---: | ---: | ---: |
+| 203 | PCC host compiler | 24.56 | 8.65 | 105 |
+| 203 | Native pcc1 | 26.27 | 9.01 | 105 |
+| 203 | Strata | 85.49 | 8.27 | 105 |
+| 4096 | PCC host compiler | 24.04 | 8.32 | 111 |
+| 4096 | Native pcc1 | 23.29 | 8.32 | 111 |
+| 4096 | Strata | 88.24 | 8.92 | 117 |
+
+The two compilers emitted identical IR and the same arm64 driver.
+Their measured variation cannot be attributed to different machine
+code. All engines returned the same public answers. The full sequences
+matched for the shorter turn but differed across engines for the longer
+turn. These are text-only checks on two inputs.
+
 #### Checking a local checkpoint
 
 To compare a model against an independent reference, give both commands
@@ -650,6 +734,10 @@ It contained all of block zero, the final normalization, and 128 matching
 embedding and output rows. Its restricted vocabulary and single block
 test only those computations. No full-model throughput or quality follows
 from the slice.
+
+Attention references include [Strata's split attention](https://github.com/Niko1221/Strata/blob/20026432573c/engine/src/glimmer/metal/shaders/glimmer_ops.metal),
+[Strata's cooperative score groups](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/metal/kernels/qsa2.metal)
+and [PMetal's Muse grouped-query attention](https://github.com/Epistates/pmetal/blob/f89d86fea3bd60e18c9f0a1ff3b949c5342ddbb3/crates/pmetal-models/src/architectures/muse_glimmer.rs).
 
 Projection and batching references include [Strata's fused normalization](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/metal/kernels/gr.metal),
 [Strata's specialized GEMV](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/metal/kernels/gemv.metal),
