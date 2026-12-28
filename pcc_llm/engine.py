@@ -94,6 +94,7 @@ from pcc import gpu
 from pcc_llm import llama2c
 from pcc_llm.grammar import (
     Constraint,
+    Grammar,
     TokenGrammar,
     compile_schema,
     constraint_advance,
@@ -667,17 +668,30 @@ def engine_decode(
 
 
 def engine_grammar(engine: Engine, schema) -> TokenGrammar:
-    return token_grammar(compile_schema(schema), _tokenizer_of(engine))
+    return engine_bind_grammar(engine, compile_schema(schema))
+
+
+def engine_bind_grammar(engine: Engine, grammar: Grammar) -> TokenGrammar:
+    """Bind a previously checked automaton to this engine's vocabulary."""
+    return token_grammar(grammar, _tokenizer_of(engine))
+
+
+def engine_decode_constrained(engine: Engine, constraint: Constraint) -> Optional[int]:
+    """Take one masked step and end the sequence as soon as the value ends."""
+    if constraint_complete(constraint):
+        return None
+    token = engine.decode("greedy", constraint_allowed(constraint))
+    if token is not None:
+        constraint_advance(constraint, token)
+        if constraint_complete(constraint):
+            engine.cancel()
+    return token
 
 
 def engine_decode_value(engine: Engine, grammar: TokenGrammar) -> Constraint:
     constraint = constraint_start(grammar, engine.previous_token())
-    while not constraint_complete(constraint):
-        token = engine.decode("greedy", constraint_allowed(constraint))
-        if token is None:
-            return constraint
-        constraint_advance(constraint, token)
-    engine.cancel()
+    while engine_decode_constrained(engine, constraint) is not None:
+        pass
     return constraint
 
 
