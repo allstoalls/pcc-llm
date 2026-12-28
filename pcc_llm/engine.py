@@ -436,7 +436,7 @@ class Engine:
         self._hb = self._zeros(hidden)
         self._hb2 = self._zeros(hidden)
         self._att = self._zeros(c.n_heads * c.seq_len)
-        self._logits = self._zeros(c.vocab_size)
+        self._logits = self._zeros(self._output_size())
         self._key_cache: list = []
         self._value_cache: list = []
         for layer in range(c.n_layers):
@@ -475,6 +475,14 @@ class Engine:
         if not self._open:
             raise ValueError("the engine is closed")
 
+    def chat_template(self):
+        return None
+
+    def _output_size(self) -> int:
+        if self._tokenizer is not None:
+            return self._tokenizer.vocab_size
+        return self.config.vocab_size
+
     def _no_tokenizer_message(self) -> str:
         return "a llama2.c checkpoint has no tokenizer"
 
@@ -493,10 +501,11 @@ class Engine:
             raise ValueError("the prompt is empty")
         if type(max_tokens) is not int or max_tokens < 1:
             raise ValueError(f"the output budget must be at least 1, not {max_tokens}")
+        vocab = self._output_size()
         for token in tokens:
-            if type(token) is not int or token < 0 or token >= c.vocab_size:
+            if type(token) is not int or token < 0 or token >= vocab:
                 raise ValueError(
-                    f"token {token} is outside the vocabulary of {c.vocab_size}"
+                    f"token {token} is outside the vocabulary of {vocab}"
                 )
         if len(tokens) + max_tokens > c.seq_len:
             self._context_refusals = self._context_refusals + 1
@@ -528,13 +537,14 @@ class Engine:
         self._check_open()
         if sampling != "greedy":
             raise ValueError(f"sampling {sampling!r} is not supported; use 'greedy'")
+        vocab = self._output_size()
         if allowed is not None:
             if len(allowed) == 0:
                 raise ValueError("no token is allowed")
             for token in allowed:
-                if type(token) is not int or token < 0 or token >= self.config.vocab_size:
+                if type(token) is not int or token < 0 or token >= vocab:
                     raise ValueError(
-                        f"token {token} is outside the vocabulary of {self.config.vocab_size}"
+                        f"token {token} is outside the vocabulary of {vocab}"
                     )
         last = self._last
         if last is None:
@@ -545,7 +555,7 @@ class Engine:
             self._run(self._pending)
             last = self._last
         if allowed is None:
-            token = _argmax(last, self.config.vocab_size)
+            token = _argmax(last, vocab)
         else:
             token = _argmax_allowed(last, allowed)
         if token == self._stop_token:
@@ -652,7 +662,7 @@ class Engine:
         if pos < self._first_logits and not self.record_logits:
             return b""
         self._normalize(self._rms_final, dim)
-        self._project_into(self._xb, self._wcls, self._logits, dim, c.vocab_size, 0)
+        self._project_into(self._xb, self._wcls, self._logits, dim, self._output_size(), 0)
         return self._logits.read()
 
 

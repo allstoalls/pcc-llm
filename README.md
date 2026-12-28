@@ -1,11 +1,13 @@
 # pcc-llm
 
-Local inference for llama2.c checkpoints and a token-ID path for dense
-DeepSeek-Coder, written for PCC Metal on Apple silicon. The engine maps
-weights read-only, keeps the KV cache and activations on the device, and
-reads back logits for greedy decoding. It supports one sequence at a time.
-It rejects a prompt and output budget that
-exceed the checkpoint's context window. The refusal runs nothing.
+Local inference for llama2.c and dense DeepSeek-Coder, written for PCC
+Metal on Apple silicon. Use the [DeepSeek-Coder tokenizer](#deepseek-coder-text-and-chat)
+offline or [connect to an external Strata engine](#use-an-external-strata-engine).
+
+The in-process engine maps weights read-only, keeps the KV cache and
+activations on the device, and reads back logits for greedy decoding. It
+supports one sequence at a time. A prompt and output budget that exceed
+the checkpoint's context window are refused before any position runs.
 
 A new prompt runs only the positions whose keys and values the cache does not
 already hold. A conversation turn that resends the earlier turns therefore
@@ -125,6 +127,81 @@ tables to the requested window. It uses split-half RoPE, linear position
 scaling, the configured RMSNorm epsilon and the model's EOS token. Use
 small checkpoints for the reference forward pass.
 
+## DeepSeek-Coder text and chat
+
+The supported tokenizer and template are the pinned
+[DeepSeek-Coder 1.3B Instruct files](https://huggingface.co/deepseek-ai/deepseek-coder-1.3b-instruct/tree/e063262dac8366fc1f28a4da0ff3c50ea66259ca).
+The first command below downloads and checks only `tokenizer.json` and
+`tokenizer_config.json`. Existing files with a different hash cause an
+error. The prompt inspector runs offline with the standard library.
+
+```sh
+export PCC_CODER_TOKENIZER="$HOME/.cache/pcc/models/deepseek-coder-1.3b-instruct"
+python -m scripts.coder_tokenizer_files "$PCC_CODER_TOKENIZER"
+echo '[{"role":"user","content":"Write a Python generator."}]' | \
+  python -m examples.coder_prompt "$PCC_CODER_TOKENIZER"
+```
+
+`pcc_llm.coder_tokenizer.load_tokenizer(directory)` returns a byte-level
+BPE tokenizer. `encode(text)` adds BOS, and `decode_text(ids)` combines
+raw bytes before decoding UTF-8. The thirteen single-byte additions follow
+the model's byte decoder even if a byte in isolation becomes U+FFFD.
+
+`render_chat(messages)` and `encode_chat(messages)` follow the reference
+template. Pass `add_generation_prompt=False` to omit the final response
+header. System text replaces the default instruction. Assistant history
+carries EOT. The package reads the default instruction from the pinned
+file and never executes arbitrary template code.
+
+The server and prompt inspector treat control markers quoted inside a
+message as ordinary text. Only the template inserts control IDs. Accepted
+turns can reuse tokenized spans through completed EOT boundaries. Cache
+updates happen after prefill. Unsupported roles, named messages and tool
+definitions are refused. Structured JSON output remains available.
+
+Pass `tokenizer_dir=directory` to `CoderEngine` to enable `engine_tokenize`,
+`engine_detokenize` and `chat_open`. The trace identity includes both
+tokenizer files. In text mode the last projection computes 32,022 rows,
+excluding the 234 unused checkpoint rows. Grammar masks use DeepSeek's
+actual bytes. IDs 0, 1 and 2 are punctuation, including the JSON quote.
+
+[The server entry point](examples/serve_coder.py) expects a directory with
+both tokenizer files, `config.json` and `model.safetensors`, followed by the
+window, memory limit in bytes and loopback port. Its model ID is
+`deepseek-coder-1.3b-instruct`. It shares the [native gateway qualification
+limits](#loopback-server) of the llama2.c server. The host test covers
+gateway dispatch and the PCC lane simulator with synthetic weights.
+Full-model Metal inference is pending.
+
+### Tokenizer verification
+
+The external reference is Hugging Face Transformers 4.57.3 with tokenizers
+0.22.2. The comparison reads local files, requires no model weights and
+uses no remote code. It checks 70 raw-text and marker cases, 20 dialogs
+with and without a generation header, and 10 randomized batches of 100
+texts each.
+
+```sh
+HF_HUB_OFFLINE=1 uv run --no-project --python 3.14 --with transformers==4.57.3 \
+  --with tokenizers==0.22.2 --with jinja2 python -m scripts.verify_coder_tokenizer "$PCC_CODER_TOKENIZER"
+```
+
+For the following checks, put the PCC 13d74280 and gateway d817383 source
+checkouts on `PYTHONPATH` and keep `PCC_CODER_TOKENIZER` set. The last command needs
+the shared performance lock and a real Metal device.
+
+```sh
+uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -m 'coder_files and not metal' tests/local_model
+uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -m 'metal and coder_files' tests/gpu_hardware/test_coder_chat.py
+```
+
+The code follows Strata's distinction between [literal text and control
+boundaries](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/terminal/tools/strata_tokenizer.py#L387-L575)
+and PMetal's [byte vocabulary for constrained decoding](https://github.com/Epistates/pmetal/blob/f89d86fea3bd60e18c9f0a1ff3b949c5342ddbb3/crates/pmetal-serve/src/vocab.rs).
+[PMetal's final-position checks](https://github.com/Epistates/pmetal/blob/f89d86fea3bd60e18c9f0a1ff3b949c5342ddbb3/crates/pmetal-models/tests/last_position_logits.rs)
+also exercise the distinction between a complete diagnostic output and
+only the row needed by the sampler.
+
 ## DeepSeek-Coder token inference
 
 `pcc_llm.coder_engine.CoderEngine(config_path, model_path, window, budget_bytes=...)`
@@ -135,8 +212,8 @@ replay identity. Changing the config, weights or window invalidates the trace.
 
 Supply exact prompt IDs to `engine_run`, including the model's BOS if needed.
 An EOS in an earlier turn stays in the prompt. Generated EOS stops decoding
-and is excluded from returned tokens. The DeepSeek tokenizer, chat template
-and text serving are still pending. The llama2.c tokenizer is incompatible.
+and is excluded from returned tokens. Without a tokenizer directory the
+engine accepts IDs directly and retains the full checkpoint vocabulary.
 
 The [token example](examples/generate_coder.py) accepts a config path, weight
 path, window, byte budget, maximum output tokens and one or more prompt IDs.
@@ -159,7 +236,7 @@ Apple silicon, Metal and the shared performance lock. It verifies native
 prefill, decoding, a changed prompt suffix and every recorded logit byte.
 
 ```sh
-uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -m 'not metal' tests/local_model/test_safetensors.py tests/local_model/test_deepseek_coder.py tests/local_model/test_coder_engine.py
+uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -m 'not metal and not coder_files' tests/local_model/test_safetensors.py tests/local_model/test_deepseek_coder.py tests/local_model/test_coder_engine.py
 uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -m 'metal and bf16' tests/gpu_hardware/test_coder_weights.py
 ```
 
@@ -248,6 +325,64 @@ response with the LANES oracle, and requires a clean stop on SIGTERM.
 
 ```sh
 uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -m 'metal and gateway' tests/gpu_hardware/test_local_model_server.py
+```
+
+## Use an external Strata engine
+
+Start Strata separately with the desired local pack. Use the port and the
+exact model ID it advertises. The client connects only to IPv4 loopback,
+does not follow redirects and never selects another service. It preserves
+the model's native tools, reasoning and usage fields. The external engine
+owns template rendering, inference, memory placement and pack support.
+
+```sh
+python -m examples.strata_chat 8080 models
+echo '{"model":"MODEL_ID","messages":[{"role":"user","content":"Hi"}],"stream":true}' | \
+  python -m examples.strata_chat 8080 chat
+echo '{"model":"MODEL_ID","prompt":"hello"}' | python -m examples.strata_chat 8080 tokenize
+echo '{"model":"MODEL_ID","tokens":[1,2]}' | python -m examples.strata_chat 8080 detokenize
+```
+
+The chat command writes one JSON record per event when streaming. Otherwise
+it returns one JSON response. `tokenize` also accepts a chat request with
+`messages` in place of `prompt`. The Python API is
+`pcc_llm.strata.StrataClient(port)`. Its optional transport accepts a
+`pcc_gateway.client_http1.Http1Client` bound to the same loopback address.
+The CPython adapter checks cancellation between reads. A missing token
+endpoint returns `unsupported`. It never estimates the count with another
+model's tokenizer.
+
+### Model coverage
+
+The names below are from the [Strata model list at 464a7bde](https://github.com/Niko1221/Strata/blob/464a7bde8c67caf98a65a971fa8bc9856720941c/README.md#models).
+Use discovery at runtime because a pack's advertised ID can differ from
+its display name. Both streamed and ordinary responses were checked using
+these names as aliases on Strata's scripted engine. The template column
+identifies additional upstream fixtures exercised over HTTP with Strata's
+test byte tokenizer. None of these rows qualifies real weights or a native
+pcc-llm implementation of the corresponding architecture.
+
+| Strata model | Route | Template checked |
+| --- | --- | --- |
+| DeepSeek-V4.1-Flash-1214 | External Strata | DeepSeek 4.1 |
+| Meta Muse-Glimmer 1.5 30B | External Strata | Pending |
+| Mistral 5 NemoChonk Nano | External Strata | NemoChonk |
+| Qwen4-35B-A3B | External Strata | Qwen4 |
+| Qwen3.8-Flash-Next | External Strata | Default Qwen |
+| Tencent Hy4-Flash | External Strata | Hy4 |
+| Ling 3.2 Air | External Strata | Ling 3.2 |
+| Qwen3.6-35B-A3B | External Strata | Pending |
+| Ornith-1.5-35B-A3B | External Strata | Pending |
+| Inkling 2 Mini | External Strata | Inkling |
+
+Run the following from this checkout in an environment with Strata's
+terminal dependencies. The test opens only ephemeral loopback ports,
+uses the upstream HTTP server and stops its own listeners. The older
+73d4f41 revision lacks the token endpoints. Use `--legacy` to check its
+explicit refusal instead.
+
+```sh
+python -m scripts.verify_strata /path/to/Strata
 ```
 
 ## Validation

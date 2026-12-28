@@ -26,12 +26,11 @@ boolean or enum value arrives, no byte can follow.
 Between the parts of an object or an array, and before the root value, one
 space may appear. No other whitespace appears, and none follows the root.
 
-``token_grammar(grammar, tokenizer)`` adds a llama2.c vocabulary. A token is
-allowed at a state when ``decode(prev, token)``, its bytes after the previous
-token, moves the automaton through live states only. Tokens 0, 1 and 2
-(``<unk>``, BOS and EOS) and tokens with no bytes are never allowed. After BOS
-a piece loses its leading space, as ``run.c``'s ``decode`` does, so the
-allowed tokens depend on whether the previous token is BOS.
+``token_grammar(grammar, tokenizer)`` binds raw token bytes and model-specific
+control IDs. An allowed piece is nonempty and keeps every byte in a live
+state. After llama2.c BOS a piece loses its leading space, and IDs 0 through
+2 are reserved. DeepSeek-Coder uses the same bytes after every token and
+IDs 0 through 2 are punctuation.
 
 A ``Constraint`` follows one value through a sequence. ``constraint_allowed``
 gives the allowed tokens in increasing order, ``constraint_advance`` takes the
@@ -43,7 +42,7 @@ is complete; its last token is then never run.
 
 from __future__ import annotations
 
-from pcc_llm.llama2c_tokenizer import BOS, EOS, UNK, Tokenizer, decode_token
+from pcc_llm.llama2c_tokenizer import BOS, EOS
 
 _DEAD = -1
 _SPACE = 32
@@ -71,7 +70,12 @@ class TokenGrammar:
     """A grammar with the bytes of every token of a vocabulary, after BOS
     and after any other token, and the allowed tokens of each state seen."""
 
-    def __init__(self, grammar: Grammar, plain: list[bytes], after_bos: list[bytes]) -> None:
+    def __init__(
+        self, grammar: Grammar, plain: list[bytes], after_bos: list[bytes],
+        bos: int = BOS, first: int = EOS + 1,
+    ) -> None:
+        self.bos = bos
+        self.first = first
         self.grammar = grammar
         self.plain = plain
         self.after_bos = after_bos
@@ -127,19 +131,15 @@ def grammar_accepts(grammar: Grammar, data: bytes) -> bool:
     return state >= 0 and grammar.accepting[state]
 
 
-def token_grammar(grammar: Grammar, tokenizer: Tokenizer) -> TokenGrammar:
-    """``grammar`` with the bytes of every token of ``tokenizer``."""
-    plain: list[bytes] = []
-    after_bos: list[bytes] = []
-    for token in range(tokenizer.vocab_size):
-        plain.append(decode_token(tokenizer, UNK, token))
-        after_bos.append(decode_token(tokenizer, BOS, token))
-    return TokenGrammar(grammar, plain, after_bos)
+def token_grammar(grammar: Grammar, tokenizer) -> TokenGrammar:
+    """Bind the tokenizer's bytes and control boundaries without assuming llama2.c IDs."""
+    plain, after_bos, bos, first = tokenizer.grammar_tokens()
+    return TokenGrammar(grammar, plain, after_bos, bos, first)
 
 
 def allowed_tokens(grammar: TokenGrammar, state: int, prev: int) -> list[int]:
     """The tokens allowed at ``state`` after ``prev``, in increasing order."""
-    if prev == BOS:
+    if prev == grammar.bos:
         cache = grammar.bos_allowed
         pieces = grammar.after_bos
     else:
@@ -149,7 +149,7 @@ def allowed_tokens(grammar: TokenGrammar, state: int, prev: int) -> list[int]:
         return cache[state]
     table = grammar.grammar.table
     out: list[int] = []
-    for token in range(EOS + 1, len(pieces)):
+    for token in range(grammar.first, len(pieces)):
         data = pieces[token]
         if len(data) == 0:
             continue
@@ -179,9 +179,9 @@ def constraint_allowed(constraint: Constraint) -> list[int]:
 def constraint_advance(constraint: Constraint, token: int) -> None:
     """Take ``token``; ``ValueError`` if it is not allowed."""
     grammar = constraint.grammar
-    if token <= EOS or token >= len(grammar.plain) or constraint_complete(constraint):
+    if token < grammar.first or token >= len(grammar.plain) or constraint_complete(constraint):
         raise ValueError(f"grammar: token {token} is not allowed here")
-    if constraint.prev == BOS:
+    if constraint.prev == grammar.bos:
         data = grammar.after_bos[token]
     else:
         data = grammar.plain[token]

@@ -101,3 +101,25 @@ def test_external_server_resolves_installed_engine_and_gateway(tmp_path, package
     assert Path(resolved["pcc_gateway.server"]) == gateway / "server.py"
     assert Path(resolved["pcc_gateway.web.app"]) == gateway / "web" / "app.py"
     assert "pcc_llm.llama2c_oracle" not in resolved
+
+
+@pytest.mark.bf16
+def test_coder_server_uses_the_installed_tokenizer_and_no_external_client(tmp_path, monkeypatch, package_site):
+    import os
+    from pathlib import Path
+    import shutil
+
+    import pcc_gateway
+    from pcc.frontends.python import pipeline_dependency_closure as closure
+
+    entry = tmp_path / "serve_coder.py"
+    shutil.copyfile(Path(__file__).resolve().parents[2] / "examples" / entry.name, entry)
+    gateway = Path(pcc_gateway.__file__).resolve().parent
+    monkeypatch.setenv("PCC_PACKAGE_SITE", os.pathsep.join([str(package_site), str(gateway.parent)]))
+    sources, modules = closure._collect_relative_module_closure(str(entry))
+    resolved = dict(zip(modules, sources, strict=True))
+    closure._expand_required_native_builtin_providers(sources, modules, resolved)
+    for name in ("coder_server", "coder_tokenizer", "coder_engine", "coder_weights", "chat_worker"):
+        assert Path(resolved["pcc_llm." + name]) == package_site / "pcc_llm" / (name + ".py")
+    assert Path(resolved["pcc_gateway.server"]) == gateway / "server.py"
+    assert not set(resolved).intersection({"pcc_llm.strata", "pcc_llm.strata_host", "transformers", "jinja2"})

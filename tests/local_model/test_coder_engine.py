@@ -323,3 +323,100 @@ def test_prefill_across_a_lane_group_then_branch(tmp_path, device):
         assert device.reads == e.counters().logit_rows == 2
     finally:
         e.close()
+
+
+def test_coder_template_and_schema_on_the_kernel_sequence(tmp_path, device, byte_coder, monkeypatch):
+    from pcc_llm import chat, chat_engine
+
+    settings = dict(vocab_size=272, max_position_embeddings=120, bos_token_id=byte_coder.bos_id,
+                    eos_token_id=byte_coder.eos_id)
+    config, path, _ = tiny_checkpoint(tmp_path, text_vocab=settings)
+    monkeypatch.setattr(coder_engine, "load_tokenizer", lambda directory: byte_coder)
+    e = coder_engine.CoderEngine(config, path, 120, tokenizer_dir="synthetic")
+    try:
+        assert e.identity().tokenizer == byte_coder.digest
+        assert engine.engine_tokenize(e, "abc") == [byte_coder.bos_id, 258]
+        assert e._logits.size == 4 * byte_coder.vocab_size < 4 * settings["vocab_size"]
+        with pytest.raises(ValueError, match="vocabulary"):
+            e.prefill([byte_coder.vocab_size], 1)
+        messages = [dict(role="system", content="S"), dict(role="user", content="a"),
+                    dict(role="assistant", content="b"), dict(role="user", content="c")]
+        spec = dict(type="json_schema", json_schema=dict(name="quote", schema={"enum": ["!"]}))
+        request = dict(model="coder", stream=True, messages=messages, max_tokens=5,
+                       response_format=spec, stream_options=dict(include_usage=True))
+        opened = chat_engine.chat_open(e, "coder", json.dumps(request).encode())
+        assert opened.tokens == byte_coder.encode_chat(messages)
+        assert opened.tokens.count(byte_coder.bos_id) == opened.tokens.count(byte_coder.eos_id) == 1
+        assert opened.call.text == byte_coder.render_chat(messages)
+        events = []
+        chat_engine.chat_stream(e, opened, "id", 123, events.append)
+        body = b"".join(events)
+        assert body.endswith(b"data: [DONE]\n\n")
+        records = [json.loads(item[6:]) for item in body.split(b"\n\n")[:-2]]
+        text = "".join(r["choices"][0]["delta"].get("content", "") for r in records[:-1])
+        assert json.loads(text) == "!"
+        assert records[-1]["usage"]["prompt_tokens"] == len(opened.tokens)
+        assert records[-2]["choices"][0]["finish_reason"] == "stop"
+        before = e.counters()
+        refused = dict(request, messages=[dict(role="user", content="x" * 150)])
+        with pytest.raises(chat.ChatError) as caught:
+            chat_engine.chat_open(e, "coder", json.dumps(refused).encode())
+        assert caught.value.code == "context_length_exceeded"
+        assert e.counters().positions == before.positions
+        chat_engine.chat_open(e, "coder", json.dumps(request).encode())
+        assert byte_coder.last_reused > 0
+        assert e.counters().positions == before.positions + 1
+        assert e.counters().reused_tokens == len(opened.tokens) - 1
+        with pytest.raises(ValueError, match="vocabulary"):
+            engine.engine_decode(e, allowed=[byte_coder.vocab_size])
+    finally:
+        e.close()
+
+
+def test_tokenizer_mismatch_releases_weights(tmp_path, device, byte_coder, monkeypatch):
+    config, path, _ = tiny_checkpoint(tmp_path)
+    monkeypatch.setattr(coder_engine, "load_tokenizer", lambda directory: byte_coder)
+    with pytest.raises(ValueError, match="BOS or EOS"):
+        coder_engine.CoderEngine(config, path, 8, tokenizer_dir="synthetic")
+    assert device.buffers and all(b.released for b in device.buffers)
+
+
+@pytest.mark.gateway
+@pytest.mark.coder_files
+def test_official_tokenizer_through_the_coder_server(tmp_path, device):
+    """Real tokenizer and gateway dispatch, tiny synthetic weights, CPU lane simulator."""
+    import os
+    import shutil
+    from pcc_gateway.web import BodyStream, Request
+    from pcc_llm.coder_server import build_coder_server
+    from pcc_llm.coder_tokenizer import FILES, load_tokenizer
+
+    directory = os.environ["PCC_CODER_TOKENIZER"]
+    for name in FILES:
+        shutil.copyfile(Path(directory) / name, tmp_path / name)
+    tiny_checkpoint(tmp_path, text_vocab=dict(vocab_size=32256, max_position_embeddings=64,
+                                              bos_token_id=32013, eos_token_id=32021))
+    tokenizer = load_tokenizer(str(tmp_path))
+    server = build_coder_server(str(tmp_path), 64, 2_000_000, 8115)
+    assert server.host == "127.0.0.1"
+    server.app.startup()
+    try:
+        models = json.loads(server.app.dispatch(Request("GET", "/v1/models")).body)
+        model = models["data"][0]
+        assert model["engine"]["tokenizer"] == tokenizer.digest
+        messages = [dict(role="system", content="S"), dict(role="user", content="你好")]
+        record = dict(model=model["id"], stream=True, stream_options=dict(include_usage=True),
+                      max_tokens=1, messages=messages)
+        body = BodyStream()
+        body.feed(json.dumps(record).encode())
+        body.finish()
+        response = server.app.dispatch(Request("POST", "/v1/chat/completions", body=body))
+        assert response.status == 200
+        data = b"".join(response.body)
+        assert data.endswith(b"data: [DONE]\n\n")
+        usage = json.loads(data.split(b"\n\n")[-3][6:])["usage"]
+        assert usage["prompt_tokens"] == len(tokenizer.encode_chat(messages))
+        assert device.reads == 1
+        assert any(b.size == 4 * 32022 for b in device.buffers)
+    finally:
+        server.app.shutdown()

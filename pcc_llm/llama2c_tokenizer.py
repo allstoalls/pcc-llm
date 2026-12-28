@@ -79,6 +79,11 @@ class Tokenizer:
     def vocab_size(self) -> int:
         return len(self.pieces)
 
+    def grammar_tokens(self) -> tuple[list[bytes], list[bytes], int, int]:
+        plain = [self.decode(UNK, i) for i in range(self.vocab_size)]
+        after_bos = [self.decode(BOS, i) for i in range(self.vocab_size)]
+        return plain, after_bos, BOS, EOS + 1
+
     def _byte_token(self, byte: int) -> int:
         token = byte + BYTE_OFFSET
         if token >= len(self.pieces):

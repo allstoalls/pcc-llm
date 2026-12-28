@@ -59,9 +59,12 @@ class EngineWorker:
             self.wake.set()
             return call
 
+    def open_engine(self) -> Engine:
+        return engine_open(self.checkpoint, tokenizer_path=self.tokenizer)
+
     def _run(self) -> None:
         try:
-            engine = engine_open(self.checkpoint, tokenizer_path=self.tokenizer)
+            engine = self.open_engine()
             try:
                 self.models = chat_models(engine, self.model_id)
                 self.started.set()

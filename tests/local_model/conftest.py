@@ -39,3 +39,22 @@ class FixedLogits(engine.Engine):
 @pytest.fixture
 def fixed_engine():
     return FixedLogits()
+
+
+@pytest.fixture
+def byte_coder():
+    """A tiny vocabulary with ordinary punctuation at IDs 0, 1 and 2."""
+    from pcc_llm.coder_tokenizer import CoderTokenizer, _alphabet
+
+    alphabet = _alphabet()
+    vocab = {symbol: index for index, symbol in enumerate(sorted(alphabet))}
+    for text in ("bc", "ab", "abc", "aa", "aaaa"):
+        vocab[text] = len(vocab)
+    model = {"type": "BPE", "vocab": vocab, "merges": ["b c", "a b", "a bc", "a a", "aa aa"]}
+    added = []
+    cfg = {}
+    for key, marker in [("bos", "<bos>"), ("eos", "<|EOT|>"), ("pad", "<pad>")]:
+        cfg[key + "_token"] = dict(content=marker)
+        added.append(dict(id=len(vocab) + len(added), content=marker, lstrip=False, rstrip=False,
+                          single_word=False))
+    return CoderTokenizer(model, added, cfg, "d" * 64, "default\n")

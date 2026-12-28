@@ -30,6 +30,10 @@ and raises ``ChatError`` for anything else:
   ``unsupported`` and the field in ``param``: the engine never ignores a
   request it cannot honor.
 
+A DeepSeek-Coder session applies its Instruct template with the role of
+each message intact. It refuses tool declarations and calls because the
+template has no tool role.
+
 A llama2.c model has no chat template. Its prompt is BOS and then the text of
 the request: the leading system messages, each tool's function as JSON, and
 then the other messages, each as its content (an assistant's tool calls as
@@ -90,6 +94,7 @@ class ChatCall:
         self.text = text
         self.max_tokens = max_tokens
         self.grammar = grammar
+        self.segments: list[str] = []
         self.include_usage = include_usage
 
 
@@ -250,7 +255,7 @@ def _response_grammar(value) -> Optional[Grammar]:
         raise _unsupported(param + ".schema", "the schema is nested too deeply") from None
 
 
-def parse_chat(body: bytes, model_id: str) -> ChatCall:
+def parse_chat(body: bytes, model_id: str, template=None) -> ChatCall:
     """The checked request ``body``; ``ChatError`` for anything this engine
     does not serve as asked."""
     try:
@@ -306,6 +311,10 @@ def parse_chat(body: bytes, model_id: str) -> ChatCall:
     if choice is not None and choice != "auto" and choice != "none":
         raise _unsupported("tool_choice", "'tool_choice' may only be 'auto' or 'none'")
     tools = record.get("tools")
+    if template is not None and tools:
+        raise _unsupported("tools", "this chat template has no tool definitions")
+    if template is not None and choice == "auto":
+        raise _unsupported("tool_choice", "this chat template cannot select tools")
     tool_texts: list[str] = []
     if tools is not None:
         if not isinstance(tools, list):
@@ -320,6 +329,13 @@ def parse_chat(body: bytes, model_id: str) -> ChatCall:
     in_lead = True
     for index in range(len(messages)):
         text, is_lead = _message_text(messages[index], index, in_lead)
+        if template is not None:
+            message = messages[index]
+            if message["role"] == "tool":
+                raise _unsupported(f"messages[{index}].role", "this chat template has no tool role")
+            for field in ("tool_calls", "tool_call_id", "name"):
+                if message.get(field) is not None:
+                    raise _unsupported(f"messages[{index}].{field}", "field unavailable in this template")
         if is_lead:
             leading.append(text)
         else:
@@ -327,13 +343,17 @@ def parse_chat(body: bytes, model_id: str) -> ChatCall:
             rest.append(text)
     parts = leading + tool_texts + rest
     prompt = "\n\n".join(parts)
-    if "\0" in prompt:
+    if template is None and "\0" in prompt:
         raise _invalid("messages", "the prompt contains NUL")
     try:
         prompt.encode("utf-8")
     except UnicodeEncodeError:
         raise _invalid("messages", "the prompt contains an unpaired surrogate") from None
-    return ChatCall(model_id, prompt, max_tokens, include_usage, _response_grammar(record.get("response_format")))
+    call = ChatCall(model_id, prompt, max_tokens, include_usage, _response_grammar(record.get("response_format")))
+    if template is not None:
+        call.segments = template.chat_segments(messages)
+        call.text = template.bos_text + template.eos_text.join(call.segments)
+    return call
 
 
 def _complete_utf8(data: bytes) -> int:

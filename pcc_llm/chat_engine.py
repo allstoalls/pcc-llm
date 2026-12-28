@@ -59,8 +59,13 @@ def chat_models(engine: Engine, model_id: str) -> bytes:
 
 
 def chat_open(engine: Engine, model_id: str, body: bytes, cancel=None) -> OpenedChat:
-    call = parse_chat(body, model_id)
-    tokens = engine_tokenize(engine, call.text)
+    template = engine.chat_template()
+    call = parse_chat(body, model_id, template)
+    completed = []
+    if template is None:
+        tokens = engine_tokenize(engine, call.text)
+    else:
+        tokens, completed = template.prepare_chat(call.segments)
     max_tokens = call.max_tokens
     if max_tokens is None:
         max_tokens = engine_limits(engine).context_window - len(tokens)
@@ -74,6 +79,8 @@ def chat_open(engine: Engine, model_id: str, body: bytes, cancel=None) -> Opened
         engine_prefill(engine, tokens, max_tokens, cancel)
     except ContextExceeded as exc:
         raise context_error(exc.window, exc.tokens, exc.max_tokens) from None
+    if template is not None:
+        template.remember_chat(completed)
     return OpenedChat(call, tokens, max_tokens, constraint)
 
 

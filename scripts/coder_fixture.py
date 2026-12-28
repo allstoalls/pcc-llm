@@ -14,11 +14,15 @@ TINY = dict(
 )
 
 
-def tiny_checkpoint(tmp_path, change=None):
+def tiny_checkpoint(tmp_path, change=None, *, text_vocab=None):
     """Write little-endian BF16 values exactly representable in the reference."""
     config = tmp_path / "config.json"
-    config.write_text(json.dumps(TINY))
-    shapes = {"model.embed_tokens": [17, 8], "model.norm": [8], "lm_head": [17, 8]}
+    settings = dict(TINY)
+    if text_vocab is not None:
+        settings.update(text_vocab)
+    config.write_text(json.dumps(settings))
+    size = settings["vocab_size"]
+    shapes = {"model.embed_tokens": [size, 8], "model.norm": [8], "lm_head": [size, 8]}
     for layer in range(2):
         base = f"model.layers.{layer}."
         shapes[base + "input_layernorm"] = shapes[base + "post_attention_layernorm"] = [8]

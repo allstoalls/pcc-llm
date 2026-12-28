@@ -1,9 +1,9 @@
-"""Dense DeepSeek-Coder inference over token IDs, using PCC Metal.
+"""Dense DeepSeek-Coder inference over token IDs or text, using PCC Metal.
 
 The session uses the same attention, residuals, SwiGLU, prefix reuse and
 decoding as the llama2.c engine. Only the BF16 weight operations and rotary
-pairing differ. The caller supplies the exact prompt IDs including any BOS
-and prior EOS tokens. Text tokenization is outside this interface.
+pairing differ. Supply tokenizer_dir for text and chat. Otherwise callers
+provide exact prompt IDs including any BOS and prior EOS tokens.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import math
 from typing import Optional
 
 from pcc import gpu
+from pcc_llm.coder_tokenizer import load_tokenizer
 from pcc_llm.coder_weights import CoderWeights
 from pcc_llm.engine import ENGINE_OWNER, Engine
 from pcc_llm.trace import Identity, file_sha256
@@ -75,7 +76,13 @@ class CoderEngine(Engine):
     def __init__(
         self, config_path: str, model_path: str, window: int,
         record_logits: bool = False, budget_bytes: Optional[int] = None,
+        tokenizer_dir: Optional[str] = None,
     ) -> None:
+        tokenizer = None
+        tokenizer_digest = None
+        if tokenizer_dir is not None:
+            tokenizer = load_tokenizer(tokenizer_dir)
+            tokenizer_digest = tokenizer.digest
         self._coder = CoderWeights(config_path, model_path, window, budget_bytes)
         self._tensors: list = []
         self._open = True
@@ -84,14 +91,19 @@ class CoderEngine(Engine):
             self.config = cfg.geometry
             self.plan = self._coder.plan
             self.owner = ENGINE_OWNER
-            self._tokenizer = None
+            self._tokenizer = tokenizer
+            if tokenizer is not None:
+                if cfg.bos != tokenizer.bos_id or cfg.eos != tokenizer.eos_id:
+                    raise ValueError("checkpoint and tokenizer disagree on BOS or EOS")
+                if tokenizer.vocab_size > self.config.vocab_size:
+                    raise ValueError("tokenizer exceeds checkpoint vocabulary")
             self.record_logits = record_logits
             self.rows: list[bytes] = []
             # File digests have a fixed 64-character width. Include config
             # and window so a trace cannot be replayed with different limits.
             inputs = file_sha256(config_path) + file_sha256(model_path) + str(window)
             digest = hashlib.sha256(inputs.encode("ascii")).hexdigest()
-            self._identity = Identity(digest, None, CODER_REVISION)
+            self._identity = Identity(digest, tokenizer_digest, CODER_REVISION)
             groups = self._coder.groups
             self._embedding = groups["token_embedding_table"][0]
             self._rms_att = groups["rms_att_weight"]
@@ -109,6 +121,9 @@ class CoderEngine(Engine):
         except Exception:
             self.close()
             raise
+
+    def chat_template(self):
+        return self._tokenizer
 
     def _no_tokenizer_message(self) -> str:
         return "DeepSeek-Coder requires token IDs"
