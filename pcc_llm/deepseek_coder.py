@@ -141,3 +141,42 @@ def rope_tables(config: CoderConfig) -> tuple[bytes, bytes]:
             cosines.extend(struct.pack("<f", math.cos(angle)))
             sines.extend(struct.pack("<f", math.sin(angle)))
     return bytes(cosines), bytes(sines)
+
+
+class MemoryPlan:
+    """The mapped file and device tensor payloads for one dense session.
+
+    This is a count of logical bytes. It excludes driver overhead, the host
+    allocator, recorded logit rows and any other processes on the device.
+    """
+
+    def __init__(self, config: CoderConfig, file_bytes: int) -> None:
+        c = config.geometry
+        self.file_bytes = file_bytes
+        self.kv_per_position = 2 * c.n_layers * c.kv_dim * 4
+        self.kv_bytes = self.kv_per_position * c.seq_len
+        self.rope_bytes = 2 * (c.head_size // 2) * c.seq_len * 4
+        # Residual, two work vectors, query, two FFN vectors, attention and logits.
+        self.scratch_bytes = 4 * (4 * c.dim + 2 * c.hidden_dim + c.n_heads * c.seq_len + c.vocab_size)
+        self.total_bytes = file_bytes + self.kv_bytes + self.rope_bytes + self.scratch_bytes
+
+    def check(self, budget_bytes: Optional[int]) -> None:
+        if budget_bytes is None:
+            return
+        if type(budget_bytes) is not int or budget_bytes <= 0:
+            raise ValueError("budget_bytes must be a positive integer")
+        if self.total_bytes > budget_bytes:
+            raise MemoryError(
+                f"model and tensors need {self.total_bytes} bytes, budget is {budget_bytes}"
+            )
+
+
+def plan_checkpoint(config_path: str, model_path: str, window: Optional[int] = None) -> tuple[Layout, MemoryPlan]:
+    """Inspect and price a complete checkpoint before mapping or allocating."""
+    config = load_config(config_path, window)
+    with open(model_path, "rb") as src:
+        src.seek(0, 2)
+        size = src.tell()
+        src.seek(0)
+        layout = read_layout(src, size, config)
+    return layout, MemoryPlan(config, size)

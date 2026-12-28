@@ -58,7 +58,7 @@ def chat_models(engine: Engine, model_id: str) -> bytes:
     )
 
 
-def chat_open(engine: Engine, model_id: str, body: bytes) -> OpenedChat:
+def chat_open(engine: Engine, model_id: str, body: bytes, cancel=None) -> OpenedChat:
     call = parse_chat(body, model_id)
     tokens = engine_tokenize(engine, call.text)
     max_tokens = call.max_tokens
@@ -71,7 +71,7 @@ def chat_open(engine: Engine, model_id: str, body: bytes) -> OpenedChat:
         bound = engine_bind_grammar(engine, call.grammar)
         constraint = constraint_start(bound, tokens[len(tokens) - 1])
     try:
-        engine_prefill(engine, tokens, max_tokens)
+        engine_prefill(engine, tokens, max_tokens, cancel)
     except ContextExceeded as exc:
         raise context_error(exc.window, exc.tokens, exc.max_tokens) from None
     return OpenedChat(call, tokens, max_tokens, constraint)

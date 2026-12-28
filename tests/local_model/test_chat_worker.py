@@ -107,3 +107,23 @@ def test_engine_failure_is_terminal(worker, fixed_engine, monkeypatch):
     assert call.failed
     assert str(worker.failure) == "failed launch"
     assert worker.submit(BODY, Connection()) is None
+
+
+def test_disconnect_during_prefill_retains_completed_prefix(worker, fixed_engine, monkeypatch):
+    conn = Connection()
+    original = fixed_engine._forward
+
+    def disconnect(token, pos):
+        if pos == 1:
+            conn.disconnected.set()
+        return original(token, pos)
+
+    monkeypatch.setattr(fixed_engine, "_forward", disconnect)
+    interrupted = worker.submit(BODY, conn)
+    assert interrupted.finished.wait(2)
+    assert interrupted.cancelled() and not interrupted.failed and not interrupted.chunk
+    assert fixed_engine.counters().positions == 2
+    assert fixed_engine.counters().generated_tokens == 0
+    retry = worker.submit(BODY, Connection())
+    assert b"[DONE]" in b"".join(retry.chunks())
+    assert fixed_engine.counters().reused_tokens == 2

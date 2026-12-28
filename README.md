@@ -1,16 +1,23 @@
 # pcc-llm
 
-A local inference engine for llama2.c checkpoints, compiled by PCC for Metal on
-Apple silicon. The engine maps weights read-only, keeps the KV cache and
-activations on the device, and reads back logits for greedy decoding. It
-supports one sequence at a time. It rejects a prompt and output budget that
+Local inference for llama2.c checkpoints and a token-ID path for dense
+DeepSeek-Coder, written for PCC Metal on Apple silicon. The engine maps
+weights read-only, keeps the KV cache and activations on the device, and
+reads back logits for greedy decoding. It supports one sequence at a time.
+It rejects a prompt and output budget that
 exceed the checkpoint's context window. The refusal runs nothing.
 
 A new prompt runs only the positions whose keys and values the cache does not
 already hold. A conversation turn that resends the earlier turns therefore
 runs only its new tokens, and the logits equal those of a run from the first
 position. `engine_counters` reports the sequences, prompt tokens, reused
-tokens, generated tokens, device positions and refusals of an engine.
+tokens, generated tokens, device positions, logit rows and context refusals.
+During prefill the engine computes the final normalization and vocabulary
+projection only for the last prompt position. With `record_logits=True`
+it reads back every executed row instead. The optional `cancel` callback
+on `engine_prefill` is checked before each new position. Cancellation raises
+`PrefillCancelled`. A retry can reuse positions that finished before the
+interruption. The chat worker uses this check on client disconnect.
 
 Decoding can be limited to a set of allowed tokens. `engine_grammar` compiles
 a JSON schema for the engine's tokenizer, and `engine_decode_value` decodes
@@ -26,7 +33,7 @@ subset is listed in `pcc_llm/grammar.py`:
 
 A schema outside the subset raises `ValueError`.
 
-Every call can be replayed. `engine_identity` reports the SHA-256 of the
+Every call can be replayed. For llama2.c, `engine_identity` reports the SHA-256 of the
 checkpoint and tokenizer files and the engine revision, which changes
 whenever a returned token could change. `engine_run` runs one greedy call,
 optionally constrained by a schema, and returns a trace with the identity,
@@ -91,14 +98,25 @@ files staged locally, run this from the repository root. It needs only
 Python's standard library and reads the header without reading any weights.
 
 ```sh
-python -m examples.inspect_coder /path/to/config.json /path/to/model.safetensors
+python -m examples.inspect_coder /path/to/config.json /path/to/model.safetensors 4096
 ```
 
 For that revision the expected result is 24 layers, width 2048, 16 heads,
 16384 positions and 219 tensors with 1,346,471,936 parameters. The reader
 checks shapes, layer names and exact payload coverage against the file size.
 It accepts nonempty BF16 tensors and a header up to 16 MiB. This structural
-check does not authenticate the file contents.
+check does not authenticate the file contents. The optional last argument
+sets the session window. Omit it to price the full context.
+
+The estimate includes the mapped file, binary32 KV cache, rotary tables
+and reusable work buffers. It excludes driver and host overhead, diagnostic
+logit storage and other processes. These are calculated bytes for the
+pinned config and file size, not measured residency.
+
+| Positions | KV bytes | Total bytes |
+| ---: | ---: | ---: |
+| 4096 | 1,610,612,736 | 4,306,146,984 |
+| 16384 | 6,442,450,944 | 9,145,063,080 |
 
 `pcc_llm.coder_oracle.open_oracle(config_path, model_path, window)` is a
 CPython context manager for numerical tests. It maps the weights read-only,
@@ -107,21 +125,53 @@ tables to the requested window. It uses split-half RoPE, linear position
 scaling, the configured RMSNorm epsilon and the model's EOS token. Use
 small checkpoints for the reference forward pass.
 
-`pcc_llm.coder_weights.CoderWeights` binds BF16 views directly to a PCC
-file mapping. Its `classify` method projects one normalized hidden state
-into caller-owned f32 logits. Close the weights after the last launch.
-Keep the files unchanged while mapped. This path covers loading and the
-output projection. The tokenizer and full device forward pass are pending.
+## DeepSeek-Coder token inference
 
-For BF16 checks set `PYTHONPATH` to a checkout of
+`pcc_llm.coder_engine.CoderEngine(config_path, model_path, window, budget_bytes=...)`
+checks the requested window and optional memory limit before mapping weights.
+An insufficient budget raises `MemoryError`. Keep the files unchanged while
+mapped and close the session when finished. Opening hashes both files for
+replay identity. Changing the config, weights or window invalidates the trace.
+
+Supply exact prompt IDs to `engine_run`, including the model's BOS if needed.
+An EOS in an earlier turn stays in the prompt. Generated EOS stops decoding
+and is excluded from returned tokens. The DeepSeek tokenizer, chat template
+and text serving are still pending. The llama2.c tokenizer is incompatible.
+
+The [token example](examples/generate_coder.py) accepts a config path, weight
+path, window, byte budget, maximum output tokens and one or more prompt IDs.
+It prints a replayable JSON trace. For example, the following inputs start at
+BOS and request up to eight generated tokens. Native qualification is pending.
+For the example and BF16 checks, set `PYTHONPATH` to a source checkout of
 [PCC 13d74280](https://github.com/allstoalls/pcc/tree/13d7428043c4f1911ad058b083fe659b940bf300).
-The first command checks the host and Metal source. The second needs
-Apple silicon, Metal and the shared performance lock.
 
 ```sh
-uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -m 'not metal' tests/local_model/test_safetensors.py tests/local_model/test_deepseek_coder.py
+out="$(mktemp -d)"
+PCC_PACKAGE_SITE="$PWD" PCC_NO_AUTO_PCC1=1 uv run --no-project python -m pcc \
+  --backend=self --gpu-backend=metal examples/generate_coder.py -o "$out/coder"
+"$out/coder" /path/to/config.json /path/to/model.safetensors 4096 5000000000 8 32013
+```
+
+The first test command uses PCC's Python lane simulator from its test tree and
+checks Metal source generation. It compares the actual kernel sequence on
+a small checkpoint to the independent LANES oracle. The second requires
+Apple silicon, Metal and the shared performance lock. It verifies native
+prefill, decoding, a changed prompt suffix and every recorded logit byte.
+
+```sh
+uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -m 'not metal' tests/local_model/test_safetensors.py tests/local_model/test_deepseek_coder.py tests/local_model/test_coder_engine.py
 uv run --no-project --with pytest --with pytest-xdist python -m pytest -x -m 'metal and bf16' tests/gpu_hardware/test_coder_weights.py
 ```
+
+### Architecture references
+
+The prompt and decode paths share KV state, following Strata's
+[Metal prompt chain](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/metal/src/engine/prompt_chain.inc)
+and [window execution](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/metal/src/engine/window.cpp#L3731-L3776).
+Here each position commits separately. The memory check follows the
+[resident pack calculation](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/metal/src/engine/arena_budget.h#L135-L142)
+with an explicit byte cap. These choices do not imply Strata pack support,
+expert streaming or speculative decoding.
 
 ## Run a llama2.c model
 

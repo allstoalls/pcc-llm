@@ -7,7 +7,7 @@ import pytest
 
 from examples.inspect_coder import inspect_checkpoint
 from pcc_llm import coder_oracle, coder_weights, deepseek_coder, llama2c_oracle
-from tests.coder_fixture import TINY, tiny_checkpoint
+from scripts.coder_fixture import TINY, tiny_checkpoint
 
 
 @pytest.mark.parametrize("fields", [
@@ -220,13 +220,13 @@ def test_device_views_release_once_even_on_partial_open(tmp_path, monkeypatch, f
     assert all(t.releases == 1 for t in device.resources)
 
 
-def test_bad_layout_releases_mapping_before_any_tensor(tmp_path, monkeypatch):
+def test_bad_layout_fails_before_mapping(tmp_path, monkeypatch):
     config, path, _ = tiny_checkpoint(tmp_path, lambda h: h.pop("lm_head.weight"))
     device = RecordingDevice(None)
     monkeypatch.setattr(coder_weights, "gpu", device)
     with pytest.raises(ValueError):
         coder_weights.CoderWeights(config, path, 3)
-    assert device.mapping.releases == 1 and not device.resources
+    assert not hasattr(device, "mapping") and not device.resources
 
 
 @pytest.mark.bf16

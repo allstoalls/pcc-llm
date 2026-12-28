@@ -14,7 +14,7 @@ from typing import Optional
 from pcc_llm.chat import ChatError
 from pcc_llm.chat_engine import chat_models, chat_open, chat_stream
 from pcc_llm.chat_exchange import ChatExchange
-from pcc_llm.engine import Engine, engine_close, engine_open
+from pcc_llm.engine import Engine, PrefillCancelled, engine_close, engine_open
 
 
 class EngineWorker:
@@ -89,7 +89,9 @@ class EngineWorker:
                 continue
             if not call.cancelled():
                 try:
-                    opened = chat_open(engine, self.model_id, call.body)
+                    opened = chat_open(engine, self.model_id, call.body, call.cancelled)
+                except PrefillCancelled:
+                    call.cancel()
                 except ChatError as refusal:
                     call.error = refusal
                 else:

@@ -42,7 +42,10 @@ The interface is L3's (PCC's docs/design/pcc-local-model-architecture.md):
   only on the tokens up to it, so a prompt that extends an earlier sequence
   or shares its beginning runs only its new positions, and every logit is
   the one a run from position 0 gives. The last prompt token always runs:
-  its logits choose the first token.
+  its logits choose the first token. Earlier prompt rows skip the final
+  normalization, classifier and logit readback unless recording. The optional
+  cancel callback is checked before each uncached prompt position. A true
+  result raises PrefillCancelled. The completed prefix stays reusable.
 - ``engine_decode(engine, sampling="greedy", allowed=None)`` returns the
   next token, the first index of the largest logit, or None at the end: when
   that token is BOS, when ``max_tokens`` tokens have been returned, or after
@@ -137,6 +140,10 @@ class ContextExceeded(ValueError):
         self.window = window
 
 
+class PrefillCancelled(Exception):
+    """The caller stopped prefill. Completed KV positions remain reusable."""
+
+
 class NoTokenizer(ValueError):
     """The model has no tokenizer."""
 
@@ -159,11 +166,12 @@ class Counters:
     taken from the cache. ``generated_tokens`` counts the tokens
     ``engine_decode`` returned. ``positions`` counts the positions run on the
     device. ``context_refusals`` counts the prompts refused with
-    ``ContextExceeded``."""
+    ``ContextExceeded``. ``logit_rows`` counts vocabulary projections read
+    back, including intermediate prompt rows when recording."""
 
     def __init__(
         self, prefills: int, prompt_tokens: int, reused_tokens: int,
-        generated_tokens: int, positions: int, context_refusals: int,
+        generated_tokens: int, positions: int, context_refusals: int, logit_rows: int = 0,
     ) -> None:
         self.prefills = prefills
         self.prompt_tokens = prompt_tokens
@@ -171,6 +179,7 @@ class Counters:
         self.generated_tokens = generated_tokens
         self.positions = positions
         self.context_refusals = context_refusals
+        self.logit_rows = logit_rows
 
 
 @gpu.kernel
@@ -411,6 +420,15 @@ class Engine:
             self._wcls = self._embedding
         else:
             self._wcls = self._weights(offsets, "wcls", 0, c.vocab_size * dim)
+        self._allocate_state(llama2c.BOS)
+
+    def _allocate_state(self, stop_token: int) -> None:
+        c = self.config
+        dim = c.dim
+        kv_dim = c.kv_dim
+        hidden = c.hidden_dim
+        self._stop_token = stop_token
+        self._logit_rows = 0
         self._x = self._zeros(dim)
         self._xb = self._zeros(dim)
         self._xb2 = self._zeros(dim)
@@ -457,6 +475,9 @@ class Engine:
         if not self._open:
             raise ValueError("the engine is closed")
 
+    def _no_tokenizer_message(self) -> str:
+        return "a llama2.c checkpoint has no tokenizer"
+
     def limits(self) -> Limits:
         self._check_open()
         return Limits(self.config.seq_len, self.config.seq_len - 1, 1)
@@ -465,15 +486,15 @@ class Engine:
         self._check_open()
         return self._identity
 
-    def prefill(self, tokens: list[int], max_tokens: int) -> None:
+    def prefill(self, tokens: list[int], max_tokens: int, cancel=None) -> None:
         self._check_open()
         c = self.config
         if len(tokens) == 0:
             raise ValueError("the prompt is empty")
-        if max_tokens < 1:
+        if type(max_tokens) is not int or max_tokens < 1:
             raise ValueError(f"the output budget must be at least 1, not {max_tokens}")
         for token in tokens:
-            if token < 0 or token >= c.vocab_size:
+            if type(token) is not int or token < 0 or token >= c.vocab_size:
                 raise ValueError(
                     f"token {token} is outside the vocabulary of {c.vocab_size}"
                 )
@@ -490,8 +511,18 @@ class Engine:
         self._prefills = self._prefills + 1
         self._prompt_tokens = self._prompt_tokens + len(tokens)
         self._reused_tokens = self._reused_tokens + reused
-        for token in tokens[reused:]:
-            self._run(token)
+        self._first_logits = len(tokens) - 1
+        try:
+            for token in tokens[reused:]:
+                if cancel is not None and cancel():
+                    raise PrefillCancelled("prefill cancelled")
+                self._run(token)
+        except Exception:
+            # A position enters the cache only after all its launches succeed.
+            # Never decode from a partially completed prompt.
+            self._last = None
+            self._remaining = 0
+            raise
 
     def decode(self, sampling: str, allowed: Optional[list[int]]) -> Optional[int]:
         self._check_open()
@@ -501,7 +532,7 @@ class Engine:
             if len(allowed) == 0:
                 raise ValueError("no token is allowed")
             for token in allowed:
-                if token < 0 or token >= self.config.vocab_size:
+                if type(token) is not int or token < 0 or token >= self.config.vocab_size:
                     raise ValueError(
                         f"token {token} is outside the vocabulary of {self.config.vocab_size}"
                     )
@@ -517,7 +548,7 @@ class Engine:
             token = _argmax(last, self.config.vocab_size)
         else:
             token = _argmax_allowed(last, allowed)
-        if token == llama2c.BOS:
+        if token == self._stop_token:
             self._remaining = 0
             self._pending = -1
             return None
@@ -545,7 +576,7 @@ class Engine:
         self._check_open()
         return Counters(
             self._prefills, self._prompt_tokens, self._reused_tokens,
-            self._generated_tokens, self._positions, self._context_refusals,
+            self._generated_tokens, self._positions, self._context_refusals, self._logit_rows,
         )
 
     def close(self) -> None:
@@ -555,6 +586,9 @@ class Engine:
         for tensor in self._tensors:
             tensor.release()
         self._tensors = []
+        self._release_weights()
+
+    def _release_weights(self) -> None:
         self._mapping.release()
 
     def _run(self, token: int) -> None:
@@ -563,8 +597,26 @@ class Engine:
         self._positions = self._positions + 1
         self._pos = self._pos + 1
         self._last = logits
+        if len(logits) > 0:
+            self._logit_rows = self._logit_rows + 1
         if self.record_logits:
             self.rows.append(logits)
+
+    def _embed_token(self, token: int, dim: int) -> None:
+        gpu.launch(_embed, self._embedding, self._x, token * dim, count=dim)
+
+    def _normalize(self, weights, dim: int) -> None:
+        gpu.launch(_rmsnorm, self._x, weights, self._xb, dim, count=32, group=32)
+
+    def _project_into(self, x, weights, out, width: int, rows: int, at: int) -> None:
+        gpu.launch(_matmul, x, weights, out, width, at, count=(32, rows), group=(32, 1))
+
+    def _rotate_heads(self, keys, pos: int, at: int) -> None:
+        c = self.config
+        gpu.launch(
+            _rope, self._q, keys, self._cosines, self._sines,
+            pos * (c.head_size // 2), c.head_size, c.kv_dim, at, count=c.dim // 2,
+        )
 
     def _forward(self, token: int, pos: int) -> bytes:
         c = self.config
@@ -574,60 +626,33 @@ class Engine:
         hidden = c.hidden_dim
         positions = pos + 1
         at = pos * kv_dim
-        gpu.launch(_embed, self._embedding, self._x, token * dim, count=dim)
+        self._embed_token(token, dim)
         for layer in range(c.n_layers):
             keys = self._key_cache[layer]
             values = self._value_cache[layer]
-            gpu.launch(
-                _rmsnorm, self._x, self._rms_att[layer], self._xb, dim, count=32, group=32,
-            )
-            gpu.launch(
-                _matmul, self._xb, self._wq[layer], self._q, dim, 0,
-                count=(32, dim), group=(32, 1),
-            )
-            gpu.launch(
-                _matmul, self._xb, self._wk[layer], keys, dim, at,
-                count=(32, kv_dim), group=(32, 1),
-            )
-            gpu.launch(
-                _matmul, self._xb, self._wv[layer], values, dim, at,
-                count=(32, kv_dim), group=(32, 1),
-            )
-            gpu.launch(
-                _rope, self._q, keys, self._cosines, self._sines,
-                pos * (hs // 2), hs, kv_dim, at, count=dim // 2,
-            )
+            self._normalize(self._rms_att[layer], dim)
+            self._project_into(self._xb, self._wq[layer], self._q, dim, dim, 0)
+            self._project_into(self._xb, self._wk[layer], keys, dim, kv_dim, at)
+            self._project_into(self._xb, self._wv[layer], values, dim, kv_dim, at)
+            self._rotate_heads(keys, pos, at)
             gpu.launch(
                 _attention, self._q, keys, values, self._att, self._xb, positions, hs,
                 kv_dim, c.kv_mul, c.seq_len, count=(32, c.n_heads), group=(32, 1),
             )
-            gpu.launch(
-                _matmul, self._xb, self._wo[layer], self._xb2, dim, 0,
-                count=(32, dim), group=(32, 1),
-            )
+            self._project_into(self._xb, self._wo[layer], self._xb2, dim, dim, 0)
             gpu.launch(_add, self._x, self._xb2, count=dim)
-            gpu.launch(
-                _rmsnorm, self._x, self._rms_ffn[layer], self._xb, dim, count=32, group=32,
-            )
-            gpu.launch(
-                _matmul, self._xb, self._w1[layer], self._hb, dim, 0,
-                count=(32, hidden), group=(32, 1),
-            )
-            gpu.launch(
-                _matmul, self._xb, self._w3[layer], self._hb2, dim, 0,
-                count=(32, hidden), group=(32, 1),
-            )
+            self._normalize(self._rms_ffn[layer], dim)
+            self._project_into(self._xb, self._w1[layer], self._hb, dim, hidden, 0)
+            self._project_into(self._xb, self._w3[layer], self._hb2, dim, hidden, 0)
             gpu.launch(_swiglu, self._hb, self._hb2, count=hidden)
-            gpu.launch(
-                _matmul, self._hb, self._w2[layer], self._xb2, hidden, 0,
-                count=(32, dim), group=(32, 1),
-            )
+            self._project_into(self._hb, self._w2[layer], self._xb2, hidden, dim, 0)
             gpu.launch(_add, self._x, self._xb2, count=dim)
-        gpu.launch(_rmsnorm, self._x, self._rms_final, self._xb, dim, count=32, group=32)
-        gpu.launch(
-            _matmul, self._xb, self._wcls, self._logits, dim, 0,
-            count=(32, c.vocab_size), group=(32, 1),
-        )
+        # Earlier prompt positions provide KV only. Always run the last
+        # prompt position, including when replaying an entirely cached prefix.
+        if pos < self._first_logits and not self.record_logits:
+            return b""
+        self._normalize(self._rms_final, dim)
+        self._project_into(self._xb, self._wcls, self._logits, dim, c.vocab_size, 0)
         return self._logits.read()
 
 
@@ -645,7 +670,7 @@ def _tokenizer_of(engine: Engine) -> Tokenizer:
     engine._check_open()
     tokenizer = engine._tokenizer
     if tokenizer is None:
-        raise NoTokenizer("a llama2.c checkpoint has no tokenizer")
+        raise NoTokenizer(engine._no_tokenizer_message())
     return tokenizer
 
 
@@ -657,8 +682,8 @@ def engine_detokenize(engine: Engine, prev: int, token: int) -> bytes:
     return decode_token(_tokenizer_of(engine), prev, token)
 
 
-def engine_prefill(engine: Engine, tokens: list[int], max_tokens: int) -> None:
-    engine.prefill(tokens, max_tokens)
+def engine_prefill(engine: Engine, tokens: list[int], max_tokens: int, cancel=None) -> None:
+    engine.prefill(tokens, max_tokens, cancel)
 
 
 def engine_decode(

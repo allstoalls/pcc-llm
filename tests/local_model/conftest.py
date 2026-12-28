@@ -19,6 +19,8 @@ class FixedLogits(engine.Engine):
         self._open = True
         self.record_logits = False
         self._cached = []
+        self._stop_token = llama2c.BOS
+        self._logit_rows = 0
         self._prefills = self._prompt_tokens = self._reused_tokens = 0
         self._generated_tokens = self._positions = self._context_refusals = 0
         # Prefer raw 'x', then non-space bytes. An unconstrained step is visible.
