@@ -1,8 +1,8 @@
 """Freestanding arm64 Muse driver linked to PCC's Metal runtime.
 
 The parent supplies a checked, immutable dispatch plan over a private pipe.
-One file mapping, one activation/KV arena, one IQ table and one pipeline
-live for the session. No Python interpreter runs in this process.
+One file mapping, one activation/KV arena, one IQ table and the active
+pipelines live for the session. No Python interpreter runs in this process.
 """
 
 from pcc import i64
@@ -14,8 +14,13 @@ from pcc.gpu_runtime.metal_device import (
     BINDING_KIND,
     BINDING_POINTER,
     COMMAND_BUFFER_COMPLETED,
+    CONSTANT_BYTES,
+    CONSTANT_INDEX,
+    CONSTANT_TYPE,
+    CONSTANT_VALUE,
     CONTEXT_DEVICE,
     CONTEXT_QUEUE,
+    DATA_TYPE_UINT,
     MAPPING_BUFFERS,
     _check_launch,
     _encode_dispatch,
@@ -34,7 +39,7 @@ from pcc.gpu_runtime.metal_device import (
     pcc_metal_device_mapping_locate,
     pcc_metal_device_mapping_release,
     pcc_metal_device_open,
-    pcc_metal_device_pipeline_create,
+    pcc_metal_device_pipeline_create_constants,
     pcc_metal_device_pipeline_limits,
     pcc_metal_device_pipeline_release,
     pcc_metal_device_set_math_mode,
@@ -46,6 +51,7 @@ from pcc.unsafe import (
     darwin_peak_rss_bytes,
     frame_address,
     free,
+    load_i8,
     load_i64,
     load_ptr,
     memset,
@@ -92,12 +98,32 @@ def bind_arg(records, slot: i64, kind: i64, data, extent: i64) -> i64:
     return 0
 
 
+@c_abi_export("muse_specialize")
+def specialize(ctx, state, src, key: i64, records, grid, group) -> i64:
+    slot = ptr_add(state, 24 + key * 8)
+    if ptr_is_null(load_ptr(slot, 0)):
+        diag = stack_alloc(4096)
+        memset(diag, 0, 4096)
+        constants = stack_alloc(CONSTANT_BYTES)
+        store_i64(constants, CONSTANT_INDEX, 0)
+        store_i64(constants, CONSTANT_TYPE, DATA_TYPE_UINT)
+        store_i64(constants, CONSTANT_VALUE, key)
+        if pcc_metal_device_pipeline_create_constants(ctx, src, cstr("muse"), constants, 1, slot, diag, 4096) != 0:
+            write(2, diag, 4096)
+            return 17
+        info = stack_alloc(24)
+        if pcc_metal_device_pipeline_limits(ctx, load_ptr(slot, 0), info) != 0 or load_i64(info, 8) != 32:
+            return 18
+    if _check_launch(ctx, load_ptr(slot, 0), records, 5, grid, group) != 0:
+        return 31
+    return 0
+
+
 @c_abi_export("muse_process")
-def process(ctx, state, header, plan) -> i64:
+def process(ctx, state, header, plan, src) -> i64:
     arena = load_ptr(state, 0)
     tables = load_ptr(state, 8)
     mapping = load_ptr(state, 16)
-    pipeline = load_ptr(state, 24)
     count: i64 = load_i64(header, 48)
     output: i64 = load_i64(header, 56)
     vocab: i64 = load_i64(header, 64)
@@ -118,7 +144,7 @@ def process(ctx, state, header, plan) -> i64:
         return 30
     command = stack_alloc(536)
     loc = stack_alloc(16)
-    # The ABI counts threadgroups, not threads. Exactly one 32-lane group per row.
+    # Each row is reduced by one 32-lane SIMD group.
     store_i64(grid, 0, 1)
     store_i64(grid, 16, 1)
     store_i64(group, 0, 32)
@@ -145,9 +171,18 @@ def process(ctx, state, header, plan) -> i64:
         # batches only reduce z. The buffers and their offsets stay fixed.
         bind_arg(records, 0, 1, load_ptr(row, 0), load_i64(row, 8))
         bind_arg(records, 3, 2, ptr_add(row, 32), 64)
+        key: i64 = load_i8(row, 25)
+        if key < 0 or key >= 128:
+            return 36
         store_i64(grid, 8, load_i64(row, 16))
-        if _check_launch(ctx, pipeline, records, 5, grid, group) != 0:
-            return 31
+        store_i64(group, 8, load_i8(row, 26))
+        result: i64 = specialize(ctx, state, src, key, records, grid, group)
+        if result != 0:
+            return result
+        if load_i8(row, 24) == 2 and batch_limit > 1:
+            result = specialize(ctx, state, src, key + 128, records, grid, group)
+            if result != 0:
+                return result
         i = i + 1
     store_i64(command, 0, count)
     if send(command, 8) != 0:
@@ -195,12 +230,17 @@ def process(ctx, state, header, plan) -> i64:
             stop: i64 = i + group_limit
             while i < active and i < stop:
                 op = ptr_add(plan, i * 96)
-                kind: i64 = load_i64(op, 24)
+                kind: i64 = load_i8(op, 24)
+                variant: i64 = load_i8(op, 25)
+                store_i64(group, 8, load_i8(op, 26))
                 depth: i64 = batch
                 if kind == 1:
                     depth = 1
                 elif kind == 2:
                     depth = (batch + 3) // 4
+                    if batch > 1:
+                        variant = variant + 128
+                pipeline = load_ptr(state, 24 + variant * 8)
                 bind_arg(records, 0, 1, load_ptr(op, 0), load_i64(op, 8))
                 bind_arg(records, 3, 2, ptr_add(op, 32), 64)
                 store_i64(grid, 8, load_i64(op, 16))
@@ -236,9 +276,6 @@ def process(ctx, state, header, plan) -> i64:
 
 @c_abi_export("muse_prepare")
 def prepare(ctx, state, h, plan, src) -> i64:
-    diag = stack_alloc(4096)
-    memset(diag, 0, 4096)
-    info = stack_alloc(24)
     if pcc_metal_device_set_math_mode(ctx, 0) != 0:
         return 10
     if pcc_metal_device_buffer_create(ctx, load_i64(h, 24), state) != 0:
@@ -253,12 +290,7 @@ def prepare(ctx, state, h, plan, src) -> i64:
         return 15
     if receive(plan, load_i64(h, 48) * 96) != 0:
         return 16
-    if pcc_metal_device_pipeline_create(ctx, src, cstr("muse"), ptr_add(state, 24), diag, 4096) != 0:
-        write(2, diag, 4096)
-        return 17
-    if pcc_metal_device_pipeline_limits(ctx, load_ptr(state, 24), info) != 0 or load_i64(info, 8) != 32:
-        return 18
-    return process(ctx, state, h, plan)
+    return process(ctx, state, h, plan, src)
 
 
 @c_abi_export("muse_main")
@@ -274,14 +306,19 @@ def muse_main() -> i64:
     if pcc_metal_device_open(slot) != 0:
         return 3
     ctx = load_ptr(slot, 0)
-    state = calloc(1, 32)
+    # Three retained buffers followed by the 8-bit pipeline key space.
+    state = calloc(1, 24 + 256 * 8)
     plan = calloc(count, 96)
     src = calloc(1, size + 1)
     status: i64 = 4
     if ptr_is_null(state) == 0 and ptr_is_null(plan) == 0 and ptr_is_null(src) == 0:
         status = prepare(ctx, state, header, plan, src)
-        if ptr_is_null(load_ptr(state, 24)) == 0:
-            pcc_metal_device_pipeline_release(ctx, load_ptr(state, 24))
+        key: i64 = 0
+        while key < 256:
+            pipeline = load_ptr(state, 24 + 8 * key)
+            if ptr_is_null(pipeline) == 0:
+                pcc_metal_device_pipeline_release(ctx, pipeline)
+            key = key + 1
         if ptr_is_null(load_ptr(state, 16)) == 0:
             pcc_metal_device_mapping_release(ctx, load_ptr(state, 16))
         if ptr_is_null(load_ptr(state, 8)) == 0:

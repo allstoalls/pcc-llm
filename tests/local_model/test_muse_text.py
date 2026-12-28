@@ -136,10 +136,18 @@ def test_plan_bounds(tmp_path):
         plan = MusePlan(pack, 8, batch_size=1)
         assert plan.op_count == 35
         assert plan.floats - MusePlan(pack, 4, batch_size=1).floats == 4 * 2 * 128
-        records = list(struct.iter_unpack("<4q12I4f", plan.records))
-        assert [r[4] for r in records if r[3] == 1] == [13, 3, 11]
-        assert all(0 <= r[0] < r[0]+r[1] <= path.stat().st_size for r in records)
-        assert all(max(r[5], r[6], r[11]) < plan.floats for r in records)
+        records = list(struct.iter_unpack("<3q3B5x12I4f", plan.records))
+        assert [r[6] for r in records if r[3] == 1] == [13, 3, 11]
+        for off, size, groups, kind, key, height, op, src, dst, _, code, _, _, extra, *_ in records:
+            assert 0 <= off < off + size <= path.stat().st_size
+            assert max(src, dst, extra) < plan.floats
+            assert key == (code + 1 if op in (2, 3) else 0)
+            if op == 2:
+                assert kind == 2 and height == 4 and groups * height in (128, 256)
+            else:
+                assert height == 1
+            if op == 3:
+                assert groups == plan.layout.vocab == 11
         for bad in [0, True, 9]:
             with pytest.raises(ValueError):
                 MusePlan(pack, bad)

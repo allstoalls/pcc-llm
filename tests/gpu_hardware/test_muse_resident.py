@@ -64,6 +64,12 @@ def test_muse_resident(tmp_path):
         assert logits == pytest.approx(oracle[-1], abs=1e-5)
         assert engine.command_buffers - before["command_buffers"] == 3
         assert engine.launches - before["metal_launches"] == 2*engine.plan.body_count + engine.plan.op_count
+        # The same session switches between single-position and tiled
+        # projection pipelines. Check the entire odd-sized vocabulary.
+        engine.reset()
+        for item in tokens[:-1]:
+            engine.step(item)
+        assert engine.step(tokens[-1], logits=True) == (token, logits)
         engine.reset()
         assert engine.prefill(tokens[:4], project_last=False) is None
         assert engine.prefill(tokens[4:], logits=True)[1] == pytest.approx(logits, abs=1e-6)

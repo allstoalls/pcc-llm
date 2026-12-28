@@ -104,6 +104,12 @@ def test_token_rank_ties_and_shift():
     result = compare(model, [1, 2], 3, io.BytesIO(data), 0)
     assert result["top1"] == result["reference_agreement"] == 2
     assert result["compared_logits"] == 6
+    assert [r["logits_sha256"] for r in result["rows"]] == [
+        hashlib.sha256(data[:12]).hexdigest(), hashlib.sha256(data[12:]).hexdigest(),
+    ]
+    # A different reference must not change the digest of the GPU row.
+    other = compare(model, [1, 2], 3, io.BytesIO(struct.pack("<f", 0.1) + data[4:]))
+    assert other["rows"][0]["logits_sha256"] == result["rows"][0]["logits_sha256"]
     assert result["max_absolute_error"] == 0
     assert compare(model, [1, 2], 3, io.BytesIO(data))["scored_targets"] == 1
     for raw in (data[:-1], data+b"x", struct.pack("<f", math.nan)+data[4:]):

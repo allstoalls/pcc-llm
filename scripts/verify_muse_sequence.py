@@ -6,6 +6,7 @@ No prefill or shared prompt can hide an error in a later decode position.
 
 import argparse
 import array
+import hashlib
 import json
 import math
 import sys
@@ -63,7 +64,13 @@ def compare(model, tokens, vocab, stream, last_target=None):
             raise AssertionError(f"device argmax disagrees at position {pos}")
         ref = max(range(vocab), key=expected.__getitem__)
         error = max(abs(a-b) for a, b in zip(expected, logits, strict=True))
-        row.update(position=pos, input=token, reference=ref, max_error=error)
+        # Compare Metal revisions independently of the reference tolerance.
+        # Hash the device values in vocabulary order, in little-endian f32.
+        actual = array.array("f", logits)
+        if sys.byteorder == "big":
+            actual.byteswap()
+        row.update(position=pos, input=token, reference=ref, max_error=error,
+                   logits_sha256=hashlib.sha256(actual).hexdigest())
         rows.append(row)
     if stream.read(1):
         raise ValueError("extra data after the last reference row")

@@ -87,15 +87,16 @@ inline Eight group_weights(device const uchar *row, uint col, uint type,
     uint stride = type==16 ? 66 : type==17 ? 74 : type==18 ? 98 : type==21 ? 110 : 82;
     auto p = row + stride*(col/256);
     uint sign, index = 0;
-    float d = fp16(p);
+    float d = float(*reinterpret_cast<device const half *>(p));
     if (type==16 || type==18) {
         auto meta = p + (type==16 ? 6+8*stripe : 66+4*stripe);
-        uint v = uint(word(meta)) | (uint(word(meta+2))<<16);
+        auto pair = reinterpret_cast<device const ushort *>(meta);
+        uint v = uint(pair[0]) | (uint(pair[1])<<16);
         sign = (v>>(7*k))&127;
         d *= (float(v>>28)+0.5f)*(type==16 ? 0.25f : 0.5f);
         if (type==16) index = p[2+8*stripe+k];
     } else if (type==17) {
-        uint code = word(p+2+2*tile);
+        uint code = reinterpret_cast<device const ushort *>(p+2)[tile];
         sign = code >> 9;
         index = code & 511;
         d *= (0.5f+float(bits(p+66,tile/2,4)))*0.25f;
@@ -110,17 +111,19 @@ inline Eight group_weights(device const uchar *row, uint col, uint type,
     if (type<=18) sign |= (popcount(sign)&1u)<<7;
     uint left = 2*index, right = left+1;
     if (type==18 || type==21) {
-        left = p[2+tile*2];
-        right = p[3+tile*2];
+        uchar2 indices = reinterpret_cast<device const uchar2 *>(p+2)[tile];
+        left = indices.x;
+        right = indices.y;
         if (type==21) {
             left += 256*bits(p+66,2*tile,1);
             right += 256*bits(p+66,2*tile+1,1);
         }
     }
     auto codes = reinterpret_cast<device const uchar4 *>(table);
-    float4 lo = 1.0f-2.0f*float4((uint4(sign)>>shifts)&1u);
-    float4 hi = 1.0f-2.0f*float4((uint4(sign>>4)>>shifts)&1u);
-    return {d*lo*float4(codes[left]), d*hi*float4(codes[right])};
+    uint4 mask = uint4(1, 2, 4, 8);
+    float4 lo = select(float4(d), float4(-d), (sign & mask) != 0u);
+    float4 hi = select(float4(d), float4(-d), (sign & (mask << 4)) != 0u);
+    return {lo*float4(codes[left]), hi*float4(codes[right])};
 }
 
 inline float dot8(Eight w, device const float *x) {
@@ -146,6 +149,10 @@ inline void store_projection(device float *arena, constant uint *p,
     }
 }
 
+// Key zero is the non-projection pipeline. Low seven bits select a
+// packed decoder and bit seven enables reuse across prompt positions.
+constant uint projection [[function_constant(0)]];
+
 kernel void muse(device const uchar *w [[buffer(0)]],
                  device float *arena [[buffer(1)]],
                  device const uchar *grids [[buffer(2)]],
@@ -163,18 +170,17 @@ kernel void muse(device const uchar *w [[buffer(0)]],
     auto y = arena + p[2] + ((op == 3 || (ring && (op == 7 || op == 2))) ? 0 : slot*pitch);
     auto extra = arena + p[7];
     float eps = as_type<float>(p[12]), base = as_type<float>(p[13]);
-    if (op == 1) {
-        auto emb = w + ulong(step[6+2*slot])*stride;
-        for (uint j=lane; j<n; j+=32) y[j] = weight(emb,j,type,table);
-    } else if (op == 2 || op == 3) {
+    if (projection != 0) {
+        uint format = (projection & 127u) - 1;
+        bool multi = projection >= 128;
         auto weights = w + ulong(row)*stride;
-        bool grouped = type == 10 || type == 11 || (type >= 16 && type <= 18)
-                       || type == 21 || type == 22 || type == 42;
+        bool grouped = format == 10 || format == 11 || (format >= 16 && format <= 18)
+                       || format == 21 || format == 22 || format == 42;
         if (grouped && n%256 == 0 && pitch%4 == 0 && p[1]%4 == 0) {
-            uint take = op == 3 ? 1 : min(batch-slot,4u);
+            uint take = multi ? min(batch-slot,4u) : 1;
             float4 acc = 0;
             for (uint j=lane*8; j<n; j+=256) {
-                Eight a = group_weights(weights,j,type,table);
+                Eight a = group_weights(weights,j,format,table);
                 acc.x += dot8(a,x+j);
                 if (take>1) acc.y += dot8(a,x+pitch+j);
                 if (take>2) acc.z += dot8(a,x+2*pitch+j);
@@ -193,11 +199,11 @@ kernel void muse(device const uchar *w [[buffer(0)]],
             }
             return;
         }
-        if (op == 2 && slot+1 < batch) {
+        if (multi && slot+1 < batch) {
             uint take = min(batch-slot,4u);
             float4 acc = 0;
             for (uint j=lane; j<n; j+=32) {
-                float a = weight(weights,j,type,table);
+                float a = weight(weights,j,format,table);
                 acc.x += a*x[j];
                 acc.y += a*x[pitch+j];
                 if (take>2) acc.z += a*x[2*pitch+j];
@@ -210,7 +216,7 @@ kernel void muse(device const uchar *w [[buffer(0)]],
             return;
         }
         float a = 0;
-        for (uint j=lane; j<n; j+=32) a += x[j] * weight(weights,j,type,table);
+        for (uint j=lane; j<n; j+=32) a += x[j] * weight(weights,j,format,table);
         float v = simd_sum(a);
         if (op == 3) {
             float cap = as_type<float>(p[15]);
@@ -221,6 +227,9 @@ kernel void muse(device const uchar *w [[buffer(0)]],
             if (op == 3) y[row] = v;
             else store_projection(arena,p,slot,pos,pitch,row,v);
         }
+    } else if (op == 1) {
+        auto emb = w + ulong(step[6+2*slot])*stride;
+        for (uint j=lane; j<n; j+=32) y[j] = weight(emb,j,type,table);
     } else if (op == 4 || op == 5 || op == 6 || op == 13) {
         float ss = 0;
         for (uint j=lane; j<n; j+=32) ss += x[j]*x[j];
@@ -431,8 +440,13 @@ class MusePlan:
             grid = _OFFSETS.get(w.encoding, 0)
             offset, size = w.span.offset, w.span.size
             self.overlap = max(self.overlap, (size + 16383) // 16384 * 16384)
+        # One SIMD group per output row. Keep odd-sized heads exact.
         kind = 1 if final else 2 if op == 2 else 0
-        self.records.extend(struct.pack("<4q12I4f", offset, size, rows, kind,
+        key = code + 1 if op in (2, 3) else 0
+        if not 0 <= key < 128:
+            raise ValueError("invalid Muse projection format")
+        height = 4 if key and rows % 4 == 0 else 1
+        self.records.extend(struct.pack("<3q3B5x12I4f", offset, size, rows // height, kind, key, height,
                                         op, src, dst, width, code, stride, grid, extra,
                                         window, kv, ratio, ring, eps, base,
                                         self.layout.scale, self.layout.cap))

@@ -420,8 +420,13 @@ runtime on `PYTHONPATH`. The full checkpoint used PCC `65eb6c959`, CPython
 3.15.3 and Apple silicon. The Python host indexes the file, handles text
 and controls the session. The PCC self backend builds one arm64 executable
 with a private command pipe and the native Metal runtime. The executable
-maps the open GGUF file, builds one pipeline and keeps packed weights,
-activations and KV state accessible to the device throughout the session.
+maps the open GGUF file and keeps packed weights, activations and KV
+state accessible to the device throughout the session. It builds one
+shared pipeline for operations outside matrix projection. For each
+projection format in the pack, Metal function constants select the
+decoder at setup. Only body projections with a batch limit above one
+also need a multi-position pipeline. The output head always uses the
+single-position pipeline. Pipeline compilation adds startup work.
 Embedding lookup, RMS norms, Q/K rotation on local layers, global attention
 without rotation, grouped-query attention, gating, residuals, SwiGLU, logit
 softcap and greedy selection all execute in Metal. Prefill skips the output
@@ -437,8 +442,11 @@ one sequence. Set `--batch-size` from 1 to 64. Each projection reuses a
 decoded weight across up to four positions. For aligned Q2_0, Q2_K,
 Q3_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S projections, each lane
 unpacks eight adjacent coefficients at a time. Other shapes and formats
-keep the scalar Metal decoder. Normalization and attention
-use one group per position and row or head. Attention sees only positions
+keep the scalar Metal decoder. Each 32-lane SIMD group reduces one
+output row in float32. Projections with a multiple of four rows pack
+four SIMD groups into a threadgroup. Other row counts use one, including
+small odd-sized vocabulary heads. Normalization and attention use one
+group per position and row or head. Attention sees only positions
 up to the current query. A local ring retains up to the window length plus
 the batch size minus one, capped by the context. This protects old keys
 during a wrap even if the batch exceeds the window.
@@ -538,11 +546,38 @@ implementation. Next-token prediction depends on the selected passage.
 The following commands reproduce the numerical check with the pinned
 model. `scripts.verify_muse_sequence` streams one reference row at a time.
 It checks the entire vocabulary, the GPU choice against the returned
-logits and the GPU choice against the reference.
+logits and the GPU choice against the reference. Each row also reports
+`logits_sha256` over the device scores in vocabulary order as little-endian
+float32. Compare these digests on the same device and input sequence to
+detect even changes that leave the greedy choice unchanged.
 
 ```sh
 uv run --no-project --python 3.14 --with gguf==0.19.0 --with numpy python -m scripts.muse_reference "$model" muse.bin --passage
 python -m scripts.verify_muse_sequence "$model" muse.bin --last-target 1289 --atol 0.001
+```
+
+#### Metal throughput on the full checkpoint
+
+On the same M2 Max, both revisions ran the same fixed prompt with PCC
+`65eb6c959`, context 512, batch size 16, float32 KV and greedy decoding.
+Each process warmed up once. The order was baseline, specialized,
+specialized, baseline with 2, 2, 3 and 3 timed trials. Rates use the
+median duration per phase across five trials per revision. The first
+choice and all 20 following choices matched across trials. All 100
+full-vocabulary digests on the separate passage above also matched.
+
+| Version | Prefill (tokens/s) | Decode (tokens/s) | Peak observed Metal (GiB) | Driver peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| [4571336](https://github.com/allstoalls/pcc-llm/commit/457133662ee69783bd562b0f8b8cd960ccc06535) | 13.66 | 3.16 | 11.0491 | 18.36 |
+| Specialized projections | 18.92 | 6.26 | 11.0494 | 19.39 |
+
+Use the first 32 IDs from the passage. Change `--repeats` to 3 for the
+last two processes. These are local warmed rates for one sequence.
+
+```sh
+python -m scripts.measure_muse "$model" --context 512 --batch-size 16 --kv-dtype f32 \
+  --steps 20 --repeats 2 --tokens 200000 954 7963 323 11698 373 13796 26 589 1660 5305 55390 583 220 30 24 \
+  220 31 24 220 33 24 220 35 341 220 825 335 29933 32057 13940 89380
 ```
 
 #### Checking a local checkpoint
@@ -573,7 +608,8 @@ embedding and output rows. Its restricted vocabulary and single block
 test only those computations. No full-model throughput or quality follows
 from the slice.
 
-Batching references include [Strata's Metal prompt scheduling](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/metal/src/engine/prompt_chain.inc),
+Projection and batching references include [Strata's specialized GEMV](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/metal/kernels/gemv.metal),
+[Strata's Metal prompt scheduling](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/metal/src/engine/prompt_chain.inc),
 [PMetal's batched command buffer](https://github.com/Epistates/pmetal/blob/f89d86fea3bd60e18c9f0a1ff3b949c5342ddbb3/crates/pmetal-metal/src/kernels/batched_command_buffer.rs)
 and [PMetal's tiled projections](https://github.com/Epistates/pmetal/blob/f89d86fea3bd60e18c9f0a1ff3b949c5342ddbb3/crates/pmetal-metal/src/kernels/metal4_ops.rs).
 
