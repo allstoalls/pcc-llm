@@ -184,6 +184,17 @@ def process(ctx, state, header, plan, src) -> i64:
             result = specialize(ctx, state, src, key + 128, records, grid, group)
             if result != 0:
                 return result
+        # Kind 4 retains the four-group attention pipeline for prefill.
+        # The second pipeline covers one position with 16 SIMD groups.
+        if mode_key == 4:
+            if key != 62 or load_i8(row, 26) != 4:
+                return 39
+            store_i64(grid, 16, 1)
+            store_i64(group, 8, 16)
+            result = specialize(ctx, state, src, 61, records, grid, group)
+            if result != 0:
+                return result
+            store_i64(grid, 16, batch_limit)
         # Kind 3 adds a full 64-position matrix pipeline. Each group
         # writes 32 rows, eight times as many as the base launch.
         if mode_key == 3:
@@ -248,6 +259,11 @@ def process(ctx, state, header, plan, src) -> i64:
                 depth: i64 = batch
                 if kind == 1:
                     depth = 1
+                # Position is zero-based. The plan also checks that
+                # the attention window holds at least 512 positions.
+                elif kind == 4 and batch == 1 and pos >= 511:
+                    store_i64(group, 8, 16)
+                    variant = 61
                 elif kind == 3 and batch == 64:
                     depth = 1
                     variant = 256 + (variant & 63)

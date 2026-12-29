@@ -122,6 +122,30 @@ def test_muse_resident(tmp_path):
             patch.setattr(muse_metal, "_ATTENTION_WIDTH", 0)
             assert parallel == replay(dtype)
 
+    # Switch to striped attention at position 512, then return to prompt
+    # batches. Compare with the four-group kernel across non-aligned local
+    # ring wraps and the growing global history, at the same KV precision.
+    path.write_bytes(muse_image(layers=3, head_size=128, context=1100, window=513))
+
+    def long_history():
+        data = [(i*7+i//11) % 11 for i in range(1100)]
+        results = []
+        with open_pack(path) as pack, MetalMuse(pack, runner, 1100, batch_size=8, kv_dtype="f16") as model:
+            for end in (511, 512, 513, 519, 520, 521, 527, 528, 529, 1039, 1040, 1041, 1100):
+                if model.position < end-1:
+                    model.prefill(data[model.position:end-1], project_last=False)
+                results.append(model.step(data[end-1], logits=True))
+        return results
+
+    striped = long_history()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(muse_metal, "_DECODE_ATTENTION_MIN", 1101)
+        reference_history = long_history()
+    assert striped[0] == reference_history[0]
+    for (actual_id, actual), (expected_id, expected) in zip(striped, reference_history, strict=True):
+        assert actual_id == expected_id
+        assert actual == pytest.approx(expected, abs=0.002)
+
     # Exercise both halves of each panel, an odd tail, the first decode
     # and a wrap with a nonzero starting position. Keep the KV dtype fixed.
     path.write_bytes(muse_image(layers=3, head_size=128, context=140, window=37))

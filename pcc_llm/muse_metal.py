@@ -53,8 +53,10 @@ def build_muse_runner(directory, *, compiler=None):
     return binary
 
 
-# Two keys outside the GGUF type range select specialized compute passes.
+# Reserved function constants shared with the freestanding device driver.
 _ATTENTION_WIDTH = 128
+_DECODE_ATTENTION_KEY = 61
+_DECODE_ATTENTION_MIN = 512
 _ATTENTION_KEY = 62
 _NORM_KEY = 63
 _MAX_STAGED_WIDTH = 6656
@@ -72,12 +74,13 @@ struct Eight {
     float4 hi;
 };
 
+template <typename Codes>
 inline Eight group_weights(device const uchar *row, uint col, uint type,
-                           device const uchar *table) {
+                           device const uchar *table, Codes codes) {
     uint tile = (col%256)/8, stripe = tile/4, k = tile%4;
     uint4 shifts = uint4(0, 1, 2, 3);
-    // IQ1 and the two 4-bit formats use this path only in matrix tiles.
-    // Scalar decode retains its original lane order.
+    // IQ1 and the two 4-bit formats also serve paired FP16 KV sessions.
+    // Their FP32 KV decode keeps the original scalar lane order.
     if (type == 19 || type == 29) {
         auto p = row + (col/256)*(type==19 ? 50 : 56);
         uint high, scale, low;
@@ -183,11 +186,15 @@ inline Eight group_weights(device const uchar *row, uint col, uint type,
             right += 256*bits(p+66,2*tile+1,1);
         }
     }
-    auto codes = reinterpret_cast<device const uchar4 *>(table);
     uint4 mask = uint4(1, 2, 4, 8);
     float4 lo = select(float4(d), float4(-d), (sign & mask) != 0u);
     float4 hi = select(float4(d), float4(-d), (sign & (mask << 4)) != 0u);
     return {lo*float4(codes[left]), hi*float4(codes[right])};
+}
+
+inline Eight group_weights(device const uchar *row, uint col, uint type,
+                           device const uchar *table) {
+    return group_weights(row,col,type,table,reinterpret_cast<device const uchar4 *>(table));
 }
 
 inline float dot8(Eight w, device const float *x) {
@@ -284,11 +291,11 @@ kernel void muse(device const uchar *w [[buffer(0)]],
         }
         return;
     }
-    if (variant == ATTENTION_KEY) {
-        // Four SIMD groups cooperate on a 128-channel head. In the
-        // score pass each group handles every fourth history position.
-        // In the value pass each thread owns one output channel.
-        uint sg = row%4, head = row/4;
+    if (variant == ATTENTION_KEY || variant == DECODE_ATTENTION_KEY) {
+        // Each group reads four consecutive components of a packed key.
+        // Query components are still in their original channel order.
+        uint workers = variant==DECODE_ATTENTION_KEY ? 16 : 4;
+        uint sg = row%workers, head = row/workers;
         uint channel = sg*32+lane;
         x += head*128;
         y += head*128;
@@ -297,6 +304,54 @@ kernel void muse(device const uchar *w [[buffer(0)]],
         uint start = pos+1 > window ? pos+1-window : 0;
         uint length = pos+1-start;
         uint index = start%ring;
+        if (variant==DECODE_ATTENTION_KEY) {
+            // The long single-position path has one group per history
+            // stripe. Keep its unnormalized numerator and mass in FP32.
+            // Each stripe has at least 32 entries at the crossover.
+            float peak = -INFINITY, mass = 0;
+            float4 sum = 0;
+            uint physical = index+sg;
+            if (physical>=ring) physical -= ring;
+            #pragma unroll 4
+            for (uint j=sg; j<length; j+=workers) {
+                auto base_k = cache + ulong(physical)*2*kv + lane*4;
+                float4 keys = float4(*reinterpret_cast<device const vec<kv_t,4> *>(base_k));
+                float4 values = float4(*reinterpret_cast<device const vec<kv_t,4> *>(base_k+kv));
+                float score = simd_sum(dot(q,keys))*rsqrt(float(n));
+                float next = max(peak,score);
+                float keep = exp(peak-next), add = exp(score-next);
+                sum = sum*keep + values*add;
+                mass = mass*keep + add;
+                peak = next;
+                physical += workers;
+                if (physical>=ring) physical -= ring;
+            }
+            // Reuse the matrix scratch. After a single barrier group zero
+            // rescales all stripes to a common maximum before dividing.
+            tile[sg*32+lane] = sum;
+            if (lane==0) {
+                scores[sg] = peak;
+                scores[workers+sg] = mass;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg==0) {
+                float top = -INFINITY;
+                #pragma unroll
+                for (uint i=0; i<workers; ++i) top = max(top,scores[i]);
+                float total = 0;
+                float4 result = 0;
+                #pragma unroll
+                for (uint i=0; i<workers; ++i) {
+                    float weight = exp(scores[i]-top);
+                    total += weight*scores[workers+i];
+                    result += weight*tile[i*32+lane];
+                }
+                reinterpret_cast<device float4 *>(y)[lane] = result/total;
+            }
+            return;
+        }
+        // For prefill, short histories and FP32 KV, four groups produce
+        // scores together, then each thread updates one value channel.
         float m = -INFINITY, denom = 0, weighted = 0;
         for (uint offset=0; offset<length; offset+=256) {
             uint live = min(256u,length-offset);
@@ -449,14 +504,32 @@ kernel void muse(device const uchar *w [[buffer(0)]],
         if (pair || (grouped && n%256 == 0 && pitch%4 == 0 && p[1]%4 == 0)) {
             uint take = multi ? min(batch-slot,4u) : 1;
             float4 acc = 0;
-            #pragma unroll 2
-            for (uint j=lane*8; j<n; j+=256) {
-                Eight a = group_weights(weights,j,format,table);
-                acc.x += dot8(a,x+j);
-                if (pair) acc.y += dot8(group_weights(weights+stride,j,format,table),x+j);
-                else if (take>1) acc.y += dot8(a,x+pitch+j);
-                if (take>2) acc.z += dot8(a,x+2*pitch+j);
-                if (take>3) acc.w += dot8(a,x+3*pitch+j);
+            // The grids occupy 1 to 8 KiB. Cooperative loads amortize
+            // random lookups across eight output rows without expanding
+            // the GGUF weights. Sizes count uint4 vectors, not bytes.
+            uint size = format==16 ? 128 : format==17 ? 256 : format==22 ? 512 :
+                        format==18 ? 64 : format==21 ? 128 : 0;
+            if (pair && !multi && size) {
+                auto src = reinterpret_cast<device const uint4 *>(table);
+                auto dst = reinterpret_cast<threadgroup uint4 *>(tile);
+                for (uint i=32*(tid.y%4)+lane; i<size; i+=128) dst[i] = src[i];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                auto cached = reinterpret_cast<threadgroup const uchar4 *>(tile);
+                #pragma unroll 2
+                for (uint j=lane*8; j<n; j+=256) {
+                    acc.x += dot8(group_weights(weights,j,format,table,cached),x+j);
+                    acc.y += dot8(group_weights(weights+stride,j,format,table,cached),x+j);
+                }
+            } else {
+                #pragma unroll 2
+                for (uint j=lane*8; j<n; j+=256) {
+                    Eight a = group_weights(weights,j,format,table);
+                    acc.x += dot8(a,x+j);
+                    if (pair) acc.y += dot8(group_weights(weights+stride,j,format,table),x+j);
+                    else if (take>1) acc.y += dot8(a,x+pitch+j);
+                    if (take>2) acc.z += dot8(a,x+2*pitch+j);
+                    if (take>3) acc.w += dot8(a,x+3*pitch+j);
+                }
             }
             float4 v = simd_sum(acc);
             if (lane == 0) {
@@ -810,17 +883,19 @@ class MusePlan:
         # The driver halves y for paired rows in either batch mode.
         kind = 1 if final else 2 if op in (2, 10) else 0
         key = code + 1 if op in (2, 3, 10) else 0
-        if not 0 <= key < _ATTENTION_KEY:
+        if not 0 <= key < _DECODE_ATTENTION_KEY:
             raise ValueError("invalid Muse projection format")
         height = 4 if key and rows % 4 == 0 else 1
         if key and width % 256 == 0 and self.pitch % 4 == src % 4 == 0:
-            if code in (10, 11, 16, 17, 18, 21, 22, 42) and rows % 8 == 0:
+            paired = code in (10, 11, 16, 17, 18, 21, 22, 42)
+            # IQ1_M loads an aligned ushort4. The additional formats
+            # change the lane reduction order, so keep FP32 KV scalar.
+            if op == 2 and self.kv_dtype == "f16" and offset % 8 == 0:
+                paired |= code in (12, 19, 23, 29)
+            if paired and rows % 8 == 0:
                 key |= 64
-            # Keep scalar decode for the additional matrix formats. A full
-            # panel can read up to a ushort4 at a time from the GGUF.
             if (op == 2 and self.batch_size == 64 and self.kv_dtype == "f16"
-                    and rows % 32 == 0 and offset % 8 == 0
-                    and (key & 64 or code in (12, 19, 23, 29))):
+                    and rows % 32 == 0 and offset % 8 == 0 and paired):
                 kind = 3
                 self.matrix_projections += 1
         # The key writer and attention consumer must agree on layout.
@@ -830,6 +905,8 @@ class MusePlan:
                 ratio = 4
             if op == 8:
                 key, rows, height = _ATTENTION_KEY, rows*4, 4
+                if self.kv_dtype == "f16" and window >= _DECODE_ATTENTION_MIN and dst % 4 == 0:
+                    kind = 4
         if op == 9 and 256 <= width <= _MAX_STAGED_WIDTH:
             # Eight SIMD groups in one threadgroup per position.
             key, rows, height = _NORM_KEY, 8, 8
@@ -843,6 +920,7 @@ class MusePlan:
         staged_width = min(self.layout.width, _MAX_STAGED_WIDTH)
         source = (DECODE_SOURCE + f"\nusing kv_t = {scalar};\n"
                   + f"#define ATTENTION_KEY {_ATTENTION_KEY}\n"
+                  + f"#define DECODE_ATTENTION_KEY {_DECODE_ATTENTION_KEY}\n"
                   + f"#define NORM_KEY {_NORM_KEY}\n#define NORM_WIDTH {staged_width}\n"
                   + _KERNEL).encode("utf8")
         header = struct.pack("<14q", fd, self.file_bytes, self.overlap, self.arena_bytes,

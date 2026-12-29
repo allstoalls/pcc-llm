@@ -151,6 +151,38 @@ def test_matrix_plan_is_limited_to_full_fp16_batches(tmp_path):
             assert width % 256 == 0 and src % 4 == 0
 
 
+def test_decode_attention_and_weight_eligibility(tmp_path):
+    path = tmp_path/"decode.gguf"
+    path.write_bytes(muse_image(layers=3, head_size=128, context=1024, window=511))
+    with open_pack(path) as pack:
+        def records(context, dtype):
+            plan = MusePlan(pack, context, batch_size=8, kv_dtype=dtype)
+            return list(struct.iter_unpack("<3q3B5x12I4f", plan.records))
+
+        short = records(511, "f16")
+        long = records(512, "f16")
+        precise = records(1024, "f32")
+        for ops in (short, precise):
+            assert all(r[3] != 4 for r in ops)
+        # Only the middle, global layer can see a full 512 positions.
+        assert [r[3] for r in long if r[6] == 8] == [0, 4, 0]
+        assert all(r[4:6] == (62, 4) for r in long if r[6] == 8)
+        for ops, paired in ((short, True), (long, True), (precise, False)):
+            extra = [r for r in ops if r[6] == 2 and r[10] in (12, 19, 23, 29)]
+            assert {r[10] for r in extra} == {12, 19, 23, 29}
+            assert all(bool(r[4] & 64) == paired for r in extra)
+
+
+def test_cooperative_iq_grid_layout():
+    from pcc_llm.muse_metal import _OFFSETS, _TABLES, GRIDS
+
+    for name, vectors in (("IQ2_XXS", 128), ("IQ2_XS", 256), ("IQ2_S", 512),
+                          ("IQ3_XXS", 64), ("IQ3_S", 128)):
+        offset = _OFFSETS[name]
+        assert offset % 16 == 0 and 16*vectors <= 8192
+        assert _TABLES[offset:offset+16*vectors] == GRIDS[name]
+
+
 def test_plan_bounds(tmp_path):
     path = tmp_path / "muse.gguf"
     path.write_bytes(muse_image())
