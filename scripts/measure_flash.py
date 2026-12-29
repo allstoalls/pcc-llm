@@ -29,6 +29,8 @@ def measure(session, ids, count, steps, reference=None, *, trace=None):
     prefill = time.perf_counter()-start
     record(logits)
     cold = session.cache.misses
+    prefetched = getattr(session.cache, "prefetched", 0)
+    useful = getattr(session.cache, "useful", 0)
     times = []
     for token in ids[count:count+steps]:
         start = time.perf_counter()
@@ -41,6 +43,8 @@ def measure(session, ids, count, steps, reference=None, *, trace=None):
         "prefill_tokens": count, "prefill_tps": count/prefill,
         "gen_tokens": steps, "gen_tps": steps/sum(times), "gen_first_ms": times[0]*1000,
         "gen_steady_tps": (steps-1)/sum(times[1:]) if steps > 1 else None,
+        "prefill_prefetched": prefetched, "prefill_prefetch_used": useful,
+        "prefill_loads": cold + prefetched - useful,
         "prefill_misses": cold, "gen_misses": session.cache.misses-cold,
         "argmax_id": max(range(len(logits)), key=logits.__getitem__),
     }

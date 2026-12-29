@@ -76,12 +76,30 @@ asynchronously and waiting at first use. Each Metal buffer borrows a
 contiguous run of file pages. If page locking is unavailable, the mapping
 remains pageable. Six experts per layer use mixed
 TQ2/IQ2_XXS gate and up projections and TQ2_5/Q2_K down projections.
-Each slot occupies 9,953,280 bytes. Routes to the same expert share a
-weight decode across up to four positions. The GPU consumes one group
-of slots while SSD reads fill disjoint slots for the next group. Results
-are reduced in the original routing order.
+Each slot occupies 9,953,280 bytes. A large tile groups up to 16 routes
+to the same expert for gate and up and eight routes for paired down rows.
+After shared expert evaluation, the gate and up buffers hold the high
+words of the BF16-rounded input. The kernels expand these values back
+to float32 and retain the original accumulation and routing order.
 
-The host bypasses filesystem caching for tiles of at most 64 tokens.
+### SSD scheduling
+
+For tiles of at least 2,048 positions and a budget of at least 768 slots,
+the driver can load an expert bank while Metal runs the preceding FFN
+and current attention and router. The host reserves disjoint slots before
+dispatch. It waits for both reads and GPU work before reusing any of them.
+There is no extra layer buffer outside the expert budget.
+
+The first layer starts the pipeline. Later layers skip speculative reads
+if the previous layer used fewer than half its experts or demand reads
+are pending. The final eight layers use only selected experts to leave
+hot weights in the cache for decode. Engram layer 1 rows are read during
+layer 0. Layers 2 through 13 share the work of reading the second
+Engram table into the same buffer for layer 14. Smaller prompts keep
+their router-driven schedule.
+
+The host bypasses filesystem caching during this pipeline and for tiles
+of at most 64 tokens.
 During single-token decode it splits each missing matrix into reads of
 at most 2 MiB. In a large prompt, expert popularity combines the last
 192 tokens with the full history of that tile. The prompt vote is capped
@@ -96,9 +114,12 @@ member of an incomplete compression pair survives a batch boundary.
 KV values are already BF16-rounded. Storing their high words halves
 the space for the raw window and compressed cache. Disjoint phases reuse
 activation storage, including in-place attention output per head.
+At eight or more positions, four heads share each KV row. A single
+decode step keeps separate groups per head for greater parallelism.
 
 Implementation references include [ds4's trellis codebooks](https://github.com/antirez/ds4/blob/f2593ef876c0bdbd4456b4fcf98004f261edec6b/metal/trellis.h),
-[Strata's expert cache](https://github.com/niko1221/strata/blob/233fe3b3d56092434d36943ce7128b102cda3534/engine/src/core/expert_cache.cpp)
+[ds4's Metal streaming implementation](https://github.com/antirez/ds4/blob/f2593ef876c0bdbd4456b4fcf98004f261edec6b/ds4_metal.m),
+[Strata's prefetch scheduler](https://github.com/niko1221/strata/blob/233fe3b3d56092434d36943ce7128b102cda3534/engine/src/core/expert_source.cpp)
 and the [DeepSeek model definition](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/8108c1f477ea07125394e8be834696f6f9b13cfe/inference/model.py).
 The trellis tables include the upstream notice in `pcc_llm/trellis.py`.
 
@@ -133,61 +154,52 @@ records the prompt frontier and all 100 continuation positions. Compare
 traces only for identical inputs. Digest calculation is outside the timed
 intervals and can affect the pauses between steps.
 
+Read `prefill_loads` for the number of expert transfers, including
+speculation. `prefill_prefetched` counts slots read ahead and
+`prefill_prefetch_used` counts those used before the prompt finished.
+The first request for a prefetched expert still counts as a logical
+`prefill_misses` entry, so summing misses and prefetches would double
+count useful reads.
+
 ## Local measurements
 
 Apple M2 Max, 96 GiB, macOS 27.2.1 arm64, installed `python-cc` 0.1.8
-candidate wheel and its `pcc1`. The table uses 4,096 raw prompt tokens,
-100 teacher-forced steps, a 4,608-position allocation and 20 GiB of expert
-slots. Both engines used the same full checkpoint on the internal SSD.
-The prior version ran once in isolation with only its Python admission
-limit raised from 4,096 to 4,608 to allow the continuation. Its kernels
-and 1,024-token prefill batch were unchanged.
+candidate wheel and its `pcc1`. Each engine consumed the same 4,096 input
+tokens and 100 forced continuation tokens with 4,608 positions allocated,
+a 20 GiB expert budget and a fresh process per run. The prior version used
+its original settings and code. The two runs per engine were interleaved
+with development checks. File caches were not flushed. Rates use total
+tokens divided by total phase time. Memory columns show the higher of
+two readings from macOS `/usr/bin/time -l` for the native process. They
+exclude the Python host and compiler. File-backed pages contribute
+differently to footprint and RSS.
 
-| Engine | Prefill tokens/s | Decode tokens/s | Peak footprint | Maximum RSS |
-| --- | ---: | ---: | ---: | ---: |
-| pcc-llm a046d53, capacity check adjusted | 18.29 | 4.38 | 30.34 GiB | 27.39 GiB |
-| pcc-llm with mapped weights | 37.62 | 4.54 | 21.51 GiB | 28.22 GiB |
-| ds4 f2593ef | 55.82 | 3.44 | 22.09 GiB | 29.92 GiB |
+| Engine | Prefill tokens/s | Decode tokens/s | Peak footprint | Maximum RSS | Both runs, prefill / decode |
+| --- | ---: | ---: | ---: | ---: | --- |
+| pcc-llm 7e8eefd | 33.60 | 4.76 | 21.51 GiB | 28.22 GiB | 36.36 / 4.68 and 31.23 / 4.84 |
+| pcc-llm with prefetch | 44.13 | 4.42 | 21.52 GiB | 28.22 GiB | 44.96 / 4.32 and 43.33 / 4.52 |
+| ds4 f2593ef | 55.95 | 3.54 | 22.09 GiB | 29.92 GiB | 53.28 / 3.38 and 58.91 / 3.71 |
 
-The new driver and ds4 each ran twice in fresh processes. Rates use total
-tokens divided by total phase time. Individual prefill and decode rates
-were 37.52 / 4.51 and 37.72 / 4.57 for pcc-llm, 57.47 / 3.38 and
-54.26 / 3.51 for ds4. The two pcc-llm runs include a profiling run and
-a separate validation with per-position digests. OS file caches were
-not flushed. Decode improved, while ds4 still leads on long prefill.
+Compared with 7e8eefd, prefill improved 31.4% and decode declined 7.1%.
+Combined phase time fell from 142.9 to 115.5 seconds. The original ds4
+engine still led on prompt processing, while pcc-llm decoded faster than
+ds4. These measurements cover one machine and one input sequence.
 
-Memory columns use the largest native process readings from macOS
-`/usr/bin/time -l`. They exclude the Python controller and compiler.
-File-backed pages are accounted for differently by the two metrics.
-The lower footprint came with a 0.83 GiB increase in RSS over a046d53.
-Expert misses fell from 35,023 to 12,052 in prefill and from 3,287
-to 3,178 in decode. Cache parameters were tuned on these routing traces,
-so results on other prompts can vary.
+Prefetch costs SSD bandwidth. In this case 9,548 of 12,288 prefetched
+experts were used in prefill. Demand loads brought the total to 14,792
+expert transfers versus 12,052 previously. The additional 2,740 reads
+amount to 25.40 GiB of requested expert data. Physical disk traffic
+depends on filesystem caching. Both pcc-llm versions missed the expert
+cache 3,178 times during the 100 decode steps.
 
-Both pcc-llm runs matched a046d53 across all 129,280 float32 logits
-at the prompt frontier and after each of the 100 steps. At the prompt
-frontier ds4 and pcc-llm ranked token 80846 first. Pearson correlation
-between the two engines' logits was 0.99802. Only the pcc-llm versions
-were compared for bitwise identity over the continuation.
+The pcc-llm versions produced identical float32 logit digests over
+129,280 entries at all 101 positions. At the prompt frontier both
+pcc-llm and ds4 ranked token 80846 first, with a logit correlation
+of 0.99802. Only the pcc-llm versions were compared for bitwise
+identity across the continuation.
 
-### Short requests
-
-A 36-token Chinese chat prompt asked for the product of 17 and 23 and
-the capital of Japan. With one output token, the median elapsed time
-from process launch to first output was 9.59 s for pcc-llm, 11.88 s for
-a046d53 and 12.61 s for ds4. Each ran three times in rotating order,
-using a 4,096-token allocation and the same 20 GiB budget. The pcc-llm
-drivers were already compiled. All produced `17`. This includes startup
-and JSON output for pcc-llm. A fresh driver build took about 30 s extra.
-
-Full greedy answers to three short prompts matched ds4, covering the
-Chinese question above, a Python list comprehension and a division word
-problem. These are regression checks on specific prompts.
-
-In a separate run with one loaded session, `reset()` between requests
-and a 64-position prefill cap, the time from calling `generate` to the
-first token callback was 9.84 s for that Chinese prompt, 3.26 s on
-immediate repetition and 4.79 s when repeated after two other prompts.
-All three answers matched. Those times exclude initial session setup.
-A new process streaming the complete answer with `--stream` produced
-its first byte at 11.66 s and finished at 16.10 s in one trial.
+Three short greedy chat answers also matched the saved ds4 outputs.
+The questions covered multiplication and geography in Chinese, a Python
+list comprehension and a division word problem. These regression checks
+do not establish general quality. For the prior release's separate
+short-request measurements see [the 7e8eefd measurements](https://github.com/allstoalls/pcc-llm/blob/7e8eefd6f932a0bcecea22ce3299b3ba13cac6f5/docs/flash.md#short-requests).

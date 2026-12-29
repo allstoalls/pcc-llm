@@ -78,16 +78,19 @@ inline Eight down_block(device const uchar *b, uint lane) {
     float d = half_at(b+80);
     float4 u,v;
     if (d < 0) {
-        auto q = b+5*group;
-        ulong code = ulong(q[0]) | (ulong(q[1])<<8) | (ulong(q[2])<<16)
-                   | (ulong(q[3])<<24) | (ulong(q[4])<<32);
-        #pragma unroll
-        for (uint j=0; j<8; ++j) {
-            uint i = (lane%2)*8+j;
-            uint shift = i/2*5-((i&1) ? 0 : 3);
-            uint k = !i ? code&3 : ((i&1) ? 4 : 36)+((code>>shift)&31);
-            if (j<4) u[j] = down_grid[k]; else v[j-4] = down_grid[k];
-        }
+        auto q = b+5*group+2*(lane&1);
+        uint code = uint(q[0]) | (uint(q[1])<<8) | (uint(q[2])<<16);
+        // Align each lane to the first 5-bit window. Symbol zero has
+        // no predecessor, while symbol eight needs three earlier bits.
+        uint bits = (lane&1) ? code>>1 : code<<3;
+        u=float4(down_grid[(lane&1) ? 36+(bits&31) : code&3],
+                 down_grid[4+((bits>>3)&31)],
+                 down_grid[36+((bits>>5)&31)],
+                 down_grid[4+((bits>>8)&31)]);
+        v=float4(down_grid[36+((bits>>10)&31)],
+                 down_grid[4+((bits>>13)&31)],
+                 down_grid[36+((bits>>15)&31)],
+                 down_grid[4+((bits>>18)&31)]);
         return {u,v,-half_at(b+80+2*(group/8))};
     }
     auto q = reinterpret_cast<device const uchar4 *>(b+16+32*(group/8)+8*(lane%4));
@@ -132,6 +135,68 @@ inline void expert_rows(device const uchar *E, device float *a, constant uint *p
             uint slot=uint(jobs[t]);
             if (down) a[p[2]+slot*5120+row]=value;
             else a[p[2]+slot*2304+row]=swiglu(value,other)*a[p[3]+slot];
+        }
+    }
+}
+// Normalization has already rounded every component to BF16. Retain
+// the high words in the retired shared gate/up workspace. This is a
+// storage change only. Per-lane products still accumulate in float.
+kernel void pack_input(ARGS) {
+    uint i=g.y*5120+256*g.x+tid;
+    reinterpret_cast<device ushort *>(a+p[1])[i]=ushort(as_type<uint>(a[p[0]+i])>>16);
+}
+kernel void wide_up(ARGS) {
+    uint row=4*g.x+sg;
+    auto jobs=a+p[4]+16*g.y;
+    auto w=E+ulong(a[p[0]+uint(jobs[0])])*9953280ul+row*1320;
+    auto src=reinterpret_cast<device const ushort4 *>(a+p[1]);
+    uint offsets[16];
+    #pragma unroll
+    for(uint t=0;t<16;t++) offsets[t]=(uint(max(jobs[t],0.f))/6)*1280+2*lane;
+    float gate[16]={0}, up[16]={0};
+    for(uint i=0;i<20;i++) {
+        Eight l=up_block(w+66*i,lane),r=up_block(w+3041280+66*i,lane);
+        #pragma unroll
+        for(uint t=0;t<16;t++) {
+            uint at=offsets[t]+64*i;
+            float4 x=as_type<float4>(uint4(src[at])<<16);
+            float4 y=as_type<float4>(uint4(src[at+1])<<16);
+            gate[t]+=product(l,x,y);
+            up[t]+=product(r,x,y);
+        }
+    }
+    #pragma unroll
+    for(uint t=0;t<16;t++) {
+        float v=simd_sum(gate[t]),u=simd_sum(up[t]);
+        if(!lane && jobs[t]>=0) {
+            uint slot=uint(jobs[t]);
+            a[p[2]+slot*2304+row]=swiglu(v,u)*a[p[3]+slot];
+        }
+    }
+}
+// The second half of a padded input strip may have no destinations.
+kernel void wide_down(ARGS) {
+    uint row=8*g.x+2*sg;
+    auto jobs=a+p[3]+8*g.y;
+    if(jobs[0]<0) return;
+    auto w=E+ulong(a[p[0]+uint(jobs[0])])*9953280ul+6082560+row*756;
+    float2 sums[8]={0};
+    for (uint i=0;i<9;i++) {
+        Eight l=down_block(w+84*i,lane), r=down_block(w+756+84*i,lane);
+        #pragma unroll
+        for(uint t=0;t<8;t++) {
+            if(jobs[t]<0) continue;
+            auto in=reinterpret_cast<device const float4 *>(a+p[1]+uint(jobs[t])*2304);
+            float4 x=in[64*i+2*lane], y=in[64*i+2*lane+1];
+            sums[t]+=float2(product(l,x,y),product(r,x,y));
+        }
+    }
+    #pragma unroll
+    for(uint t=0;t<8;t++) {
+        float2 v=simd_sum(sums[t]);
+        if(!lane && jobs[t]>=0) {
+            auto out=a+p[2]+uint(jobs[t])*5120+row;
+            out[0]=v.x; out[1]=v.y;
         }
     }
 }
@@ -192,31 +257,36 @@ kernel void q8(ARGS) {
         if (!lane) a[p[2]+(g.y*batch+t)*m+r]=p[8] ? bf(val) : val;
     }
 }
-// Share inputs over a pair of rows and weights over eight positions.
-// Keep the same lane assignment and reduction order as the 4-token path.
+// Reuse both input and weight vectors across four rows and positions.
+// Lane assignment and reduction order match the single-row path.
+
 kernel void q8_tile(ARGS) {
-    uint r=g.x*8+2*sg, n=p[3], m=p[4], pitch=n*p[7];
-    uint base=p[1]+g.y*8*pitch+(r/(m/p[7]))*n;
+    constexpr uint R=4, N=4;
+    uint r=(4*g.x+sg)*R, n=p[3], m=p[4], pitch=n*p[7];
+    uint base=p[1]+g.y*N*pitch+(r/(m/p[7]))*n;
     auto w=D+4ul*p[0]+ulong(r)*(n/32)*34;
-    float2 sums[8]={0};
+    float sums[N*R]={0};
     for(uint j=lane/8;j<n/32;j+=4) {
-        auto b=w+j*34;
-        auto other=b+(n/32)*34;
-        float4 v0=float4(reinterpret_cast<device const packed_char4 *>(b+2)[lane%8])*half_at(b);
-        float4 v1=float4(reinterpret_cast<device const packed_char4 *>(other+2)[lane%8])*half_at(other);
+        float4 v[R];
         #pragma unroll
-        for(uint t=0;t<8;t++) {
+        for(uint k=0;k<R;k++) {
+            auto b=w+(k*(n/32)+j)*34;
+            v[k]=float4(reinterpret_cast<device const packed_char4 *>(b+2)[lane%8])*half_at(b);
+        }
+        #pragma unroll
+        for(uint t=0;t<N;t++) {
             float4 x=reinterpret_cast<device const float4 *>(a+base+t*pitch)[j*8+lane%8];
-            sums[t]+=float2(dot(v0,x),dot(v1,x));
+            #pragma unroll
+            for(uint k=0;k<R;k++) sums[t*R+k]+=dot(v[k],x);
         }
     }
     #pragma unroll
-    for(uint t=0;t<8;t++) {
-        float2 v=simd_sum(sums[t]);
-        uint index=p[2]+(g.y*8+t)*m+r;
-        if(!lane) {
-            a[index]=p[8] ? bf(v.x) : v.x;
-            a[index+1]=p[8] ? bf(v.y) : v.y;
+    for(uint t=0;t<N;t++) {
+        #pragma unroll
+        for(uint k=0;k<R;k++) {
+            float v=simd_sum(sums[t*R+k]);
+            uint index=p[2]+(g.y*N+t)*m+r+k;
+            if(!lane) a[index]=p[8] ? bf(v) : v;
         }
     }
 }
@@ -487,53 +557,93 @@ inline float2 value_at(device const float *row, uint i) {
     return as_type<float2>(uint2(v)<<16);
 }
 
-kernel void attention(ARGS) {
+// Share each indirect KV row across four heads for prefill. Keep one
+// head per group during decode so the device has enough groups to run.
+template<uint H>
+inline void attend(device const uchar *D, device float *a, constant uint *p,
+                   uint3 g,uint tid,uint sg,uint lane,threadgroup uint *rows,
+                   threadgroup float *scores,threadgroup float *peaks,threadgroup float *sums) {
     uint end=p[5]+g.y+1, window=min(end,128u), extra=p[6] ? end/p[6] : 0u;
     uint count=window+min(extra,512u);
     auto indices=a+p[8]+g.y*512;
-    auto q=reinterpret_cast<device const float4 *>(a+p[0]+(g.y*64+g.x)*512);
-    threadgroup float scores[640], peaks[8], sums[8];
-    // Resolve each indirect row once, shared by all 256 value lanes.
-    threadgroup uint rows[640];
+    uint head=g.x*H, base=(g.y*64+head)*512;
+    auto q=reinterpret_cast<device const float4 *>(a+p[0]+base);
     for(uint j=tid;j<count;j+=256) rows[j]=cache_row(p,indices,end,window,extra,j);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float sink=weights(D,p[4])[g.x];
-    float high=sink;
+    float high[H],sink[H];
+    #pragma unroll
+    for(uint h=0;h<H;h++) high[h]=sink[h]=weights(D,p[4])[head+h];
     for(uint j=sg;j<count;j+=8) {
         auto k=reinterpret_cast<device const ushort4 *>(a+rows[j]);
-        float s=0;
-        for(uint d=lane;d<128;d+=32) s+=dot(q[d],as_type<float4>(uint4(k[d])<<16));
-        s=simd_sum(s)*rsqrt(512.f);
-        if(!lane) scores[j]=s;
-        high=max(high,s);
+        float dots[H]={0};
+        #pragma unroll
+        for(uint i=0;i<4;i++) {
+            uint d=lane+32*i;
+            float4 v=as_type<float4>(uint4(k[d])<<16);
+            #pragma unroll
+            for(uint h=0;h<H;h++) dots[h]+=dot(q[h*128+d],v);
+        }
+        #pragma unroll
+        for(uint h=0;h<H;h++) {
+            float s=simd_sum(dots[h])*rsqrt(512.f);
+            if(!lane) scores[h*640+j]=s;
+            high[h]=max(high[h],s);
+        }
     }
-    if(!lane) peaks[sg]=high;
+    if(!lane) {
+        #pragma unroll
+        for(uint h=0;h<H;h++) peaks[h*8+sg]=high[h];
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-    high=simd_max(lane<8 ? peaks[lane] : sink);
-    float total=0;
-    for(uint j=tid;j<count;j+=256) {
-        float e=exp(scores[j]-high);
-        scores[j]=e;
-        total+=e;
+    float total[H];
+    #pragma unroll
+    for(uint h=0;h<H;h++) {
+        high[h]=simd_max(lane<8 ? peaks[h*8+lane] : sink[h]);
+        float sum=0;
+        for(uint j=tid;j<count;j+=256) {
+            float e=exp(scores[h*640+j]-high[h]);
+            scores[h*640+j]=e;
+            sum+=e;
+        }
+        sum=simd_sum(sum);
+        if(!lane) sums[h*8+sg]=sum;
     }
-    total=simd_sum(total);
-    if(!lane) sums[sg]=total;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    total=simd_sum(lane<8 ? sums[lane] : 0.f)+exp(sink-high);
-    float2 result=0;
+    #pragma unroll
+    for(uint h=0;h<H;h++)
+        total[h]=simd_sum(lane<8 ? sums[h*8+lane] : 0.f)+exp(sink[h]-high[h]);
+    float2 result[H]={};
     uint j=0;
     for(;j+3<count;j+=4) {
-        float2 v0=value_at(a+rows[j],tid);
-        float2 v1=value_at(a+rows[j+1],tid);
-        float2 v2=value_at(a+rows[j+2],tid);
-        float2 v3=value_at(a+rows[j+3],tid);
-        result+=scores[j]*v0;
-        result+=scores[j+1]*v1;
-        result+=scores[j+2]*v2;
-        result+=scores[j+3]*v3;
+        float2 v0=value_at(a+rows[j],tid), v1=value_at(a+rows[j+1],tid);
+        float2 v2=value_at(a+rows[j+2],tid), v3=value_at(a+rows[j+3],tid);
+        #pragma unroll
+        for(uint h=0;h<H;h++) {
+            result[h]+=scores[640*h+j]*v0;
+            result[h]+=scores[640*h+j+1]*v1;
+            result[h]+=scores[640*h+j+2]*v2;
+            result[h]+=scores[640*h+j+3]*v3;
+        }
     }
-    for(;j<count;j++) result+=scores[j]*value_at(a+rows[j],tid);
-    auto out=reinterpret_cast<device float2 *>(a+p[3]+(g.y*64+g.x)*512);
-    out[tid]=result/total;
+    for(;j<count;j++) {
+        float2 v=value_at(a+rows[j],tid);
+        #pragma unroll
+        for(uint h=0;h<H;h++) result[h]+=scores[640*h+j]*v;
+    }
+    auto out=reinterpret_cast<device float2 *>(a+p[3]+base);
+    #pragma unroll
+    for(uint h=0;h<H;h++) out[h*256+tid]=result[h]/total[h];
+}
+
+kernel void attention(ARGS) {
+    threadgroup uint rows[640];
+    threadgroup float scores[640], peaks[8], sums[8];
+    attend<1>(D,a,p,g,tid,sg,lane,rows,scores,peaks,sums);
+}
+
+kernel void attention_tile(ARGS) {
+    threadgroup uint rows[640];
+    threadgroup float scores[4*640], peaks[4*8], sums[4*8];
+    attend<4>(D,a,p,g,tid,sg,lane,rows,scores,peaks,sums);
 }
 """

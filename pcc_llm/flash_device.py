@@ -259,7 +259,7 @@ def flash_process(ctx, state, h, plan, src) -> i64:
         out: i64 = load_i64(command, 32)
         length: i64 = load_i64(command, 40)
         early: i64 = load_i64(command, 48)
-        if n < 0 or n > 4096 or ops < 0 or ops > 512 or early < 0 or early > ops:
+        if n < 0 or n > 100000 or ops < 0 or ops > 512 or early < 0 or early > ops:
             return 12
         if begin < 0 or size < 0 or size > cap - begin or out < 0 or length < 0 or length > cap - out:
             return 13
@@ -298,7 +298,9 @@ def flash_main() -> i64:
         return 3
     ctx = load_ptr(slot, 0)
     state = calloc(1, 584 + regions * 32)
-    plan = calloc(1, 4096 * 32 + 512 * 128)
+    # One tile can request 4096 * 24 Engram rows and 384 * 3
+    # expert matrices in the same independent transfer phase.
+    plan = calloc(1, 100000 * 32 + 512 * 128)
     src = calloc(1, size + 1)
     status: i64 = 4
     if ptr_is_null(state) == 0 and ptr_is_null(plan) == 0 and ptr_is_null(src) == 0:

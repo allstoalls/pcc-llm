@@ -169,7 +169,7 @@ def test_stream_mixed_blocks_and_short_read(tmp_path):
     path = tmp_path/"expert"
     path.write_bytes(gate*2304+up*2304+down*5120)
     names = re.findall(r"kernel void (\w+)\(", flash_kernels.KERNELS)
-    x = [rng.uniform(-1., 1.) for _ in range(5120)]
+    x = [rng.randrange(-128, 129)/128 for _ in range(5120)]
     value = min(10, math.sumprod(g, x))
     mid = value/(1+math.exp(-value))*max(-10, min(10, math.sumprod(u, x)))
     expected = math.sumprod(d, [mid]*2304)
@@ -177,12 +177,20 @@ def test_stream_mixed_blocks_and_short_read(tmp_path):
         file = SimpleNamespace(stream=source, size=EXPERT_BYTES)
         device = FlashDevice(file, (4096, EXPERT_BYTES, 1 << 20), flash_kernels.source(), names)
         try:
-            for kernel in ("tile", "routed"):
-                device.add(kernel+"_up", (576, 1, 1), 128, 0, 8, 5128, 1, 4)
-                device.add(kernel+"_down", (1280, 1, 1), 128, 0, 5128, 8192, 4)
-                data = struct.pack("<5128f", 0, 1, 0, 0, 0, -1, -1, -1, *x)
-                out = device.run([(0, 1, 0, EXPERT_BYTES)], data, out=8192, count=1)
-                assert struct.unpack("<f", out)[0] == pytest.approx(expected, abs=2e-5, rel=2e-5)
+            reference = None
+            for kernel in ("tile", "routed", "wide"):
+                wide = kernel == "wide"
+                if wide:
+                    device.add("pack_input", (20, 1, 1), 256, 20, 8192)
+                device.add(kernel+"_up", (576, 1, 1), 128, 0, 8192 if wide else 20, 12288, 1, 4)
+                grid = (640, 2, 1) if wide else (1280, 1, 1)
+                device.add(kernel+"_down", grid, 128, 0, 12288, 16384, 4)
+                data = struct.pack("<5140f", 0, 1, 0, 0, 0, *([-1]*15), *x)
+                out = device.run([(0, 1, 0, EXPERT_BYTES)], data, out=16384, count=5120)
+                assert struct.unpack_from("<f", out)[0] == pytest.approx(expected, abs=2e-5, rel=2e-5)
+                if reference is None:
+                    reference = out
+                assert out == reference
             path.write_bytes(b"short")
             with pytest.raises(RuntimeError, match="status 15"):
                 device.run([(0, 1, 0, 512)])
@@ -285,7 +293,7 @@ def test_mapped_projections_match_the_original_reduction(tmp_path):
 
     rng = random.Random(4096)
     width = 256
-    q8 = b"".join(struct.pack("<e", .03125)+rng.randbytes(32) for _ in range(8*width//32))
+    q8 = b"".join(struct.pack("<e", .03125)+rng.randbytes(32) for _ in range(16*width//32))
     dense = struct.pack("<2048e", *(rng.uniform(-1., 1.) for _ in range(8*width)))
     data = struct.pack("<2048f", *(rng.uniform(-1., 1.) for _ in range(8*width)))
     path = tmp_path/"matrices"
@@ -297,13 +305,145 @@ def test_mapped_projections_match_the_original_reduction(tmp_path):
         file = SimpleNamespace(stream=stream, size=path.stat().st_size)
         device = FlashDevice(file, (4096, 4096, 16384), flash_kernels.source(), names, regions=regions)
         try:
-            for key, y, groups in (("q8", 2048, (2, 2, 1)), ("q8_tile", 2112, (1, 1, 1))):
-                device.add(key, groups, 128, DenseRef(1, 0), 0, y, width, 8, 8, 4, 1, 0)
+            for key, y, groups in (("q8", 2048, (4, 1, 1)), ("q8_tile", 2112, (1, 1, 1))):
+                device.add(key, groups, 128, DenseRef(1, 0), 0, y, width, 16, 4, 4, 1, 0)
             for key, y, groups in (("dense", 2176, (2, 8, 1)), ("dense_tile", 2240, (2, 1, 1))):
                 device.add(key, groups, 128, DenseRef(2, 0), 0, y, width, 8, 0)
             results = device.run(upload=data, out=2048, count=4*64)
             assert results[:256] == results[256:512]
             assert results[512:768] == results[768:]
             assert results[:256] != results[512:768]
+        finally:
+            device.close()
+
+
+def test_engram_prefetch_schedule_and_sparse_fallback():
+    from collections import Counter, defaultdict
+
+    from pcc_llm.flash_metal import Arena
+
+    batch = 2048
+    arena = Arena(batch, batch)
+    received = Counter()
+    expert_layers = set()
+    cache = SlotCache(None, 768*EXPERT_BYTES, batch)
+    cache.table = SimpleNamespace(spans=lambda layer, i: [
+        SimpleNamespace(offset=(layer*384+i)*EXPERT_BYTES, size=EXPERT_BYTES)])
+
+    class Device:
+        def __init__(self):
+            self.ops = bytearray()
+            self.layer = 0
+
+        def begin_tile(self, n, prefetch):
+            assert prefetch and n == batch
+
+        def add(self, name, grid, threads, *args):
+            self.ops.extend(bytes(128))
+
+        def run(self, reads=(), upload=b"", at=0, out=0, count=0, early=0):
+            for offset, buf, dst, length in reads:
+                if buf == 1 and early and count:
+                    expert_layers.add(offset//(384*EXPERT_BYTES))
+                if buf == 2 and length == 264:
+                    received[self.layer] += 1
+                    assert early == len(self.ops)//128
+                    start = 0 if self.layer == 0 else 2*batch*(self.layer-2)
+                    assert dst == arena.rows*4+(start+received[self.layer]-1)*264
+            self.ops.clear()
+            if count == 6*batch:
+                # Dense throughout, except for one sparse router. Its
+                # successor must be demand-loaded even with ample slots.
+                limit = 6 if self.layer == 20 else 384
+                self.layer += 1
+                return struct.pack(f"<{count}f", *(i % limit for i in range(count)))
+
+    def rows(layer, history, ids, dst):
+        for j in range(24*len(ids)):
+            yield (j*264, 2, dst+j*264, 264)
+
+    model = FlashSession.__new__(FlashSession)
+    model.a, model.cache, model.device = arena, cache, Device()
+    model.tokens, model.context = [], batch
+    model.layout = SimpleNamespace(embedding=0, dense=defaultdict(int), engram_reads=rows)
+    model._tile([0]*batch, False)
+    assert received == {0: 24*batch, **dict.fromkeys(range(2, 14), 2*batch)}
+    assert expert_layers == set(range(32)) - {21}
+
+
+def test_next_layer_reads_keep_pending_slots_live_and_count_unused_predictions():
+    cache = SlotCache(None, 768*EXPERT_BYTES, 4096)
+    cache.table = SimpleNamespace(spans=lambda layer, i: [
+        SimpleNamespace(offset=(layer*384+i)*EXPERT_BYTES, size=EXPERT_BYTES)])
+    assert len(cache.prefetch(0, [])) == 384
+    active, reads = cache.plan(0, list(range(300))*8, 0)
+    assert not reads and cache.misses == cache.useful == 300
+    assert cache.hits == 2100 and cache.prefetched == 384
+    assert len(cache.prefetch(1, active)) == 384
+    next_ids, reads = cache.plan(1, list(range(384)), 0)
+    assert not reads and not set(active).intersection(next_ids)
+    # Every slot has data. The bank still in use must survive the next
+    # replacement even when the other bank must be entirely recycled.
+    jobs = cache.prefetch(2, next_ids)
+    assert len(jobs) == 384
+    assert {j[2]//EXPERT_BYTES for j in jobs}.isdisjoint(next_ids)
+    assert all(cache.live[1, i] == slot for i, slot in enumerate(next_ids))
+    assert cache.prefetch(2, next_ids) == []
+    assert cache.prefetched == 1152
+    cache.restart(4096)
+    assert cache.scores[2, 0] == 0
+    assert cache.scores[1, 0] > 0
+    assert cache.prefetched-cache.useful == 468
+    small = SlotCache(None, 400*EXPERT_BYTES, 4096)
+    assert small.prefetch(1, range(17)) == []
+    assert not small.live
+
+
+def test_wide_strips_never_mix_experts_and_fit_in_arena():
+    from pcc_llm.flash_metal import Arena
+
+    for count in (2048, 4096):
+        slots = list(range(383))+[383]*(count*6-383)
+        order, waves = route_waves(slots, [], 16)
+        assert len(waves) == 1
+        assert sorted(i for i in order if i >= 0) == list(range(len(slots)))
+        for i in range(0, len(order), 16):
+            assert order[i] >= 0
+            assert len({slots[t] for t in order[i:i+16] if t >= 0}) == 1
+        arena = Arena(count, 4608)
+        assert arena.gate+count*2560 <= arena.mid
+        assert arena.chosen+len(slots)+len(order) <= arena.gain
+
+
+@pytest.mark.metal
+def test_grouped_attention_reuses_kv_without_changing_the_reduction(tmp_path):
+    import re
+
+    from pcc_llm import flash_kernels
+    from pcc_llm.flash_stream import FlashDevice
+
+    # The first query sees 512 compressed rows. The second must use the
+    # indirect list. Both queries share a ring with wrapped raw positions.
+    path = tmp_path/"sinks"
+    path.write_bytes(struct.pack("<64f", *(i/100 for i in range(64))))
+    names = re.findall(r"kernel void (\w+)\(", flash_kernels.KERNELS)
+    rng = random.Random(4096)
+    n = 2*64*512
+    queries = struct.pack(f"<{n}f", *(rng.uniform(-1., 1.) for _ in range(n)))
+    raw, latent = 2*n, 2*n+129*256
+    indices = latent+513*256
+    with path.open("rb") as stream:
+        file = SimpleNamespace(stream=stream, size=path.stat().st_size)
+        device = FlashDevice(file, (4096, 4096, 2 << 20), flash_kernels.source(), names)
+        try:
+            codes = [rng.randrange(0x3d80, 0x3f80) for _ in range((indices-raw)*2)]
+            kv = struct.pack(f"<{len(codes)}H", *codes)
+            rows = struct.pack("<1024f", *(list(range(512))+list(range(512, 0, -1))))
+            device.run([(0, 0, 0, 256)], kv+rows, raw)
+            for key, groups, at in (("attention", 64, 0), ("attention_tile", 16, n)):
+                device.add(key, (groups, 2, 1), 256, at, raw, latent, at, 0, 511, 1, 129, indices)
+            result = device.run(upload=queries*2, count=n*2)
+            assert result[:4*n] == result[4*n:]
+            assert result[:4*n] != queries
         finally:
             device.close()

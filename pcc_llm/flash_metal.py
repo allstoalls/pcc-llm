@@ -3,6 +3,7 @@
 import math
 import re
 import struct
+from itertools import islice
 from array import array
 
 from . import flash_kernels
@@ -120,7 +121,9 @@ class FlashSession:
         op = dev.add
         n, pos = len(ids), len(self.tokens)
         end = pos+n
-        dev.begin_tile(n)
+        wide = n >= 2048
+        pipeline = wide and self.cache.capacity >= 2*384
+        dev.begin_tile(n, prefetch=pipeline)
         op("embed", (20, n, 1), 256, a.tokens, a.h, a.ffn)
         # Only the requested 10 KiB rows of the 1.23 GiB table are needed.
         dev.run(sorted((self.layout.embedding+t*10240, 2, a.tokens*4+i*10240, 10240)
@@ -136,8 +139,8 @@ class FlashSession:
         def q8(name, x, y, cols, rows, *, groups=1, rounded=True, count=n):
             if count == 1:
                 kernel, lanes, chunk = "q8_mv", 8, 1
-            elif count % 8 == 0:
-                kernel, lanes, chunk = "q8_tile", 8, 8
+            elif count % 8 == 0 and rows % 16 == 0:
+                kernel, lanes, chunk = "q8_tile", 16, 4
             else:
                 kernel, lanes, chunk = "q8", 4, min(count, 4)
             op(kernel, (rows//lanes, (count+chunk-1)//chunk, 1), 128,
@@ -163,15 +166,33 @@ class FlashSession:
         # with the first half of i+1. Only router IDs cross the device boundary.
         pending, slot_ids, early = [], b"", 0
         owner = 0
+        slots = ()
+        next_rows = None
         for layer, ratio in enumerate(RATIOS):
             prefix = f"blk.{layer}."
-            reads = pending
+            # Large tiles usually select most experts. Reserve the next
+            # bank before submitting the previous FFN and current router.
+            # Their slots cannot be recycled until this submission retires.
+            # Leave the final two four-layer index groups demand-loaded
+            # so decode starts with the hot experts rather than guesses.
+            # Use the preceding layer's coverage as a bandwidth guard.
+            # A sparse tile remains on the selected-expert path.
+            ahead = (pipeline and not pending and layer < INDEX_SOURCES[-2]
+                     and (not layer or len(set(slots)) >= 192))
+            reads = self.cache.prefetch(layer, slots) if ahead else list(pending)
+            # Engram layer 1 releases the row buffer before layer 2.
+            # Spread the 24 rows per token for layer 14 across layers
+            # 2..13 instead of stalling on one large random read burst.
+            if pipeline:
+                if layer == 0:
+                    reads += sorted(self.layout.engram_reads(1, self.tokens, ids, a.rows*4))
+                elif 2 <= layer < 14:
+                    if layer == 2:
+                        next_rows = self.layout.engram_reads(14, self.tokens, ids, a.rows*4)
+                    reads += sorted(islice(next_rows, 2*n))
+            elif layer in ENGRAM:
+                reads = reads + sorted(self.layout.engram_reads(layer, self.tokens, ids, a.rows*4))
             if layer in ENGRAM:
-                rows = sorted(self.layout.engram_reads(layer, self.tokens, ids, a.rows*4))
-                reads = reads+rows
-                while len(reads) > 4096:
-                    dev.run(reads[:4096], slot_ids, a.chosen, early=early)
-                    reads, slot_ids, early = reads[4096:], b"", 0
                 op("engram", (24, n, 1), 256, a.rows, a.features)
                 dense("engram_kv", a.features, a.injection, 6144, 25600)
                 op("inject", (4, n, 1), 32, a.h, a.injection, w("engram_q_norm"), w("engram_k_norm"))
@@ -211,7 +232,8 @@ class FlashSession:
                 op("index_score", ((end//ratio+3)//4, n, 1), 128, a.index[owner],
                    a.index_q, a.index_w, a.scores, pos, ratio, self.context)
                 op("index_top", (1, n, 1), 32, a.scores, a.indices, pos, ratio, self.context)
-            op("attention", (64, n, 1), 256, a.query, raw, a.latent.get(owner, 0),
+            kind, heads = ("attention_tile", 16) if n >= 8 else ("attention", 64)
+            op(kind, (heads, n, 1), 256, a.query, raw, a.latent.get(owner, 0),
                a.heads, w("attn_sinks"), pos, ratio, a.ring, a.indices)
             rotate(a.heads, a.heads, 64, inverse=True)
             q8("attn_output_a", a.heads, a.groups, 4096, 8192, groups=8)
@@ -220,6 +242,8 @@ class FlashSession:
             hc("ffn", a.att, a.ffn)
             dense("ffn_gate_inp", a.x, a.routing, 5120, 384, f32=True)
             op("routes", (1, n, 1), 32, a.routing, weights[prefix+"exp_probs_b.bias"], a.chosen, a.gain)
+            if pipeline and reads and not pending:
+                early = len(dev.ops)//128
             chosen = dev.run(reads, slot_ids, a.chosen, out=a.chosen, count=n*6, early=early)
             experts = [int(x) for x in struct.unpack(f"<{n*6}f", chosen)]
             slots, loads = self.cache.plan(layer, experts, pos)
@@ -229,7 +253,14 @@ class FlashSession:
             q8("ffn_up_shexp", a.x, a.up, 5120, 2304)
             op("shared_gate", (9, n, 1), 256, a.gate, a.up)
             q8("ffn_down_shexp", a.gate, a.out, 2304, 5120)
-            width, kernel = (4, "tile") if n >= 32 else (1, "routed")
+            if wide:
+                # The gate and up allocations together hold the packed
+                # input, which must survive every expert wave.
+                op("pack_input", (20, n, 1), 256, a.x, a.gate)
+                width, kernel, source = 16, "wide", a.gate
+            else:
+                source = a.x
+                width, kernel = (4, "tile") if n >= 32 else (1, "routed")
             order, waves = route_waves(slots, loads, width)
             slot_ids = struct.pack(f"<{len(slots)+len(order)}f", *slots, *order)
             early, pending = 0, []
@@ -243,8 +274,9 @@ class FlashSession:
                         pending = incoming
                 if length:
                     order_at = a.chosen+n*6+first
-                    op(kernel+"_up", (576, length//width, 1), 128, a.chosen, a.x, a.mid, a.gain, order_at)
-                    op(kernel+"_down", (1280, length//width, 1), 128, a.chosen, a.mid, a.down, order_at)
+                    op(kernel+"_up", (576, length//width, 1), 128, a.chosen, source, a.mid, a.gain, order_at)
+                    down_grid = (640, length//8, 1) if wide else (1280, length//width, 1)
+                    op(kernel+"_down", down_grid, 128, a.chosen, a.mid, a.down, order_at)
             op("expand", (20, n, 1), 256, a.h, a.ffn, a.out, a.down)
         self.tokens.extend(ids)
         if final:
@@ -281,6 +313,8 @@ class FlashSession:
         if count < 1 or len(self.tokens)+len(tokens)+count > self.context:
             raise ValueError("invalid Flash generation budget")
         hits, misses = self.cache.hits, self.cache.misses
+        prefetched = getattr(self.cache, "prefetched", 0)
+        useful = getattr(self.cache, "useful", 0)
         start = time.perf_counter()
         scores = self.append(tokens)
         generated = []
@@ -304,4 +338,6 @@ class FlashSession:
             "prefill_tps": len(tokens)/(first-start), "decode_steps": steps,
             "decode_seconds": stop-first, "decode_tps": steps/(stop-first) if steps else None,
             "expert_hits": self.cache.hits-hits, "expert_misses": self.cache.misses-misses,
+            "expert_prefetched": getattr(self.cache, "prefetched", 0)-prefetched,
+            "expert_prefetch_used": getattr(self.cache, "useful", 0)-useful,
         }

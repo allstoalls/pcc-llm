@@ -41,11 +41,11 @@ class FlashDevice:
             fcntl.fcntl(fd, fcntl.F_RDAHEAD, 0)
             guard.pop_all()
 
-    def begin_tile(self, count):
-        # The inherited descriptor shares these flags. Large tiles reuse
-        # filesystem pages. Bypass the second working set for sparse reads
-        # in short prompts and decode.
-        direct = count <= 64
+    def begin_tile(self, count, *, prefetch=False):
+        # The inherited descriptor shares these flags. Bypass the extra
+        # filesystem working set for full bank transfers and sparse reads.
+        # Intermediate prompt sizes can reuse pages across demand waves.
+        direct = prefetch or count <= 64
         if direct != self.direct:
             import fcntl
             fcntl.fcntl(self.fd, fcntl.F_NOCACHE, int(direct))
@@ -98,7 +98,7 @@ class FlashDevice:
 
     def run(self, reads=(), upload=b"", at=0, out=0, count=0, early=0):
         # File and buffer ranges are in bytes. Arena offsets are in words.
-        if len(reads) > 4096 or len(self.ops) > 512 * 128:
+        if len(reads) > 100000 or len(self.ops) > 512 * 128:
             raise ValueError("oversized Flash command")
         data = bytearray(struct.pack("<7q", len(reads), len(self.ops) // 128,
                                      at * 4, len(upload), out * 4, count * 4, early))
