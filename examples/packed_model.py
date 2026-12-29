@@ -33,6 +33,13 @@ def describe(pack):
             cache = ExpertCache(pack, 1)
             result["layer_zero_expert_bytes"] = sum(s.size for s in cache.spans(0, 0))
             result["layer_zero_experts"] = pack.weights[name].shape[0]
+    if pack.architecture == "deepseek41" and pack.format == "GGUF":
+        # Engram embeddings stay on disk. Their projection weights do not.
+        routed = sum(w.span.size for k, w in pack.weights.items()
+                     if k.endswith((".ffn_gate_exps.weight", ".ffn_up_exps.weight", ".ffn_down_exps.weight")))
+        engram = sum(w.span.size for k, w in pack.weights.items() if k.endswith(".engram_embd.weight"))
+        result.update(engram_table_bytes=engram, routed_expert_bytes=routed,
+                      other_tensor_bytes=result["indexed_tensor_bytes"] - routed - engram)
     return result
 
 

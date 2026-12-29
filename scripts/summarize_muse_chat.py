@@ -91,14 +91,78 @@ def summarize(rows, width=20, target=10.0):
     }
 
 
+def phase_counters(rows, samples):
+    """Join contiguous device counter deltas to the wall-clock span of each phase."""
+    previous = None
+    for sample in samples:
+        start, end = sample["from_ns"], sample["to_ns"]
+        if start >= end or (previous is not None and start != previous):
+            raise ValueError("expected contiguous, ordered counter samples")
+        previous = end
+        values = [sample["GPU Energy"], sample["RD"], sample["WR"]]
+        for key in ("PZRSDNCY", "PWRCTRL"):
+            values.extend(sample.get(key, {}).values())
+        if not all(math.isfinite(v) and v >= 0 for v in values):
+            raise ValueError("invalid counter delta")
+
+    def measure(steps):
+        start = steps[0]["start_ns"]
+        end = steps[-1]["start_ns"] + steps[-1]["elapsed_ns"]
+        if end <= start or not samples or start < samples[0]["from_ns"] or end > samples[-1]["to_ns"]:
+            raise ValueError("counter samples must cover each phase")
+        count = sum(step["count"] for step in steps)
+        energy = reads = writes = 0
+        states = {"PZRSDNCY": {}, "PWRCTRL": {}}
+        for sample in samples:
+            lo, hi = sample["from_ns"], sample["to_ns"]
+            overlap = min(hi, end) - max(lo, start)
+            if overlap <= 0:
+                continue
+            # Only the boundary samples can straddle another phase.
+            weight = overlap / (hi - lo)
+            energy += sample["GPU Energy"] * weight
+            reads += sample["RD"] * weight
+            writes += sample["WR"] * weight
+            for key, totals in states.items():
+                for state, delta in sample.get(key, {}).items():
+                    totals[state] = totals.get(state, 0) + delta * weight
+        result = {"positions": count, "gpu_watts": energy / (end - start),
+                  "gpu_joules_per_position": energy / 1e9 / count,
+                  "system_read_bytes_per_position": reads / count,
+                  "system_write_bytes_per_position": writes / count}
+        for key, totals in states.items():
+            total = sum(totals.values())
+            if total:
+                result[key] = {state: value / total for state, value in totals.items()}
+        return result
+
+    reports = []
+    for row in rows:
+        if "metal_samples" not in row:
+            raise ValueError("counter alignment requires --profile-metal")
+        profile_totals(row)
+        split = row["timing"]["prefill_positions"]
+        steps = row["metal_samples"]
+        prompt = [s for s in steps if s["position"] < split]
+        decode = steps[len(prompt):]
+        reports.append({"prefill": measure(prompt) if prompt else None,
+                        "decode": measure(decode) if decode else None})
+    return reports
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", type=Path, nargs="+")
     parser.add_argument("--interval", type=int, default=20)
     parser.add_argument("--target", type=float, default=10.0)
+    parser.add_argument("--counters", type=Path, help="External JSONL counter deltas for --profile-metal")
     args = parser.parse_args()
     rows = [json.loads(line) for path in args.files for line in path.read_text().splitlines()]
-    print(json.dumps(summarize(rows, args.interval, args.target)))
+    result = summarize(rows, args.interval, args.target)
+    if args.counters:
+        counters = [json.loads(line) for line in args.counters.read_text().splitlines()]
+        result["device_counters"] = phase_counters(rows, counters)
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":

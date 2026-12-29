@@ -124,6 +124,33 @@ def test_bad_gguf_tensor(tmp_path, shape, code, payload):
         pytest.fail("malformed tensor accepted")
 
 
+def test_ds41_tq_storage_and_expert_slices(tmp_path):
+    path = tmp_path/"mix.gguf"
+    tensors = [
+        ("blk.0.engram_embd.weight", (2, 264), 24, bytes(528)),
+        ("blk.0.engram_kv.weight", (1, 8), 1, bytes(16)),
+    ]
+    blocks = []
+    for i, (name, code, size) in enumerate([("gate", 128, 66), ("up", 128, 66), ("down", 129, 84)]):
+        block = bytes([i+1]) * (256 * size)
+        blocks.append(block)
+        tensors.append((f"blk.0.ffn_{name}_exps.weight", (2, 256, 256), code, bytes(len(block))+block))
+    path.write_bytes(gguf({"general.architecture": "deepseek41"}, tensors))
+    with open_pack(path) as pack:
+        info = describe(pack)
+        assert info["engram_table_bytes"] == 528
+        assert info["routed_expert_bytes"] == 2 * 256 * (66 + 66 + 84)
+        assert info["other_tensor_bytes"] == 16
+        size = info["layer_zero_expert_bytes"]
+        cache = ExpertCache(pack, size)
+        assert [w.encoding for w in cache.matrices(0, 1)] == ["TQ2", "TQ2", "TQ2_5"]
+        with cache.acquire(0, 1) as raw:
+            assert list(raw) == blocks
+    path.write_bytes(gguf({"general.architecture": "other"}, tensors))
+    with pytest.raises(ValueError, match="storage 128"), open_pack(path):
+        pytest.fail("private ds4 encoding accepted for unrelated architecture")
+
+
 def test_cache_failed_load_and_lru(tmp_path, monkeypatch):
     file = tmp_path / "moe"
     file.write_bytes(moe_image())

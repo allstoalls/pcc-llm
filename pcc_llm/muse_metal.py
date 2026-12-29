@@ -220,10 +220,27 @@ inline void store_projection(device float *arena, constant uint *p,
     }
 }
 
-// Projection keys use the low six bits for GGUF type + 1. Bit 6
-// pairs rows and bit 7 tiles positions. ATTENTION_KEY and NORM_KEY
-// have dedicated layouts. Bit 8 selects matrix prefill without pairing.
-// Zero selects the generic path.
+// Four SIMD groups share a 1 to 8 KiB IQ grid. Count uint4 vectors.
+inline uint grid_vectors(uint format) {
+    return format==16 ? 128 : format==17 ? 256 : format==22 ? 512 :
+           format==18 ? 64 : format==21 ? 128 : 0;
+}
+
+inline void stage_grid(device const uchar *table, threadgroup float4 *tile,
+                       uint3 tid, uint size) {
+    // The paired fallback has already doubled the output row index.
+    // Use the original thread coordinates for all 128 distinct workers.
+    uint worker = 32*(tid.y%4)+tid.x;
+    auto src = reinterpret_cast<device const uint4 *>(table);
+    auto dst = reinterpret_cast<threadgroup uint4 *>(tile);
+    for (uint i=worker; i<size; i+=128) dst[i] = src[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Projection keys use the low six bits for GGUF type + 1. Bit 6 pairs
+// rows and bit 7 tiles positions. With bit 8, bit 6 instead selects
+// four-row decode (set) or matrix prefill (clear). ATTENTION_KEY and
+// NORM_KEY have dedicated layouts. Zero selects the generic path.
 constant uint variant [[function_constant(0)]];
 
 kernel void muse(device const uchar *w [[buffer(0)]],
@@ -246,6 +263,31 @@ kernel void muse(device const uchar *w [[buffer(0)]],
     threadgroup float shared[NORM_WIDTH + 1];
     threadgroup float scores[256];
     threadgroup float4 tile[512];
+    if (variant >= 320) {
+        // Each lane reuses one activation strip for four adjacent rows.
+        // Keep the order of the eight-weight reductions within each row.
+        uint format = (variant & 63u) - 1;
+        uint size = grid_vectors(format);
+        if (size) stage_grid(table,tile,tid,size);
+        auto cached = reinterpret_cast<threadgroup const uchar4 *>(tile);
+        uint r = row*4;
+        auto weights = w + ulong(r)*stride;
+        float4 acc = 0;
+        #pragma unroll 1
+        for (uint j=lane*8; j<n; j+=256) {
+            Eight a = group_weights(weights,j,format,table,cached);
+            Eight b = group_weights(weights+stride,j,format,table,cached);
+            Eight c = group_weights(weights+2*stride,j,format,table,cached);
+            Eight d = group_weights(weights+3*stride,j,format,table,cached);
+            acc += float4(dot8(a,x+j),dot8(b,x+j),dot8(c,x+j),dot8(d,x+j));
+        }
+        acc=simd_sum(acc);
+        if (lane==0) {
+            for (uint t=0; t<4; ++t)
+                store_projection(arena,p,slot,pos,pitch,r+t,acc[t]);
+        }
+        return;
+    }
     if (variant >= 256) {
         // Each SIMD group owns 16 positions and all 32 output rows.
         // Unpack eight weights per lane, then transpose the layout of
@@ -529,16 +571,9 @@ kernel void muse(device const uchar *w [[buffer(0)]],
         if (pair || (grouped && n%256 == 0 && pitch%4 == 0 && p[1]%4 == 0)) {
             uint take = multi ? min(batch-slot,4u) : 1;
             float4 acc = 0;
-            // The grids occupy 1 to 8 KiB. Cooperative loads amortize
-            // random lookups across eight output rows without expanding
-            // the GGUF weights. Sizes count uint4 vectors, not bytes.
-            uint size = format==16 ? 128 : format==17 ? 256 : format==22 ? 512 :
-                        format==18 ? 64 : format==21 ? 128 : 0;
+            uint size = grid_vectors(format);
             if (pair && !multi && size) {
-                auto src = reinterpret_cast<device const uint4 *>(table);
-                auto dst = reinterpret_cast<threadgroup uint4 *>(tile);
-                for (uint i=32*(tid.y%4)+lane; i<size; i+=128) dst[i] = src[i];
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+                stage_grid(table,tile,tid,size);
                 auto cached = reinterpret_cast<threadgroup const uchar4 *>(tile);
                 // Issue the four independent grid lookups before either
                 // row depends on the dot products. Only a complete second
@@ -772,6 +807,7 @@ class MusePlan:
         self.kv_dtype = kv_dtype
         self.records = bytearray()
         self.matrix_projections = 0
+        self.quad_projections = 0
         self.floats = 0
         self.file_bytes = pack.sources[0].size
         # Logical weight traffic for one decode with the vocabulary head.
@@ -868,6 +904,7 @@ class MusePlan:
             "mapped_file_bytes": self.file_bytes,
             "decode_projection_bytes": self.projection_bytes,
             "matrix_projections": self.matrix_projections,
+            "quad_projections": self.quad_projections,
             "body_dispatches": self.body_count,
             "dispatches_with_head": self.op_count,
             "dispatches_per_command_limit": self.group_limit,
@@ -919,7 +956,7 @@ class MusePlan:
         if span is not None:
             offset, size = span
         # Base grid covers one row per SIMD group, including odd heads.
-        # The driver halves y for paired rows in either batch mode.
+        # The driver scales y by the selected projection tile.
         kind = 1 if final else 2 if op in (2, 10) else 0
         key = code + 1 if op in (2, 3, 10) else 0
         if not 0 <= key < _DECODE_ATTENTION_KEY:
@@ -949,7 +986,12 @@ class MusePlan:
         if op == 9 and 256 <= width <= _MAX_STAGED_WIDTH:
             # Eight SIMD groups in one threadgroup per position.
             key, rows, height = _NORM_KEY, 8, 8
-        self.records.extend(struct.pack("<3q3B5x12I4f", offset, size, rows // height, kind, key, height,
+        # Byte 27 only changes single-position projection dispatches.
+        # A complete group needs four SIMD groups of four output rows.
+        quad = op == 2 and bool(key & 64) and rows % 16 == 0
+        if quad:
+            self.quad_projections += 1
+        self.records.extend(struct.pack("<3q4B4x12I4f", offset, size, rows // height, kind, key, height, int(quad),
                                         op, src, dst, width, code, stride, grid, extra,
                                         window, kv, ratio, ring, eps, base,
                                         self.layout.scale, self.layout.cap))

@@ -151,6 +151,25 @@ def test_matrix_plan_is_limited_to_full_fp16_batches(tmp_path):
             assert width % 256 == 0 and src % 4 == 0
 
 
+def test_four_row_decode_requires_a_full_aligned_projection_group(tmp_path):
+    path = tmp_path/"decode.gguf"
+    path.write_bytes(muse_image(layers=3, head_size=128, context=128))
+    with open_pack(path) as pack:
+        plan = MusePlan(pack, 128, batch_size=64, kv_dtype="f16")
+        entries = list(struct.iter_unpack("<3q4B4x12I4f", plan.records))
+        quad = [r for r in entries if r[6]]
+        assert len(quad) == plan.describe()["quad_projections"]
+        assert {r[11] for r in quad} == {10, 11, 12, 16, 17, 18, 19, 21, 22, 23, 29, 42}
+        for _, _, groups, kind, key, height, flag, op, src, _, width, *_ in quad:
+            assert op == 2 and kind in (2, 3) and key & 64 and flag == 1
+            assert height == 4 and groups % 4 == 0
+            assert src % 4 == 0 and width % 256 == 0
+        name = next(k for k, t in plan.layout.tensors.items() if t.encoding == "IQ2_S")
+        for count, src, flag in ((7, 0, 0), (8, 0, 0), (16, 0, 1), (24, 0, 0), (32, 1, 0)):
+            plan.add(2, src, 0, 256, name, rows=count)
+            assert plan.records[-96+27] == flag
+
+
 def test_decode_attention_and_weight_eligibility(tmp_path):
     path = tmp_path/"decode.gguf"
     path.write_bytes(muse_image(layers=3, head_size=128, context=1024, window=511))

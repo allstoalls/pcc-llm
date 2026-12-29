@@ -3,7 +3,7 @@
 import pytest
 
 from scripts.measure_muse_chat import gpu_sample
-from scripts.summarize_muse_chat import summarize
+from scripts.summarize_muse_chat import phase_counters, summarize
 
 
 def trial(ms):
@@ -67,3 +67,31 @@ def test_profile_groups_by_position_and_keeps_clock_epochs_separate():
 def test_invalid_gpu_timestamps(times):
     with pytest.raises(RuntimeError, match="timestamps"):
         gpu_sample(times, 0, 1, 0, 1)
+
+
+def test_phase_counters_weight_overlap_and_residency():
+    row = trial(100)
+    row["metal_samples"] = [
+        gpu_sample([(1, 1.5)], 0, 10, 1_000_000_000, 1_000_000_000),
+        *(gpu_sample([(2, 2.5)], i + 10, 1, (i + 2)*10**9, 10**9) for i in range(3)),
+    ]
+    first = {"from_ns": 0, "to_ns": 3*10**9, "GPU Energy": 6*10**9,
+             "RD": 90, "WR": 180, "PZRSDNCY": {"NO_ZONE": 30}}
+    second = {"from_ns": 3*10**9, "to_ns": 5*10**9, "GPU Energy": 10**9,
+              "RD": 42, "WR": 18, "PZRSDNCY": {"SLOWCLTM": 20}}
+    report, = phase_counters([row], [first, second])
+    assert report["prefill"]["gpu_joules_per_position"] == pytest.approx(0.2)
+    assert report["prefill"]["gpu_watts"] == 2
+    assert report["decode"]["gpu_joules_per_position"] == 1
+    assert report["decode"]["system_read_bytes_per_position"] == 24
+    assert report["decode"]["system_write_bytes_per_position"] == 26
+    assert report["decode"]["PZRSDNCY"]["SLOWCLTM"] == pytest.approx(2/3)
+    assert "PWRCTRL" not in report["decode"]
+    with pytest.raises(ValueError, match="profile-metal"):
+        phase_counters([trial(100)], [first, second])
+    with pytest.raises(ValueError, match="cover"):
+        phase_counters([row], [first])
+    with pytest.raises(ValueError, match="contiguous"):
+        phase_counters([row], [first, first])
+    with pytest.raises(ValueError, match="delta"):
+        phase_counters([row], [first, dict(second, RD=-1)])

@@ -24,12 +24,13 @@ from pcc.gpu_runtime.metal_device import (
     DATA_TYPE_UINT,
     MAPPING_BUFFERS,
     _check_launch,
-    _encode_dispatch,
     _pool_pop,
     _pool_push,
     _selector,
     _send,
+    _send_bind,
     _send_void,
+    _send_void1,
     _send_word,
     _wait_enter,
     _wait_leave,
@@ -181,10 +182,22 @@ def process(ctx, state, header, plan, src) -> i64:
             return 36
         store_i64(grid, 8, load_i64(row, 16))
         store_i64(group, 8, load_i8(row, 26))
-        result: i64 = specialize(ctx, state, src, key, records, grid, group)
+        mode_key: i64 = load_i8(row, 24)
+        single: i64 = key
+        if load_i8(row, 27) != 0:
+            if load_i8(row, 27) != 1 or (mode_key != 2 and mode_key != 3):
+                return 41
+            if (key & 64) == 0 or load_i8(row, 26) != 4 or load_i64(row, 16) % 4 != 0:
+                return 41
+            single = 320 + (key & 63)
+            store_i64(grid, 8, load_i64(row, 16) // 4)
+            store_i64(grid, 16, 1)
+        result: i64 = specialize(ctx, state, src, single, records, grid, group)
         if result != 0:
             return result
-        mode_key: i64 = load_i8(row, 24)
+        if single != key:
+            store_i64(grid, 8, load_i64(row, 16))
+            store_i64(grid, 16, batch_limit)
         if (mode_key == 2 or mode_key == 3) and batch_limit > 1:
             result = specialize(ctx, state, src, key + 128, records, grid, group)
             if result != 0:
@@ -248,7 +261,6 @@ def process(ctx, state, header, plan, src) -> i64:
                 return 33
             i = i + 1
         store_i64(command, 16, pitch)
-        bind_arg(records, 4, 2, command, 24 + 8 * batch)
         active: i64 = count
         if mode == 0:
             active = count - final_ops
@@ -265,19 +277,31 @@ def process(ctx, state, header, plan, src) -> i64:
                 if ptr_is_null(buffer):
                     failure = 34
                     break
+                # A serial encoder preserves data dependencies between
+                # dispatches and retains the three session-wide bindings.
+                encoder = _send(ctx, buffer, cstr("computeCommandEncoder"))
+                if ptr_is_null(encoder):
+                    failure = 26
+                    break
+                _send_bind(ctx, encoder, cstr("setBuffer:offset:atIndex:"), arena, 0, 1)
+                _send_bind(ctx, encoder, cstr("setBuffer:offset:atIndex:"), tables, 0, 2)
+                _send_bind(ctx, encoder, cstr("setBytes:length:atIndex:"), command, 24 + 8 * batch, 4)
+                dispatch = _selector(ctx, cstr("dispatchThreadgroups:threadsPerThreadgroup:"))
                 stop: i64 = i + group_limit
                 while i < active and i < stop:
                     op = ptr_add(plan, i * 96)
                     kind: i64 = load_i8(op, 24)
                     variant: i64 = load_i8(op, 25)
-                    store_i64(group, 8, load_i8(op, 26))
+                    height: i64 = load_i8(op, 26)
                     depth: i64 = batch
-                    if kind == 1:
+                    if batch == 1 and load_i8(op, 27) == 1:
+                        variant = 320 + (variant & 63)
+                    elif kind == 1:
                         depth = 1
                     # Position is zero-based. The plan also checks that
                     # the attention window holds at least 512 positions.
                     elif kind == 4 and batch == 1 and pos >= 511:
-                        store_i64(group, 8, 16)
+                        height = 16
                         variant = 61
                     elif kind == 3 and batch == 64:
                         depth = 1
@@ -287,22 +311,24 @@ def process(ctx, state, header, plan, src) -> i64:
                         if batch > 1:
                             variant = variant + 128
                     pipeline = load_ptr(state, 24 + variant * 8)
-                    bind_arg(records, 0, 1, load_ptr(op, 0), load_i64(op, 8))
-                    bind_arg(records, 3, 2, ptr_add(op, 32), 64)
+                    _send_void1(ctx, encoder, cstr("setComputePipelineState:"), pipeline)
+                    _send_bind(ctx, encoder, cstr("setBuffer:offset:atIndex:"), load_ptr(op, 0), load_i64(op, 8), 0)
+                    _send_bind(ctx, encoder, cstr("setBytes:length:atIndex:"), ptr_add(op, 32), 64, 3)
                     groups: i64 = load_i64(op, 16)
-                    # The full matrix grid takes precedence over row pairing.
-                    if variant >= 256:
+                    # The two bit-8 specializations override row pairing.
+                    if variant >= 320:
+                        groups = groups // 4
+                    elif variant >= 256:
                         groups = groups // 8
                     elif (variant & 64) != 0:
                         groups = groups // 2
-                    store_i64(grid, 8, groups)
-                    store_i64(grid, 16, depth)
-                    if _encode_dispatch(ctx, buffer, pipeline, records, 5, grid, group) != 0:
-                        failure = 26
-                        break
+                    call_c_abi(
+                        load_ptr(ctx, CONTEXT_SEND), "void",
+                        ("ptr", "ptr", "{i64,i64,i64}", "{i64,i64,i64}"),
+                        (encoder, dispatch, (1, groups, depth), (32, height, 1)), None,
+                    )
                     i = i + 1
-                if failure != 0:
-                    break
+                _send_void(ctx, encoder, cstr("endEncoding"))
                 _send_void(ctx, buffer, cstr("commit"))
                 store_ptr(pending, queued*8, buffer)
                 queued = queued + 1
@@ -379,15 +405,15 @@ def muse_main() -> i64:
     if pcc_metal_device_open(slot) != 0:
         return 3
     ctx = load_ptr(slot, 0)
-    # Three retained buffers followed by the projection and matrix pipelines.
-    state = calloc(1, 24 + 320 * 8)
+    # Three retained buffers followed by all six banks of 64 pipelines.
+    state = calloc(1, 24 + 384 * 8)
     plan = calloc(count, 96)
     src = calloc(1, size + 1)
     status: i64 = 4
     if ptr_is_null(state) == 0 and ptr_is_null(plan) == 0 and ptr_is_null(src) == 0:
         status = prepare(ctx, state, header, plan, src)
         key: i64 = 0
-        while key < 320:
+        while key < 384:
             pipeline = load_ptr(state, 24 + 8 * key)
             if ptr_is_null(pipeline) == 0:
                 pcc_metal_device_pipeline_release(ctx, pipeline)

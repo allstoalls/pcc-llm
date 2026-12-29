@@ -1,9 +1,45 @@
 # pcc-llm
 
-Local inference for llama2.c, dense DeepSeek-Coder and Muse Glimmer 1.5 30B
-with PCC Metal on Apple silicon. Use the [DeepSeek-Coder tokenizer](#deepseek-coder-text-and-chat)
-offline, [inspect local packs and chat with Muse](#local-gguf-and-strata-packs)
-or [connect to an external Strata engine](#use-an-external-strata-engine).
+Run Muse Glimmer 1.5 30B locally on Apple silicon with PCC and Metal.
+The package also supports [llama2.c](#run-a-llama2c-model),
+[dense DeepSeek-Coder](#deepseek-coder-token-inference),
+[offline tokenization](#deepseek-coder-text-and-chat) and an
+[external Strata engine](#use-an-external-strata-engine).
+
+## Do I need PCC?
+
+The Python package requires Python 3.13 or later. The compiler is a
+separate dependency. Choose the path that matches your task.
+
+| Task | Requirements |
+| --- | --- |
+| [Inspect a checkpoint](#inspect-a-checkpoint), read a GGUF or encode a Muse prompt | Python and `pcc-llm` |
+| [Build the Muse driver](#resident-metal-execution) | A compatible PCC source tree on an Apple silicon Mac. The default build uses CPython to run the PCC compiler. A native `pcc1` is optional. |
+| [Run Muse with an existing driver](#reuse-a-muse-driver-from-python) | Python, `pcc-llm`, a matching `muse-runner`, the local GGUF and Metal on Apple silicon. No PCC compiler installation is needed at runtime. |
+| Run the llama2.c or DeepSeek-Coder Metal engine | PCC with GPU support and a Metal device |
+| Connect to Strata | Python client and a separately running Strata engine |
+
+`pcc0` refers to the PCC compiler running under CPython. `pcc1` is the
+native compiler. Both build the Muse driver. Neither label describes a
+Python CPU inference backend. The chat host runs in Python and launches
+the driver as a local process over private pipes. It needs no HTTP server.
+If Metal execution fails, the session reports the error.
+
+From a source checkout, inspect an existing Muse model and encode a
+message without building anything or downloading weights.
+
+```sh
+model=/path/to/model.gguf
+python -m examples.packed_model "$model"
+python -m examples.packed_model "$model" --prompt "Hello" --encode-only
+```
+
+The `examples` and `scripts` commands in this guide run from the repository
+root. The wheel contains the `pcc_llm` package. See the
+[Muse chat guide](#muse-glimmer-15-30b-text-chat) for the tested checkpoint
+and the [Metal measurements](#muse-metal-results) for sustained rates.
+
+## In-process engine
 
 The in-process engine maps weights read-only, keeps the KV cache and
 activations on the device, and reads back logits for greedy decoding. It
@@ -256,7 +292,7 @@ expert streaming or speculative decoding.
 The engine and numerical oracle require PCC with GPU support. Use
 [PCC revision 0dba50e0f](https://github.com/allstoalls/pcc/tree/0dba50e0f9b7f049c4be80819af1400023f48285)
 for this release. The optional `compiler` extra requires `python-cc>=0.1.8`.
-While PyPI only provides 0.1.7, use the source checkout below.
+Use the pinned source checkout below to reproduce this llama2.c example.
 
 ```sh
 git clone https://github.com/allstoalls/pcc.git
@@ -353,6 +389,7 @@ while open.
 | --- | --- | ---: | --- |
 | Meta Muse Glimmer 1.5 30B | GSQ-RCO IQ2_S GGUF | 731 | Byte BPE, text chat, resident Metal prefill and greedy decoding |
 | DeepSeek-V4.1-Flash-1214 | GSQ-RCO IQ1_M, five GGUF shards | 1,042 | Expert matrix access, including the metadata-only first shard |
+| DeepSeek-V4.1-Flash-1214 | ds4 TQ2 / TQ2_5 GGUF | 1,046 | Directory and expert spans only |
 | Qwen3.8-Flash-Next | GSQ-RCO IQ2_XS, two GGUF shards | 1,224 | Expert matrix access |
 | Qwen3.6-35B-A3B | Q8_0 GGUF | 733 | Routed and gated shared MLP |
 | Ornith-1.5-35B-A3B | Q4_K_M GGUF | 753 | Routed and gated shared MLP |
@@ -369,7 +406,27 @@ transforms, routing and attention must be implemented separately for each
 family. Only Muse has a token loop here. Use the external route below for
 a model that requires the complete Strata runtime.
 
+### DeepSeek V4.1 Flash 1214 storage
+
+For [ds4's 1214 TQ2 file](https://github.com/antirez/ds4/blob/f2593ef876c0bdbd4456b4fcf98004f261edec6b/docs/MODELS.md#deepseek-v41-flash),
+`examples.packed_model` separates 188.83 GiB of disk-backed Engram
+embeddings, 142.38 GiB of routed experts and 9.37 GiB of other tensors.
+These are indexed byte counts. Actual RAM use also depends on context,
+graph buffers and the chosen expert cache. The storage reader recognizes
+ds4 types 128 and 129 only for `deepseek41`. It can locate the packed
+expert matrices without decoding them.
+
+For text generation on a single Mac with less RAM than the main weights,
+the separate upstream engine supports [SSD streaming](https://github.com/antirez/ds4/blob/f2593ef876c0bdbd4456b4fcf98004f261edec6b/docs/SSD_STREAMING.md#v41-flash-on-metal).
+The smaller `ds4f-q2` download targets V4 Flash 0731. For V4.1 Flash 1214
+the two-bit targets are `ds41f-tq2` and `ds41f-q2`.
+
 ### Muse Glimmer 1.5 30B text chat
+
+If you already have the GGUF, skip the download. For a Python session with
+a prebuilt driver, see [driver reuse](#reuse-a-muse-driver-from-python).
+The generation commands below build a new driver and need the
+[PCC source tree](#resident-metal-execution) on `PYTHONPATH`.
 
 The explicit download command below fetches the complete 52-layer text
 checkpoint used for the local checks, including the tokenizer and template.
@@ -415,10 +472,11 @@ Decoding is greedy. EOM separates messages, while EOT and EOS end a turn.
 
 ### Resident Metal execution
 
-For generation, put a PCC checkout with the freestanding Metal device
-runtime on `PYTHONPATH`. The full checkpoint used PCC `65eb6c959`, CPython
-3.15.3 and Apple silicon. The Python host indexes the file, handles text
-and controls the session. The PCC self backend builds one arm64 executable
+The generation examples build a driver on each invocation. Put a compatible
+PCC checkout with the freestanding Metal runtime on `PYTHONPATH` for these
+commands. The current comparison used [PCC c8bfcece5](https://github.com/allstoalls/pcc/tree/c8bfcece5601b0d908747e6e6917b439f39ce545)
+with CPython 3.15.3 on Apple silicon. The Python host indexes the file,
+handles text and controls the session. The PCC self backend builds one arm64 executable
 with a private command pipe and the native Metal runtime. The executable
 maps the open GGUF file and keeps packed weights, activations and KV
 state accessible to the device throughout the session. It builds a
@@ -432,8 +490,11 @@ Embedding lookup, RMS norms, Q/K rotation on local layers, global attention
 without rotation, grouped-query attention, gating, residuals, SwiGLU, logit
 softcap and greedy selection all execute in Metal. Prefill skips the output
 head except at the last prompt position. The host can request logits for
-tests. Each command buffer holds up to 128 dispatches. The driver
-commits up to eight buffers in order on one Metal queue before waiting
+tests. Each command buffer holds up to 128 dispatches in one serial
+compute encoder. The arena, codebooks and step parameters stay bound
+while the driver switches the pipeline, mapped weight span and operator
+parameters for each dispatch. The driver commits up to eight buffers in
+order on one Metal queue before waiting
 for completion. Encoding can proceed while earlier GPU work runs. The
 driver drains every committed buffer, including on a later encoding
 failure. A failed command closes the session without returning the
@@ -447,21 +508,25 @@ a decoded weight across up to four positions. For aligned Q2_0, Q2_K,
 Q3_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S projections, each lane
 unpacks eight adjacent coefficients at a time. FP16 KV sessions also
 use this layout for aligned IQ1_S, IQ1_M, Q4_K and IQ4_XS body projections.
-For a multiple of eight rows, each 32-lane SIMD group processes two
-adjacent output rows. During vector prefill the group applies both rows
-to four positions. This reuses each activation across rows and each
-unpacked weight across positions.
-A partial tile points unused columns at a valid input and stores only
-live outputs. Decode keeps two rows and one position. Other shapes use
-one row per SIMD group. Other supported formats use the scalar decoder.
+For a multiple of eight rows, each 32-lane SIMD group applies two
+adjacent output rows to four positions during vector prefill. A partial
+tile points unused columns at a valid input and stores only live outputs.
 
-For paired single-position IQ2 and IQ3 projections, 128 threads load a
-1 to 8 KiB codebook in aligned 16-byte vectors. All eight output rows
-in the threadgroup use the same copy. Each lane looks up two adjacent
-256-value blocks for both rows before consuming their dot products.
-An odd last block is decoded alone. This reuses the matrix scratch
-without growing the session arena. FP32 KV retains the original reduction
-order, including scalar IQ1 and 4-bit projections.
+For a single position and a multiple of 16 rows, each SIMD group in an
+eligible body projection reuses one activation strip across four rows.
+The plan reports these projections as `quad_projections`. Each lane loads
+four independent strips before consuming their dot products. The 312
+eligible projections of the 52-layer IQ2_S pack use this path. The
+vocabulary head and smaller groups retain two rows when eligible.
+Other shapes use one row per SIMD group. Other supported formats use
+the scalar decoder.
+
+For both single-position layouts, 128 threads stage a shared IQ2 or
+IQ3 codebook of 1 to 8 KiB in aligned 16-byte vectors. The two-row
+path reads two adjacent 256-value blocks ahead, handling an odd last
+block separately. Both layouts reuse the matrix scratch without growing
+the session arena. FP32 KV retains the original reduction order,
+including scalar IQ1 and 4-bit projections.
 
 With `--kv-dtype f16 --batch-size 64`, a full chunk uses Metal SIMD-group
 matrix multiplication for eligible body projections. This covers the
@@ -557,21 +622,35 @@ align the KV cache to 128 bytes. Larger batches use more transient storage.
 | 8 | f32 | 1,196,032 | 273,188,864 | 275,244,160 |
 | 8 | f16 | 1,196,032 | 136,594,432 | 138,649,728 |
 
-Use the installed package from Python to reuse a conversation prefix.
+#### Reuse a Muse driver from Python
+
+Build once on the Mac with the PCC source tree on `PYTHONPATH`.
+The default host API needs no native `pcc1`. Rebuild after changing
+the driver or its protocol. The build directory contains intermediate
+sources and IR alongside the executable.
+
+```sh
+PYTHONPATH=/path/to/pcc python -c 'from pcc_llm.muse_metal import build_muse_runner; print(build_muse_runner("build/muse"))'
+```
+
+In a Python environment with the matching `pcc_llm` package, pass the
+executable to `MetalMuse`. This step needs neither the PCC source tree
+nor a compiler on `PATH`. Only run a driver you trust. Keep the session
+open across requests to reuse a conversation prefix.
 
 ```python
-from tempfile import TemporaryDirectory
+from pathlib import Path
 
 from pcc_llm.muse_chat import MuseChat
-from pcc_llm.muse_metal import MetalMuse, build_muse_runner
+from pcc_llm.muse_metal import MetalMuse
 from pcc_llm.packs import open_pack
 
-with open_pack("model.gguf") as pack, TemporaryDirectory() as work:
+runner = Path("build/muse/muse-runner").resolve()
+with open_pack("model.gguf") as pack:
     chat = MuseChat(pack.metadata)
-    runner = build_muse_runner(work)
-    with MetalMuse(pack, runner, context=4096) as model:
-        messages = [{"role": "user", "content": "Explain a circular buffer."}]
-        reply = chat.complete(model, messages, 512, reasoning_effort="low")
+    with MetalMuse(pack, runner, context=4096, batch_size=64, kv_dtype="f16") as model:
+        messages = [{"role": "user", "content": "What is the capital of Japan?"}]
+        reply = chat.complete(model, messages, 256, reasoning_effort="low")
         print(reply["message"])
 ```
 
@@ -623,74 +702,6 @@ detect even changes that leave the greedy choice unchanged.
 uv run --no-project --python 3.14 --with gguf==0.19.0 --with numpy python -m scripts.muse_reference "$model" muse.bin --passage
 python -m scripts.verify_muse_sequence "$model" muse.bin --last-target 1289 --atol 0.001
 ```
-
-#### Earlier 32-token baseline at 91a0161
-
-On the same M2 Max, three revisions ran a 32-token prompt with PCC
-`65eb6c959`, context 512, batch size 16, float32 KV and greedy decoding.
-Each process warmed up once. The first three ran in table order with two
-timed trials each. Three fresh processes ran in reverse order with three
-trials each. Rates use the median of five durations per phase and revision.
-The first choice and all 20 following choices matched across trials.
-
-| Version | Prefill (tokens/s) | Decode (tokens/s) | Effective projection GB/s | Peak observed Metal (GiB) | Driver peak RSS (MiB) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| [adbf6fc](https://github.com/allstoalls/pcc-llm/commit/adbf6fc7efa92a1951fcfb59e981d50a63367a8a) | 19.15 | 6.27 | 57.02 | 11.0494 | 19.59 |
-| [eaed5ff](https://github.com/allstoalls/pcc-llm/commit/eaed5ff42f61959f328453d2c839ae8ea5478971) | 20.16 | 9.87 | 89.82 | 11.0494 | 19.33 |
-| [91a0161](https://github.com/allstoalls/pcc-llm/commit/91a01619b998128b1fdc1b66ccf5dd2f266b163c) | 29.91 | 11.37 | 103.46 | 11.0494 | 19.64 |
-
-The plan's `decode_projection_bytes` counts the packed matrices read for
-one decode including the output head. It excludes embedding lookup, norms,
-KV traffic and gaps between tensors. The benchmark reports
-`effective_projection_gb_per_second` as 9,097,324,288 bytes times
-decode tokens/s divided by 1e9 for this checkpoint. This is a measure of
-useful work per second. Actual DRAM bandwidth depends on caching and
-other traffic and requires hardware counters.
-
-Use the first 32 IDs from the passage. Change `--repeats` to 3 for the
-last three processes. These are local warmed rates for one sequence.
-
-```sh
-python -m scripts.measure_muse "$model" --context 512 --batch-size 16 --kv-dtype f32 \
-  --steps 20 --repeats 2 --tokens 200000 954 7963 323 11698 373 13796 26 589 1660 5305 55390 583 220 30 24 \
-  220 31 24 220 33 24 220 35 341 220 825 335 29933 32057 13940 89380
-```
-
-All 100 sequential vocabulary digests matched `eaed5ff`. The following
-100 short prefix cases also matched that revision's sequential digests
-both at the prompt boundary and after the next forced token.
-
-For short prompts, keep the full reference passage and limit the
-prefix length. Each case includes the first decode after the split
-prompt when the reference has another row. Compare the two row digests
-to positions `length - 1` and `length` in the sequential report. The limit
-does not truncate the reference or remove the next decode target.
-
-```sh
-python -m scripts.verify_muse_batch "$model" muse.bin --batch-size 16 --max-prefix 32 --cases 100 --atol 0.001
-```
-
-#### Metal attention and chat throughput
-
-The complete 52-layer IQ2_S model ran on the same M2 Max with float32
-KV, batch size 16 and greedy decoding. Each chat started at position
-zero after a separate warmup. The 203-token Python repair question ran
-three times per revision. A 4,096-token lookup and code generation
-question crossed the 2,048-token sliding window and ran once per
-revision. Counts include control tokens. The rates use total positions
-divided by total phase time. A passing interval has 20 consecutive
-decode steps above 10 tokens/s on average.
-
-| Prompt tokens | Engine | Prefill tokens/s | Decode tokens/s | Passing intervals | Peak observed Metal GiB |
-| ---: | --- | ---: | ---: | ---: | ---: |
-| 203 | 91a0161 | 22.62 | 8.44 | 0/15 | 11.0494 |
-| 203 | Tiled attention | 22.40 | 8.81 | 0/15 | 11.0494 |
-| 4096 | 91a0161 | 21.72 | 3.60 | 0/5 | 11.2663 |
-| 4096 | Tiled attention | 22.16 | 8.07 | 0/5 | 11.2663 |
-
-Both revision pairs produced identical token sequences. These are local
-measurements. Compare revisions within the same run since machine load
-and power conditions can move the absolute rates.
 
 #### Comparing real chat turns
 
@@ -764,177 +775,90 @@ They do not measure dedicated shader occupancy. The summary reports
 execution and gap fractions of measured submission time separately for
 each phase. It rejects mixed profiled and unprofiled trials.
 
-On an M2 Max with 96 GiB of unified memory, a diagnostic run on the
-52-layer Muse IQ2_S model repeated the 4096-token turn three times.
-Each request reset the prefix. Decode measured 11.28, 9.15 and 6.99
-tokens/s. The five complete 20-step intervals in each turn averaged
-1222, 1051 and 799 MHz on the GPU respectively, with near-full device
-utilization. GPU command execution accounted for 99.13% of decode
-submission time, with 0.0022% between buffers. These observations
-associate slower decode with lower device frequency. They do not identify
-what caused the frequency changes.
+Use `--counters deltas.jsonl` with the summary command to align externally
+collected device counters with each turn. Each JSON line covers a
+contiguous wall-clock interval in Unix nanoseconds. The example shows
+a 250 ms delta with GPU energy in nJ, system reads and writes in bytes
+and optional raw state residency ticks.
 
-The following independent runs disabled profiling and machine sampling.
-Both PCC frontends used c8bfcece5 and produced identical IR and arm64
-drivers. The reference was the unmodified Strata Glimmer 0.1.94 Metal
-binary selected by v0.2.44. The OS was macOS 27.2.1. All runs used the
-same rendered IDs, greedy sampling, one sequence, FP16 KV, 64-token
-chunks, no speculation and no prefix reuse. Each engine warmed up once
-per process and ran two short or three long turns in that process.
-The context limits were 512 and 4608. Rates divide total positions by
-total phase time. The Metal column shows PCC observed peak allocation
-and Strata startup allocation. The footprint excludes most of PCC's
-read-only GGUF mapping and includes in-flight command buffer overhead.
+```json
+{"from_ns":1700000000000000000,"to_ns":1700000000250000000,"GPU Energy":5000000000,"RD":45000000000,"WR":500000000,"PZRSDNCY":{"SLOWCLTM":6000000},"PWRCTRL":{"PWR_ZONE":6000000}}
+```
 
-| Prompt | Engine | Prefill tokens/s | Decode tokens/s | Process peak MiB | Metal GiB |
+The summary uses each phase's first submission through its last completion.
+It prorates boundary samples by time overlap and rejects gaps and incomplete
+coverage. These estimates include other device users. The counter source
+is external so inference has no dependency on a system telemetry library.
+
+#### Muse Metal results
+
+The full 52-layer IQ2_S model ran on a 96 GiB M2 Max with macOS 27.2.1.
+Both PCC frontends used c8bfcece5 and generated identical IR and arm64
+executables. The reference was Strata's unmodified Glimmer 0.1.94 Metal
+engine from the v0.2.44 manifest. All three received the same rendered
+prompt IDs, one sequence, FP16 KV, a 64-token chunk and a limit of 256
+new tokens. Sampling was greedy with natural stops, no speculation and
+no prefix reuse. Context limits were 512 and 4608. After one warmup the
+same process ran two short or three long requests without profiling.
+Rates divide total positions by total phase time.
+
+| Input tokens | Engine | Prefill tokens/s | Decode tokens/s | Process peak MiB | Metal GiB |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 203 | pcc0 | 61.78 | 7.53 | 157.22 | 11.03 |
-| 203 | pcc1 | 68.69 | 7.66 | 157.11 | 11.03 |
-| 203 | Strata | 61.38 | 5.72 | 14416.90 | 13.88 |
-| 4096 | pcc0 | 61.38 | 8.10 | 270.53 | 11.14 |
-| 4096 | pcc1 | 63.10 | 8.23 | 270.56 | 11.14 |
-| 4096 | Strata | 63.39 | 6.42 | 14422.80 | 13.93 |
+| 203 | pcc0 | 64.33 | 7.74 | 47.25 | 11.03 |
+| 203 | pcc1 | 61.50 | 7.64 | 47.64 | 11.03 |
+| 203 | Strata | 74.78 | 6.52 | 14416.84 | 13.88 |
+| 4096 | pcc0 | 58.63 | 8.74 | 160.33 | 11.14 |
+| 4096 | pcc1 | 62.62 | 9.04 | 160.11 | 11.14 |
+| 4096 | Strata | 62.07 | 5.98 | 14423.37 | 13.93 |
 
-The pcc1 long-turn rates were 8.03, 8.22 and 8.45 tokens/s. Neither
-PCC build exceeded 10 tokens/s over a complete 20-step interval in
-these long-turn measurements. The reference CLI supplied whole-turn
-timings only. Performance differences between separate processes
-include changing system conditions.
+Process peaks use the engine's macOS physical footprint, excluding most
+of PCC's clean mapped weights. The Metal column reports PCC's observed
+peak allocation and Strata's startup allocation. These are different
+measurements. A 160 MiB process footprint still requires the full model
+file and GPU memory.
 
-A separate run alternated the previous and new pcc1 drivers in chunks
-of 64 prompt tokens and 20 decode steps, reversing the order each time.
-At 4096 tokens prefill went from 61.45 to 62.25 tokens/s and decode
-from 8.12 to 8.37 tokens/s. Across 100 teacher-forced steps after the
-same long input, the two drivers returned identical float32 vocabulary
-rows. Both PCC builds generated the same IDs as the baseline on both
-chat turns. This checks these specific inputs. The long-turn process
-footprint was about 90 MiB higher than in the previous comparison while
-observed Metal allocation stayed at 11.14 GiB.
+At 4096 input tokens the pcc1 turns decoded at 8.68, 8.97 and 9.50
+tokens/s. Only one of 15 complete 20-step intervals exceeded 10 tokens/s
+for each PCC build. Strata exposed only whole-turn timing. Its long
+response used 117 tokens compared with 111 for PCC. All three produced
+the same visible answers. The two PCC paths matched the baseline token
+sequences on both prompts. Separate processes saw different device
+conditions, even with identical executables.
 
-#### Single-token weight loads and long-context decode at 2ee126f
+A second comparison alternated [55cd43f](https://github.com/allstoalls/pcc-llm/commit/55cd43f828872669d93aa7fda4d0157ebdebfe21)
+and the new pcc1 driver. It reversed the order after each pair of
+64-token prompt chunks or 20-step decode intervals, including shorter
+tails. Both drivers returned bit-identical full-vocabulary float32
+scores at all 100 forced positions following the 4096-token prompt.
 
-The full 52-layer Muse IQ2_S model ran on a 96 GiB M2 Max with macOS
-27.2.1. The pcc0 and native pcc1 frontends at c8bfcece5 produced
-identical IR and arm64 binaries. Strata used the official Glimmer
-0.1.94 engine selected by the v0.2.44 release manifest. Each engine
-received identical rendered prompt IDs, one sequence, FP16 KV and
-64-token chunks. Generation was greedy to natural stop with no prefix
-reuse, draft model or suffix speculation.
+| Input tokens | Prefill tokens/s | Decode tokens/s | GPU J/decode token | System GB read/decode token |
+| ---: | ---: | ---: | ---: | ---: |
+| 203 | 58.12 → 61.96 | 8.01 → 8.73 | 2.420 → 2.195 | 24.36 → 23.90 |
+| 4096 | 58.92 → 59.67 | 7.98 → 8.55 | 2.375 → 2.121 | 24.85 → 24.47 |
 
-Both turns used two separate processes per engine with the order
-reversed on the second pass. The context limits were 512 and 4608.
-The last column counts complete non-overlapping 20-step intervals
-above 10 tokens/s. Strata reports only whole-turn timings. Peak MiB
-uses the macOS process footprint described above. Metal GiB uses the
-observed PCC high-water mark and the Strata startup allocation.
+Device energy and memory controller traffic include other system users.
+The counters were sampled at chunk boundaries. The short prompt has
+only four prefill chunks. Both drivers spent the full long decode in
+SLOWCLTM. Under these conditions the new driver processed 7.2% more
+tokens per second at 10.7% less GPU energy per token. Useful packed
+projection bandwidth rose from 72.61 to 77.83 GB/s, calculated from
+9,097,324,288 bytes per position. Treat the differences as local observations.
 
-| Prompt | Engine | Prefill tokens/s | Decode tokens/s | Peak MiB | Metal GiB | Above target |
-| ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 203 | pcc0 | 88.64 | 11.07 | 67.58 | 11.03 | 10/10 |
-| 203 | pcc1 | 89.86 | 11.43 | 67.45 | 11.03 | 10/10 |
-| 203 | Strata | 92.46 | 11.67 | 14416.72 | 13.88 | n/a |
-| 4096 | pcc0 | 69.30 | 8.68 | 180.08 | 11.14 | 2/10 |
-| 4096 | pcc1 | 51.02 | 6.63 | 180.00 | 11.14 | 0/10 |
-| 4096 | Strata | 68.15 | 7.30 | 14422.35 | 13.93 | n/a |
+In a separate three-turn baseline trace, the GPU power zone counter
+first reported SLOWCLTM about 73 seconds after the first prompt began.
+GPU clocks during decode averaged 1175, 847 and 555 MHz across the three
+turns. PWR_ZONE accounted for over 99% of both later decode phases.
+The new driver also encountered sustained power limits. Its last
+diagnostic turn averaged 983 MHz and 9.99 tokens/s. These counters show
+power control activity without identifying a particular thermal sensor
+or the process that triggered it.
 
-The long turn did not sustain the target. Run-to-run variation was
-large even with the same executable. For example, pcc0 prefilled at
-84.40 and 58.79 tokens/s. The unchanged Strata engine measured 76.81
-and 61.23. These figures do not establish a compiler speed difference.
+[PMetal v0.10.0](https://github.com/Epistates/pmetal/releases/tag/v0.10.0)
+rejected GGUF type 42 (Q2_0) in this pack before inference. The
+[upstream type reader](https://github.com/Epistates/pmetal/blob/42a2463fd286a01ea8f3780bb67e4ebd68af6316/crates/pmetal-gguf/src/types.rs#L134-L146)
+also lacks that type. No PMetal speed comparison was possible.
 
-A separate comparison alternated which pcc1 driver went first after
-every 64 input tokens and every 20 decode steps. Both drivers stayed
-resident and ran serially. The table shows rates in tokens/s for the
-same generated sequences. This comparison controls for changing machine
-load more closely than comparing separate processes several minutes apart.
-
-| Input | dffc73d prefill | New prefill | dffc73d decode | New decode | Decode change |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 203 | 53.41 | 55.91 | 7.81 | 8.42 | +7.8% |
-| 4096 | 67.96 | 68.50 | 6.87 | 8.62 | +25.5% |
-
-Both drivers generated identical token IDs on both turns. The public
-answers matched Strata, whose long generation took 117 tokens versus
-111 for PCC. A separate pass fed back the same 100 tokens after the
-4096-token input. All 100 next-token choices agreed across the two PCC
-drivers. Across 20,204,800 logits, the largest absolute difference was
-0.03966 and the mean absolute difference was 0.00051. This numerical
-comparison covers one input. Broader quality remains unmeasured.
-
-#### Full-panel matrix prefill at dffc73d
-
-The complete 52-layer IQ2_S checkpoint ran on a 96 GiB M2 Max under
-macOS 27.2.1. Both PCC frontends used revision c8bfcece5 and emitted
-identical IR and arm64 driver bytes. The host used CPython 3.15.3.
-The [Strata v0.2.44](https://github.com/Niko1221/Strata/releases/tag/v0.2.44)
-release manifest selected Glimmer 0.1.94 (20026432573c). All three
-received the same prompt IDs, FP16 KV, 64-token chunks, one sequence,
-greedy selection and no prefix reuse. Context limits were 512 and 4608.
-The 203-token turn asked for a Python list repair. The 4096-token turn
-required looking up dimensions near the start of a 430-row table.
-
-Each engine ran twice per prompt in separate processes, with the order
-reversed on the second pass. Rates divide total tokens by total stage
-time. Peak footprint is the larger process measurement. The Metal column
-uses PCC's observed allocation high-water mark and Strata's reported
-device allocation at startup. The latter is not a Metal peak.
-
-| Prompt | Engine | Prefill tokens/s | Decode tokens/s | Engine peak MiB | Metal GiB |
-| ---: | --- | ---: | ---: | ---: | ---: |
-| 203 | pcc0 | 83.76 | 9.52 | 66.61 | 11.03 |
-| 203 | pcc1 | 92.05 | 9.71 | 66.38 | 11.03 |
-| 203 | Strata | 95.26 | 10.23 | 14414.47 | 13.88 |
-| 4096 | pcc0 | 72.81 | 7.13 | 179.30 | 11.14 |
-| 4096 | pcc1 | 64.64 | 6.50 | 179.36 | 11.14 |
-| 4096 | Strata | 72.57 | 7.24 | 14420.91 | 13.93 |
-
-The PCC engines mapped the full 11,805,729,024-byte file. Their small
-process footprints exclude most of that mapping. All 312 eligible body
-projections used matrix tiles on full chunks. In a fresh f0d7f72
-baseline on the same toolchain, pcc1 prefilled at 30.58 and 26.92
-tokens/s respectively. Performance varied during sustained runs, including
-on the unchanged Strata binary. Neither PCC frontend sustained 10 decode
-tokens/s across the complete 20-step intervals.
-
-To isolate decode, a separate run kept old and new pcc1 drivers resident
-and alternated which went first every 20 steps. The short turn measured
-7.31 versus 7.33 tokens/s and the long turn 6.48 versus 6.52. The
-difference was below 1% in both cases. The clear improvement was in
-prefill.
-
-Both PCC builds reproduced the baseline generation IDs on both turns.
-All three engines returned the same public answers. Generation lengths
-were 105 tokens on the short turn, 111 for PCC and 117 for Strata on
-the long turn. Four additional text checks passed. In the FP32 KV path,
-all 100 vocabulary row hashes matched the previous driver. For FP16 KV,
-25 distinct offsets each exercised a 64-token panel and three subsequent
-decode steps. All 100 choices matched the previous FP16 path and the
-independent NumPy reference. The maximum absolute logit difference from
-the previous FP16 path was 0.01257 or less. These checks cover specific
-inputs and do not measure general model quality.
-
-#### Earlier comparison at f0d7f72
-
-On the same M2 Max, the following comparison used matching PCC frontend
-revisions, the same full IQ2_S file, FP16 KV, chunk size 64, one sequence
-and identical prompt IDs. The official [Strata Glimmer 0.1.94 Metal build](https://github.com/Niko1221/Strata/releases/tag/v0.2.42)
-ran without a draft model. The shorter question ran twice per engine,
-the longer one once. Rates exclude engine startup and weight repacking.
-
-| Input tokens | Engine | Prefill tokens/s | Decode tokens/s | Output tokens |
-| ---: | --- | ---: | ---: | ---: |
-| 203 | PCC host compiler | 24.56 | 8.65 | 105 |
-| 203 | Native pcc1 | 26.27 | 9.01 | 105 |
-| 203 | Strata | 85.49 | 8.27 | 105 |
-| 4096 | PCC host compiler | 24.04 | 8.32 | 111 |
-| 4096 | Native pcc1 | 23.29 | 8.32 | 111 |
-| 4096 | Strata | 88.24 | 8.92 | 117 |
-
-The two compilers emitted identical IR and the same arm64 driver.
-Their measured variation cannot be attributed to different machine
-code. All engines returned the same public answers. The full sequences
-matched for the shorter turn but differed across engines for the longer
-turn. These are text-only checks on two inputs.
+[Earlier measurements and reproduction commands](docs/muse-metal-history.md)
 
 #### Checking a local checkpoint
 

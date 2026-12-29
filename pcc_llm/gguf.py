@@ -25,6 +25,9 @@ TYPES = {
     39: ("MXFP4", 32, 17), 40: ("NVFP4", 64, 36), 41: ("Q1_0", 128, 18),
     42: ("Q2_0", 64, 18),
 }
+# DwarfStar uses private IDs in its DeepSeek V4.1 GGUF. These describe
+# storage only. Keep them out of the generic GGML and Metal decoder maps.
+_DS41_TYPES = {**TYPES, 128: ("TQ2", 256, 66), 129: ("TQ2_5", 256, 84)}
 _SCALARS = ("B", "b", "H", "h", "I", "i", "f", "B", None, None, "Q", "q", "d")
 _LIMIT = 128 << 20
 
@@ -93,6 +96,7 @@ def _directory(source, part, parts):
     align = meta.get("general.alignment", 32)
     if type(align) is not int or not 8 <= align <= 65536 or align & (align - 1):
         raise ValueError("invalid GGUF alignment")
+    storage = _DS41_TYPES if meta.get("general.architecture") == "deepseek41" else TYPES
     tensors = {}
     for _ in range(count):
         name = reader.string()
@@ -101,9 +105,9 @@ def _directory(source, part, parts):
             raise ValueError("invalid or duplicate GGUF tensor")
         dims = tuple(reader.scalar("Q") for _ in range(ndim))
         code, offset = reader.scalar("I"), reader.scalar("Q")
-        if code not in TYPES or not all(dims) or offset % align:
+        if code not in storage or not all(dims) or offset % align:
             raise ValueError(f"{name}: invalid GGUF storage {code}")
-        encoding, block, stride = TYPES[code]
+        encoding, block, stride = storage[code]
         if dims[0] % block:
             raise ValueError(f"{name}: incomplete GGUF row block")
         tensors[name] = (dims[::-1], encoding, offset, math.prod(dims) // block * stride)

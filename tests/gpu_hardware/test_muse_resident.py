@@ -177,6 +177,28 @@ def test_muse_resident(tmp_path):
             assert traced.prefill(tokens, logits=True) == expected
             assert not traced.last_gpu_intervals
 
+    # Compare the single-position projection variants with the same
+    # three-block rows and every vocabulary score, including after reset.
+    def single_steps():
+        with open_pack(path) as pack, MetalMuse(pack, runner, 8, batch_size=4, kv_dtype="f16") as session:
+            assert session.plan.quad_projections > 0
+            session.prefill(tokens[:4], project_last=False)
+            scores = [session.step(t, logits=True) for t in tokens[4:]]
+            session.reset()
+            scores.append(session.step(tokens[0], logits=True))
+            return scores
+
+    setup = muse_metal.MusePlan.setup
+
+    def two_rows(self, fd):
+        self.records[27::96] = bytes(self.op_count)
+        return setup(self, fd)
+
+    actual = single_steps()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(muse_metal.MusePlan, "setup", two_rows)
+        assert single_steps() == actual
+
     # Exercise both halves of each panel, an odd tail, the first decode
     # and a wrap with a nonzero starting position. Keep the KV dtype fixed.
     path.write_bytes(muse_image(layers=3, head_size=128, context=140, window=37))
