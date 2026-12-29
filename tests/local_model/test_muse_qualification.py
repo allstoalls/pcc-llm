@@ -11,7 +11,7 @@ import pytest
 
 from scripts import muse_model as downloader
 from scripts.check_muse_answers import grade, run
-from scripts.measure_muse_chat import intervals, measure, strata_runs, trajectory
+from scripts.measure_muse_chat import intervals, measure, peak_footprint, strata_runs, trajectory
 from scripts.verify_muse_sequence import compare, read_header, score
 
 
@@ -24,6 +24,15 @@ def test_contiguous_decode_intervals():
     for samples, width in (([0], 1), ([1], 0)):
         with pytest.raises(ValueError):
             intervals(samples, width)
+
+
+def test_engine_peak_uses_footprint_not_rss(tmp_path):
+    stats = tmp_path/"engine.time"
+    stats.write_text("     123  maximum resident set size\n")
+    with pytest.raises(RuntimeError, match="footprint"):
+        peak_footprint(stats)
+    stats.write_text("     123  maximum resident set size\n     456  peak memory footprint\n")
+    assert peak_footprint(stats) == 456
 
 
 def test_natural_chat_measurement():
@@ -62,6 +71,7 @@ def test_strata_chat_uses_identical_ids_without_prefix_reuse(monkeypatch):
     answer = {"n": 80, "ids": [8, 9, 10], "seconds": 0.25, "pp_s": 0.5, "cached_tokens": 0}
 
     def run_cli(command, **kwargs):
+        assert command[:2] == ["meter", "strata-glimmer"]
         assert command[command.index("--suffix")+1] == "0"
         assert command[command.index("--kv-swa")+1] == "fp16"
         warmup, actual = map(json.loads, kwargs["input"].splitlines())
@@ -71,14 +81,14 @@ def test_strata_chat_uses_identical_ids_without_prefix_reuse(monkeypatch):
 
     monkeypatch.setattr("scripts.measure_muse_chat.subprocess.run", run_cli)
     chat = SimpleNamespace(response=lambda ids: {"content": "ok"})
-    result, = strata_runs(chat, prompt, args)
+    result, = strata_runs(chat, prompt, args, prefix=["meter"])
     assert result["timing"]["prefill_tokens_per_second"] == 160
     assert result["timing"]["decode_tokens_per_second"] == 8
     assert result["trajectory_sha256"] == trajectory(answer["ids"])
     assert "ids" not in result
     answer["cached_tokens"] = 1
     with pytest.raises(RuntimeError, match="cached"):
-        list(strata_runs(chat, prompt, args))
+        list(strata_runs(chat, prompt, args, prefix=["meter"]))
     args.kv_dtype = "f32"
     with pytest.raises(ValueError, match="f16"):
         list(strata_runs(chat, prompt, args))

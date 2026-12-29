@@ -72,13 +72,13 @@ def measure(chat, model, prompt, count, repeats, width):
                "intervals": intervals(model.step_ns, width)}
 
 
-def strata_runs(chat, prompt, args):
+def strata_runs(chat, prompt, args, *, prefix=()):
     """Use the upstream binary's own clocks and the same rendered IDs over stdio."""
     if args.kv_dtype != "f16" or not 64 <= args.batch_size <= 2048:
         raise ValueError("Strata Metal comparison needs f16 KV and a prefill chunk in 64..2048")
     if min(args.count, args.repeats) < 1 or len(prompt)+args.count > args.context:
         raise ValueError("invalid Strata measurement budget")
-    command = [args.strata, "--model", args.model, "--ctx", str(args.context),
+    command = [*prefix, args.strata, "--model", args.model, "--ctx", str(args.context),
                "--kv", "fp16", "--kv-swa", "fp16", "--prefill-chunk", str(args.batch_size),
                "--parallel", "1", "--temp", "0", "--suffix", "0", "--serve-stdio"]
 
@@ -122,6 +122,27 @@ def build(directory, compiler):
                     "sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in artifacts}}
 
 
+def peak_footprint(path):
+    """Darwin time -l reports the engine process high-water mark in bytes."""
+    for line in path.read_text().splitlines():
+        fields = line.split()
+        if fields[1:] == ["peak", "memory", "footprint"] and int(fields[0]) > 0:
+            return int(fields[0])
+    raise RuntimeError("missing engine peak memory footprint")
+
+
+def benchmark(pack, work, args, request, prefix):
+    chat = MuseChat(pack.metadata)
+    prompt = chat.encode_chat(**request)
+    if args.strata:
+        yield from strata_runs(chat, prompt, args, prefix=prefix)
+        return
+    runner, receipt = build(work, args.compiler)
+    with TimedMuse(pack, [*prefix, runner], args.context, batch_size=args.batch_size, kv_dtype=args.kv_dtype) as model:
+        for result in measure(chat, model, prompt, args.count, args.repeats, args.interval):
+            yield {**result, "plan": model.plan.describe(), "build": receipt}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model")
@@ -134,20 +155,24 @@ def main():
     parser.add_argument("--count", type=int, default=256)
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--interval", type=int, default=20)
+    parser.add_argument("--peak-memory", action="store_true",
+                        help="include macOS engine peak footprint over startup, warmup and all turns")
     args = parser.parse_args()
+    if args.peak_memory and sys.platform != "darwin":
+        parser.error("--peak-memory requires macOS /usr/bin/time")
     request = json.load(sys.stdin)
     with open_pack(args.model) as pack, tempfile.TemporaryDirectory() as work:
-        chat = MuseChat(pack.metadata)
-        prompt = chat.encode_chat(**request)
-        if args.strata:
-            for result in strata_runs(chat, prompt, args):
-                print(json.dumps(result, ensure_ascii=False), flush=True)
-            return
-        runner, receipt = build(work, args.compiler)
-        with TimedMuse(pack, runner, args.context, batch_size=args.batch_size, kv_dtype=args.kv_dtype) as model:
-            for result in measure(chat, model, prompt, args.count, args.repeats, args.interval):
-                print(json.dumps({**result, "plan": model.plan.describe(), "build": receipt},
-                                 ensure_ascii=False), flush=True)
+        stats = Path(work)/"engine.time"
+        prefix = ["/usr/bin/time", "-l", "-o", str(stats)] if args.peak_memory else []
+        rows = benchmark(pack, work, args, request, prefix)
+        if args.peak_memory:
+            # The meter only publishes its result once the engine exits.
+            rows = list(rows)
+            peak = peak_footprint(stats)
+            for row in rows:
+                row.setdefault("memory", {})["engine_peak_footprint_bytes"] = peak
+        for row in rows:
+            print(json.dumps(row, ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__":

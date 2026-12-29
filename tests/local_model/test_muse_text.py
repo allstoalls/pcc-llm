@@ -130,6 +130,27 @@ def test_response_visibility_and_tools(chat):
     assert "tool_calls" not in response(text[:-20])
 
 
+def test_matrix_plan_is_limited_to_full_fp16_batches(tmp_path):
+    path = tmp_path/"panels.gguf"
+    path.write_bytes(muse_image(layers=3, head_size=128, context=128))
+    with open_pack(path) as pack:
+        def matrix_records(batch_size, dtype):
+            plan = MusePlan(pack, 128, batch_size=batch_size, kv_dtype=dtype)
+            rows = [r for r in struct.iter_unpack("<3q3B5x12I4f", plan.records) if r[3] == 3]
+            assert len(rows) == plan.describe()["matrix_projections"]
+            return rows
+
+        assert not matrix_records(63, "f16")
+        assert not matrix_records(64, "f32")
+        panels = matrix_records(64, "f16")
+        assert {r[10] for r in panels} == {10, 11, 12, 16, 17, 18, 19, 21, 22, 23, 29, 42}
+        for record in panels:
+            _, _, groups, _, key, height, op, src, _, width, code, *_ = record
+            assert op == 2 and (key & 63) == code+1
+            assert groups % 8 == 0 and height == 4
+            assert width % 256 == 0 and src % 4 == 0
+
+
 def test_plan_bounds(tmp_path):
     path = tmp_path / "muse.gguf"
     path.write_bytes(muse_image())

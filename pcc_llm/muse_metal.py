@@ -60,8 +60,10 @@ _NORM_KEY = 63
 _MAX_STAGED_WIDTH = 6656
 
 # Arena offsets use 32-bit words. K and V are interleaved per position.
-# Projection groups unpack a weight once for up to four prompt positions.
+# Vector groups reuse weights across four positions. Matrix groups stage
+# a panel for all 64 positions of a full prompt chunk.
 _KERNEL = """
+#include <metal_simdgroup_matrix>
 // One SIMD group consumes a 256-value superblock per iteration. The
 // sign mask and scales below are shared by a lane's eight consecutive
 // coefficients. Keep the original scalar decoder for other layouts.
@@ -74,6 +76,47 @@ inline Eight group_weights(device const uchar *row, uint col, uint type,
                            device const uchar *table) {
     uint tile = (col%256)/8, stripe = tile/4, k = tile%4;
     uint4 shifts = uint4(0, 1, 2, 3);
+    // IQ1 and the two 4-bit formats use this path only in matrix tiles.
+    // Scalar decode retains its original lane order.
+    if (type == 19 || type == 29) {
+        auto p = row + (col/256)*(type==19 ? 50 : 56);
+        uint high, scale, low;
+        float d;
+        if (type == 19) {
+            uint meta = word(p+34+2*stripe);
+            high = ((meta >> (3*k)) & 7) | ((meta >> 12) & 8);
+            scale = (meta >> 12) & 7;
+            low = p[2+tile];
+            d = fp16(p);
+        } else {
+            auto meta = reinterpret_cast<device const ushort4 *>(p+48)[0];
+            ushort bits16 = (meta.x>>12) | ((meta.y>>8)&240) | ((meta.z>>4)&3840) | (meta.w&61440);
+            d = float(as_type<half>(bits16));
+            high = bits(p+32,tile,4);
+            scale = (meta[tile/8]>>(3*(tile/2%4))) & 7;
+            low = p[tile];
+        }
+        float delta = high & 8 ? -0.125f : 0.125f;
+        auto codes = reinterpret_cast<device const char4 *>(table) + 2*(low+256*(high&7));
+        d *= float(2*scale+1);
+        return {d*(float4(codes[0])+delta), d*(float4(codes[1])+delta)};
+    }
+    if (type == 23 || type == 12) {
+        auto p = row + (col/256)*(type==23 ? 136 : 144);
+        auto q = p + (type==23 ? 8 + 16*stripe + col%16 : 16 + 32*(stripe/2) + col%32);
+        auto bytes = reinterpret_cast<device const uchar4 *>(q);
+        uint shift = 4*(type==23 ? (col/16)%2 : stripe%2);
+        uint4 a = (uint4(bytes[0]) >> shift) & 15u, b = (uint4(bytes[1]) >> shift) & 15u;
+        if (type == 12) {
+            uint g = stripe;
+            uint s = g<4 ? p[4+g]&63 : (p[8+g]&15) | ((p[g]>>6)<<4);
+            uint m = g<4 ? p[8+g]&63 : (p[8+g]>>4) | ((p[g+4]>>6)<<4);
+            return {fp16(p)*float4(a*s)-fp16(p+2)*m, fp16(p)*float4(b*s)-fp16(p+2)*m};
+        }
+        float d = fp16(p)*(float(bits(p+4,stripe,4) + 16*bits(p+2,stripe,2))-32);
+        return {d*float4(nl[a.x],nl[a.y],nl[a.z],nl[a.w]),
+                d*float4(nl[b.x],nl[b.y],nl[b.z],nl[b.w])};
+    }
     if (type == 42) {
         auto p = row + 18*(col/64);
         auto q = p+2+(col%64)/4;
@@ -172,7 +215,8 @@ inline void store_projection(device float *arena, constant uint *p,
 
 // Projection keys use the low six bits for GGUF type + 1. Bit 6
 // pairs rows and bit 7 tiles positions. ATTENTION_KEY and NORM_KEY
-// have dedicated layouts. Zero selects the generic path.
+// have dedicated layouts. Bit 8 selects matrix prefill without pairing.
+// Zero selects the generic path.
 constant uint variant [[function_constant(0)]];
 
 kernel void muse(device const uchar *w [[buffer(0)]],
@@ -194,6 +238,52 @@ kernel void muse(device const uchar *w [[buffer(0)]],
     float eps = as_type<float>(p[12]), base = as_type<float>(p[13]);
     threadgroup float shared[NORM_WIDTH + 1];
     threadgroup float scores[256];
+    threadgroup float4 tile[512];
+    if (variant >= 256) {
+        // Each SIMD group owns 16 positions and all 32 output rows.
+        // Unpack eight weights per lane, then transpose the layout of
+        // the 8-wide strips so each 8x8 submatrix is contiguous.
+        uint sg = row % 4, id = sg*32 + lane;
+        uint r0 = (row/4)*32, tt = sg*16;
+        auto weights = w + ulong(r0+id/4)*stride;
+        auto input = x + tt*pitch;
+        auto panel = reinterpret_cast<threadgroup float *>(tile);
+        simdgroup_float8x8 acc[8];
+        #pragma unroll
+        for (uint i=0; i<8; ++i)
+            acc[i] = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+        for (uint j=0; j<n; j+=32) {
+            Eight v = group_weights(weights,j+(id%4)*8,(variant&63u)-1,table);
+            uint dst = ((id%4)*32 + id/4)*2;
+            tile[dst] = v.lo;
+            tile[dst+1] = v.hi;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint k=0; k<32; k+=8) {
+                simdgroup_float8x8 l0, l1;
+                simdgroup_load(l0,input+j+k,pitch);
+                simdgroup_load(l1,input+8*pitch+j+k,pitch);
+                #pragma unroll
+                for (uint i=0; i<4; ++i) {
+                    simdgroup_float8x8 r;
+                    simdgroup_load(r,panel+k*32+i*64,8,ulong2(0),true);
+                    simdgroup_multiply_accumulate(acc[i],l0,r,acc[i]);
+                    simdgroup_multiply_accumulate(acc[i+4],l1,r,acc[i+4]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        // Reuse the same threadgroup storage for the fused epilogue.
+        #pragma unroll
+        for (uint i=0; i<8; ++i)
+            simdgroup_store(acc[i],panel+tt*32+(i/4)*256+(i%4)*8,32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i=id; i<2048; i+=128) {
+            uint t = i/32;
+            store_projection(arena,p,t,step[2]+t,pitch,r0+i%32,panel[i]);
+        }
+        return;
+    }
     if (variant == ATTENTION_KEY) {
         // Four SIMD groups cooperate on a 128-channel head. In the
         // score pass each group handles every fourth history position.
@@ -403,6 +493,7 @@ kernel void muse(device const uchar *w [[buffer(0)]],
             return;
         }
         float a = 0;
+        #pragma unroll 8
         for (uint j=lane; j<n; j+=32) a += x[j] * weight(weights,j,format,table);
         float v = simd_sum(a);
         if (op == 3) {
@@ -568,6 +659,7 @@ class MusePlan:
         self.batch_size = min(batch_size, context)
         self.kv_dtype = kv_dtype
         self.records = bytearray()
+        self.matrix_projections = 0
         self.floats = 0
         self.file_bytes = pack.sources[0].size
         # Logical weight traffic for one decode with the vocabulary head.
@@ -663,6 +755,7 @@ class MusePlan:
             "buffer_bytes": self.buffer_bytes,
             "mapped_file_bytes": self.file_bytes,
             "decode_projection_bytes": self.projection_bytes,
+            "matrix_projections": self.matrix_projections,
             "body_dispatches": self.body_count,
             "dispatches_with_head": self.op_count,
             "dispatches_per_command_limit": self.group_limit,
@@ -720,9 +813,16 @@ class MusePlan:
         if not 0 <= key < _ATTENTION_KEY:
             raise ValueError("invalid Muse projection format")
         height = 4 if key and rows % 4 == 0 else 1
-        if (key and code in (10, 11, 16, 17, 18, 21, 22, 42) and rows % 8 == 0
-                and width % 256 == 0 and self.pitch % 4 == src % 4 == 0):
-            key |= 64
+        if key and width % 256 == 0 and self.pitch % 4 == src % 4 == 0:
+            if code in (10, 11, 16, 17, 18, 21, 22, 42) and rows % 8 == 0:
+                key |= 64
+            # Keep scalar decode for the additional matrix formats. A full
+            # panel can read up to a ushort4 at a time from the GGUF.
+            if (op == 2 and self.batch_size == 64 and self.kv_dtype == "f16"
+                    and rows % 32 == 0 and offset % 8 == 0
+                    and (key & 64 or code in (12, 19, 23, 29))):
+                kind = 3
+                self.matrix_projections += 1
         # The key writer and attention consumer must agree on layout.
         # For op 7 the otherwise unused ratio slot is the key vector width.
         if width == _ATTENTION_WIDTH:
@@ -783,7 +883,8 @@ class MetalMuse:
         self._process = None
         try:
             self._process = subprocess.Popen(
-                [str(runner)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                runner if isinstance(runner, (list, tuple)) else [str(runner)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=self._errors, pass_fds=(fd,),
             )
             os.set_blocking(self._process.stdin.fileno(), False)

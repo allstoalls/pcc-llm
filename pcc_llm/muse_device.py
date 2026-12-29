@@ -144,7 +144,7 @@ def process(ctx, state, header, plan, src) -> i64:
         return 30
     command = stack_alloc(536)
     loc = stack_alloc(16)
-    # Each row is reduced by one 32-lane SIMD group.
+    # The x dimension is always one 32-lane SIMD group.
     store_i64(grid, 0, 1)
     store_i64(grid, 16, 1)
     store_i64(group, 0, 32)
@@ -179,10 +179,22 @@ def process(ctx, state, header, plan, src) -> i64:
         result: i64 = specialize(ctx, state, src, key, records, grid, group)
         if result != 0:
             return result
-        if load_i8(row, 24) == 2 and batch_limit > 1:
+        mode_key: i64 = load_i8(row, 24)
+        if (mode_key == 2 or mode_key == 3) and batch_limit > 1:
             result = specialize(ctx, state, src, key + 128, records, grid, group)
             if result != 0:
                 return result
+        # Kind 3 adds a full 64-position matrix pipeline. Each group
+        # writes 32 rows, eight times as many as the base launch.
+        if mode_key == 3:
+            if batch_limit != 64 or load_i64(row, 16) % 8 != 0 or load_i8(row, 26) != 4:
+                return 37
+            store_i64(grid, 8, load_i64(row, 16) // 8)
+            store_i64(grid, 16, 1)
+            result = specialize(ctx, state, src, 256 + (key & 63), records, grid, group)
+            if result != 0:
+                return result
+            store_i64(grid, 16, batch_limit)
         i = i + 1
     store_i64(command, 0, count)
     if send(command, 8) != 0:
@@ -236,7 +248,10 @@ def process(ctx, state, header, plan, src) -> i64:
                 depth: i64 = batch
                 if kind == 1:
                     depth = 1
-                elif kind == 2:
+                elif kind == 3 and batch == 64:
+                    depth = 1
+                    variant = 256 + (variant & 63)
+                elif kind == 2 or kind == 3:
                     depth = (batch + 3) // 4
                     if batch > 1:
                         variant = variant + 128
@@ -244,8 +259,10 @@ def process(ctx, state, header, plan, src) -> i64:
                 bind_arg(records, 0, 1, load_ptr(op, 0), load_i64(op, 8))
                 bind_arg(records, 3, 2, ptr_add(op, 32), 64)
                 groups: i64 = load_i64(op, 16)
-                # Paired rows halve y for both decode and tiled prefill.
-                if (variant & 64) != 0:
+                # The full matrix grid takes precedence over row pairing.
+                if variant >= 256:
+                    groups = groups // 8
+                elif (variant & 64) != 0:
                     groups = groups // 2
                 store_i64(grid, 8, groups)
                 store_i64(grid, 16, depth)
@@ -310,15 +327,15 @@ def muse_main() -> i64:
     if pcc_metal_device_open(slot) != 0:
         return 3
     ctx = load_ptr(slot, 0)
-    # Three retained buffers followed by the 8-bit pipeline key space.
-    state = calloc(1, 24 + 256 * 8)
+    # Three retained buffers followed by the projection and matrix pipelines.
+    state = calloc(1, 24 + 320 * 8)
     plan = calloc(count, 96)
     src = calloc(1, size + 1)
     status: i64 = 4
     if ptr_is_null(state) == 0 and ptr_is_null(plan) == 0 and ptr_is_null(src) == 0:
         status = prepare(ctx, state, header, plan, src)
         key: i64 = 0
-        while key < 256:
+        while key < 320:
             pipeline = load_ptr(state, 24 + 8 * key)
             if ptr_is_null(pipeline) == 0:
                 pcc_metal_device_pipeline_release(ctx, pipeline)

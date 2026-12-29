@@ -439,8 +439,8 @@ session before any output from that chunk can be reused.
 #### Prompt batches and session memory
 
 The default prefill chunk covers up to eight consecutive positions of
-one sequence. Set `--batch-size` from 1 to 64. Each projection reuses a
-decoded weight across up to four positions. For aligned Q2_0, Q2_K,
+one sequence. Set `--batch-size` from 1 to 64. The vector path reuses
+a decoded weight across up to four positions. For aligned Q2_0, Q2_K,
 Q3_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S projections, each lane
 unpacks eight adjacent coefficients at a time. Other shapes and formats
 keep the scalar Metal decoder. For those eight formats with aligned inputs
@@ -450,8 +450,24 @@ four positions. This reuses
 each activation across rows and each unpacked weight across positions.
 A partial tile points unused columns at a valid input and stores only
 live outputs. Decode keeps two rows and one position. Other shapes use
-one row per SIMD group. Each result retains the original float32 lane
+one row per SIMD group. This path retains the original float32 lane
 order.
+
+With `--kv-dtype f16 --batch-size 64`, a full chunk uses Metal SIMD-group
+matrix multiplication for eligible body projections. This covers the
+eight formats above plus IQ1_S, IQ1_M, Q4_K and IQ4_XS. Each threadgroup
+unpacks a 32 by 32 weight panel into contiguous 8 by 8 tiles. Four SIMD
+groups reuse the panel for 16 positions each, accumulating in float32.
+The same 8 KiB of threadgroup memory stages the result for gate, SwiGLU
+or cache writes. The mapped GGUF remains unchanged. No second set of
+resident weights is needed.
+
+The matrix path requires aligned input and weight addresses, a multiple
+of 256 input columns and a multiple of 32 output rows. The plan reports
+the count as `matrix_projections`. Shorter batches, the vocabulary head,
+single-token decode and FP32 KV use the vector or scalar path. Matrix
+multiplication changes the order of additions. Use a smaller batch or
+FP32 KV when comparing against the original reduction order.
 
 For a 128-channel attention head, four SIMD groups cooperate. Each group
 computes scores for every fourth visible key, storing up to 256 scores
@@ -686,6 +702,67 @@ engine's own prefill and decode clocks. The upstream Metal engine uses
 a minimum prefill chunk of 64 and supports FP16 KV. Confirm both the
 generated lengths and the answers when comparing different engines.
 
+Add `--peak-memory` on macOS to run either native engine under
+`/usr/bin/time -l`. Each turn reports the same process lifetime maximum
+in `memory.engine_peak_footprint_bytes` after the engine exits. This
+includes setup and warmup but excludes the Python host and compiler.
+Clean file mappings can be absent from the footprint. Report mapped
+model size and Metal allocations separately. Do not add these counters.
+
+#### Full-panel matrix prefill
+
+The complete 52-layer IQ2_S checkpoint ran on a 96 GiB M2 Max under
+macOS 27.2.1. Both PCC frontends used revision c8bfcece5 and emitted
+identical IR and arm64 driver bytes. The host used CPython 3.15.3.
+The [Strata v0.2.44](https://github.com/Niko1221/Strata/releases/tag/v0.2.44)
+release manifest selected Glimmer 0.1.94 (20026432573c). All three
+received the same prompt IDs, FP16 KV, 64-token chunks, one sequence,
+greedy selection and no prefix reuse. Context limits were 512 and 4608.
+The 203-token turn asked for a Python list repair. The 4096-token turn
+required looking up dimensions near the start of a 430-row table.
+
+Each engine ran twice per prompt in separate processes, with the order
+reversed on the second pass. Rates divide total tokens by total stage
+time. Peak footprint is the larger process measurement. The Metal column
+uses PCC's observed allocation high-water mark and Strata's reported
+device allocation at startup. The latter is not a Metal peak.
+
+| Prompt | Engine | Prefill tokens/s | Decode tokens/s | Engine peak MiB | Metal GiB |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 203 | pcc0 | 83.76 | 9.52 | 66.61 | 11.03 |
+| 203 | pcc1 | 92.05 | 9.71 | 66.38 | 11.03 |
+| 203 | Strata | 95.26 | 10.23 | 14414.47 | 13.88 |
+| 4096 | pcc0 | 72.81 | 7.13 | 179.30 | 11.14 |
+| 4096 | pcc1 | 64.64 | 6.50 | 179.36 | 11.14 |
+| 4096 | Strata | 72.57 | 7.24 | 14420.91 | 13.93 |
+
+The PCC engines mapped the full 11,805,729,024-byte file. Their small
+process footprints exclude most of that mapping. All 312 eligible body
+projections used matrix tiles on full chunks. In a fresh f0d7f72
+baseline on the same toolchain, pcc1 prefilled at 30.58 and 26.92
+tokens/s respectively. Performance varied during sustained runs, including
+on the unchanged Strata binary. Neither PCC frontend sustained 10 decode
+tokens/s across the complete 20-step intervals.
+
+To isolate decode, a separate run kept old and new pcc1 drivers resident
+and alternated which went first every 20 steps. The short turn measured
+7.31 versus 7.33 tokens/s and the long turn 6.48 versus 6.52. The
+difference was below 1% in both cases. The clear improvement was in
+prefill.
+
+Both PCC builds reproduced the baseline generation IDs on both turns.
+All three engines returned the same public answers. Generation lengths
+were 105 tokens on the short turn, 111 for PCC and 117 for Strata on
+the long turn. Four additional text checks passed. In the FP32 KV path,
+all 100 vocabulary row hashes matched the previous driver. For FP16 KV,
+25 distinct offsets each exercised a 64-token panel and three subsequent
+decode steps. All 100 choices matched the previous FP16 path and the
+independent NumPy reference. The maximum absolute logit difference from
+the previous FP16 path was 0.01257 or less. These checks cover specific
+inputs and do not measure general model quality.
+
+#### Earlier comparison at f0d7f72
+
 On the same M2 Max, the following comparison used matching PCC frontend
 revisions, the same full IQ2_S file, FP16 KV, chunk size 64, one sequence
 and identical prompt IDs. The official [Strata Glimmer 0.1.94 Metal build](https://github.com/Niko1221/Strata/releases/tag/v0.2.42)
@@ -738,6 +815,10 @@ from the slice.
 Attention references include [Strata's split attention](https://github.com/Niko1221/Strata/blob/20026432573c/engine/src/glimmer/metal/shaders/glimmer_ops.metal),
 [Strata's cooperative score groups](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/metal/kernels/qsa2.metal)
 and [PMetal's Muse grouped-query attention](https://github.com/Epistates/pmetal/blob/f89d86fea3bd60e18c9f0a1ff3b949c5342ddbb3/crates/pmetal-models/src/architectures/muse_glimmer.rs).
+
+For matrix prefill see [Strata's Glimmer quantization kernels](https://github.com/Niko1221/Strata/blob/464a7bde8c67caf98a65a971fa8bc9856720941c/engine/src/glimmer/metal/shaders/glimmer_quant.metal),
+[its weight repacking policy](https://github.com/Niko1221/Strata/blob/464a7bde8c67caf98a65a971fa8bc9856720941c/engine/src/glimmer/metal/glimmer_metal_engine.mm)
+and [PMetal's aligned quantized loads](https://github.com/Epistates/pmetal/blob/42a2463fd286a01ea8f3780bb67e4ebd68af6316/crates/pmetal-metal/src/kernels/metal4/quant_gemv_metal4.metal).
 
 Projection and batching references include [Strata's fused normalization](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/metal/kernels/gr.metal),
 [Strata's specialized GEMV](https://github.com/Niko1221/Strata/blob/73d4f4196c25a65e02f6b9ef25d354826ce55105/engine/metal/kernels/gemv.metal),

@@ -122,6 +122,25 @@ def test_muse_resident(tmp_path):
             patch.setattr(muse_metal, "_ATTENTION_WIDTH", 0)
             assert parallel == replay(dtype)
 
+    # Exercise both halves of each panel, an odd tail, the first decode
+    # and a wrap with a nonzero starting position. Keep the KV dtype fixed.
+    path.write_bytes(muse_image(layers=3, head_size=128, context=140, window=37))
+    with open_pack(path) as pack, MetalMuse(pack, runner, 140, batch_size=64, kv_dtype="f16") as tiled:
+        def traverse(chunk):
+            result = []
+            tiled.reset()
+            for end in (5, 69, 70, 134, 139):
+                while end - tiled.position > chunk:
+                    tiled.prefill(stream[tiled.position:tiled.position+chunk], project_last=False)
+                result.append(tiled.prefill(stream[tiled.position:end], logits=True))
+            result.append(tiled.step(stream[139], logits=True))
+            return result
+
+        assert tiled.plan.matrix_projections > 0
+        for (token, logits), (expected, scores) in zip(traverse(64), traverse(16), strict=True):
+            assert token == expected
+            assert logits == pytest.approx(scores, abs=0.002)
+
     # K and V share one input tile, but only V may bypass head RMS and
     # rotation. Exercise both a partial tile and a local cache wrap.
     path.write_bytes(muse_image(layers=1, paired_kv=True))
