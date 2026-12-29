@@ -116,6 +116,19 @@ def test_teacher_forcing_and_greedy_stop():
         FlashSession.generate(session, [1, 2], 3)
 
 
+def test_measure_records_the_frontier_and_every_continuation():
+    from array import array
+    from hashlib import sha256
+
+    outputs = [array("f", values) for values in ([2., 0.], [0., 1.], [0., 3.])]
+    session = SimpleNamespace(append=lambda ids: outputs[ids[0]],
+                              context=3, cache=SimpleNamespace(misses=0))
+    trace = []
+    measure(session, [0, 1, 2], 1, 2, trace=trace)
+    assert [x["first"] for x in trace] == [0, 1, 1]
+    assert [x["sha256"] for x in trace] == [sha256(x.tobytes()).hexdigest() for x in outputs]
+
+
 def test_padding_keeps_one_expert_per_tile():
     slots = [8, 5, 7, 8, 5, 2, 3, 8, 9, 5, 5, 8, 5]
     loads = [(13, 1, i*EXPERT_BYTES, 1) for i in (5, 8)]
@@ -173,5 +186,124 @@ def test_stream_mixed_blocks_and_short_read(tmp_path):
             path.write_bytes(b"short")
             with pytest.raises(RuntimeError, match="status 15"):
                 device.run([(0, 1, 0, 512)])
+        finally:
+            device.close()
+
+
+def test_mapped_ranges_skip_experts_and_preserve_word_offsets():
+    from pcc_llm.flash_layout import DenseRef, map_ranges
+    from pcc_llm.packs import Span
+
+    dense = {"last": Span(0, 1 << 35, 32), "b": Span(0, 8192, 8), "a": Span(0, 4112, 4)}
+    regions, refs = map_ranges(dense, 4096)
+    assert regions == [(4096, 4104), (1 << 35, 32)]
+    assert refs == {"a": DenseRef(1, 4), "b": DenseRef(1, 1024), "last": DenseRef(2, 0)}
+    with pytest.raises(ValueError, match="misaligned"):
+        map_ranges({"bad": Span(0, 1, 4)})
+
+
+def test_flash_arena_lifetimes_and_capacity():
+    from pcc_llm.flash_metal import Arena
+
+    for batch, context in ((1, 1), (17, 65), (4096, 4608)):
+        a = Arena(batch, context)
+        assert a.ring == batch+127
+        assert a.heads == a.query
+        assert a.groups >= a.heads+32768*batch
+        assert a.groups+batch*8192 <= a.size
+        assert a.rows+batch*24*66 <= a.chosen
+        assert a.chosen+batch*30 <= a.gain
+        assert a.down+batch*5120*6 <= a.size
+        assert a.size*4 < 2 << 30
+
+
+def test_reuse_cache_after_sequence_reset():
+    cache = SlotCache(None, 6*EXPERT_BYTES, 1)
+    cache.table = SimpleNamespace(spans=lambda layer, i: [
+        SimpleNamespace(offset=i*EXPERT_BYTES, size=EXPERT_BYTES)])
+    old, loads = cache.plan(0, [0, 1, 2, 3, 4, 5], 4096)
+    assert len(loads) == 6
+    session = SimpleNamespace(closed=False, cache=cache, tokens=[1]*4097)
+    FlashSession.reset(session)
+    assert session.tokens == []
+    assert all(1 < score <= 4 for score in cache.scores.values())
+    assert cache.plan(0, [0, 1, 2, 3, 4, 5], 0) == (old, [])
+    assert len(cache.plan(0, [3, 4, 5, 6, 7, 8], 1)[1]) == 3
+
+
+def test_long_prompt_retention_and_streaming():
+    cache = SlotCache(None, 384*EXPERT_BYTES, 4096)
+    cache.table = SimpleNamespace(spans=lambda layer, i: [
+        SimpleNamespace(offset=i*EXPERT_BYTES, size=EXPERT_BYTES)])
+    cache.plan(0, [0, 1, 2, 3, 4, 5]*3904+[6, 7, 8, 9, 10, 11]*192, 0)
+    assert cache.scores[0, 6] > cache.scores[0, 0]
+    got = []
+    outputs = iter(([0, 0, 1], [0, 1, 0]))
+    session = SimpleNamespace(tokens=[], context=3, cache=SimpleNamespace(hits=4, misses=2),
+                              append=lambda ids: next(outputs))
+    ids, stats = FlashSession.generate(session, [0], 2, on_token=got.append)
+    assert got == ids == [2]
+    assert stats["expert_hits"] == stats["expert_misses"] == 0
+
+
+def test_decode_read_slices_cover_each_matrix_once():
+    from pcc_llm.flash_layout import decode_reads
+
+    jobs = [(1 << 35, 1, EXPERT_BYTES*2017, 3041280),
+            (1 << 36, 1, EXPERT_BYTES*2017+6082560, 3870720)]
+    chunks = decode_reads(jobs)
+    assert len(chunks) == 4
+    for i, (offset, _, dest, size) in enumerate(jobs):
+        first, second = chunks[i*2:i*2+2]
+        assert first == (offset, 1, dest, 2 << 20)
+        assert second == (offset+first[3], 1, dest+first[3], size-first[3])
+    assert decode_reads([]) == []
+
+
+def test_reject_split_dense_weights_in_one_dispatch():
+    from pcc_llm.flash_layout import DenseRef
+    from pcc_llm.flash_stream import FlashDevice
+
+    dev = object.__new__(FlashDevice)
+    dev.keys, dev.ops = {"mixes": 0}, bytearray()
+    with pytest.raises(ValueError, match="split Flash"):
+        dev.add("mixes", (1, 1, 1), 32, 0, 0, DenseRef(1, 0), DenseRef(2, 512))
+    assert not dev.ops
+    dev.add("mixes", (1, 1, 1), 32, 0, 0, DenseRef(1, 0), DenseRef(1, 512))
+    assert len(dev.ops) == 128
+    assert struct.unpack_from("<q", dev.ops, 120) == (1,)
+
+
+@pytest.mark.metal
+def test_mapped_projections_match_the_original_reduction(tmp_path):
+    import mmap
+    import re
+
+    from pcc_llm import flash_kernels
+    from pcc_llm.flash_layout import DenseRef
+    from pcc_llm.flash_stream import FlashDevice
+
+    rng = random.Random(4096)
+    width = 256
+    q8 = b"".join(struct.pack("<e", .03125)+rng.randbytes(32) for _ in range(8*width//32))
+    dense = struct.pack("<2048e", *(rng.uniform(-1., 1.) for _ in range(8*width)))
+    data = struct.pack("<2048f", *(rng.uniform(-1., 1.) for _ in range(8*width)))
+    path = tmp_path/"matrices"
+    page = mmap.PAGESIZE
+    path.write_bytes(q8.ljust(2*page, b"\0")+dense)
+    regions = [(0, len(q8)), (2*page, len(dense))]
+    names = re.findall(r"kernel void (\w+)\(", flash_kernels.KERNELS)
+    with path.open("rb") as stream:
+        file = SimpleNamespace(stream=stream, size=path.stat().st_size)
+        device = FlashDevice(file, (4096, 4096, 16384), flash_kernels.source(), names, regions=regions)
+        try:
+            for key, y, groups in (("q8", 2048, (2, 2, 1)), ("q8_tile", 2112, (1, 1, 1))):
+                device.add(key, groups, 128, DenseRef(1, 0), 0, y, width, 8, 8, 4, 1, 0)
+            for key, y, groups in (("dense", 2176, (2, 8, 1)), ("dense_tile", 2240, (2, 1, 1))):
+                device.add(key, groups, 128, DenseRef(2, 0), 0, y, width, 8, 0)
+            results = device.run(upload=data, out=2048, count=4*64)
+            assert results[:256] == results[256:512]
+            assert results[512:768] == results[768:]
+            assert results[:256] != results[512:768]
         finally:
             device.close()

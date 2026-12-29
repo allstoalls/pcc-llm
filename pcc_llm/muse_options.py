@@ -13,7 +13,7 @@ def add_inference_options(parser, *, engine=None, flash=False):
         "--compiler", default=DEFAULT_COMPILER,
         help="pcc1, pcc0 or the path to a native compiler (default: %(default)s)",
     )
-    batch_help = ("prompt positions per chunk (Muse 1..64, Flash 1..1024, default maximum)"
+    batch_help = ("prompt positions per chunk (Muse 1..64, Flash 1..4096, default maximum)"
                   if flash else "prompt positions per chunk, 1..64 (default: %(default)s)")
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE, help=batch_help)
     parser.add_argument("--kv-dtype", choices=("f32", "f16"), default=DEFAULT_KV_DTYPE,

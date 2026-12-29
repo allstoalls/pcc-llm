@@ -9,6 +9,7 @@ from pcc import i64
 from pcc.extern import c_abi_export
 from pcc.gpu_runtime.metal_device import (
     COMMAND_BUFFER_COMPLETED, CONTEXT_QUEUE, CONTEXT_SEND,
+    _map_descriptor, pcc_metal_device_buffer_wrap,
     _pool_pop, _pool_push, _selector, _send, _send_bind, _send_void, _send_void1, _send_word,
     pcc_metal_device_buffer_contents, pcc_metal_device_buffer_create,
     pcc_metal_device_buffer_release, pcc_metal_device_close, pcc_metal_device_open,
@@ -16,7 +17,7 @@ from pcc.gpu_runtime.metal_device import (
 )
 from pcc.unsafe import (
     call_c_abi, calloc, cstr, darwin_libsystem_symbol, free, function_addr, load_i64,
-    load_ptr, memset, null, ptr_add, ptr_is_null, read, stack_alloc, store_i64, store_ptr, write,
+    load_ptr, memset, null, page_free, ptr_add, ptr_is_null, read, stack_alloc, store_i64, store_ptr, write,
 )
 
 __pcc_freestanding__ = True
@@ -91,6 +92,21 @@ def flash_fetch(state, n: i64) -> i64:
     return 0
 
 
+@c_abi_export("flash_join")
+def flash_join(record) -> i64:
+    # Only the command thread owns the group reference. Drain a region
+    # before its first use, including on partial startup and early exit.
+    group = load_ptr(record, 24)
+    if ptr_is_null(group) == 0:
+        result = stack_alloc(8)
+        call_c_abi(darwin_libsystem_symbol(cstr("dispatch_group_wait")), "i64",
+                   ("ptr", "i64"), (group, -1), result)
+        call_c_abi(darwin_libsystem_symbol(cstr("dispatch_release")), "void",
+                   ("ptr",), (group,), None)
+        store_ptr(record, 24, null())
+    return 0
+
+
 @c_abi_export("flash_launch")
 def flash_launch(ctx, state, ops, count: i64, reads: i64) -> i64:
     buffer = _send(ctx, load_ptr(ctx, CONTEXT_QUEUE), cstr("commandBuffer"))
@@ -104,6 +120,7 @@ def flash_launch(ctx, state, ops, count: i64, reads: i64) -> i64:
     while i < 3:
         _send_bind(ctx, encoder, cstr("setBuffer:offset:atIndex:"), load_ptr(state, i * 8), 0, i)
         i = i + 1
+    bound: i64 = 0
     i = 0
     while i < count:
         op = ptr_add(ops, 128 * i)
@@ -111,9 +128,19 @@ def flash_launch(ctx, state, ops, count: i64, reads: i64) -> i64:
         width: i64 = load_i64(op, 32)
         if key < 0 or key >= load_i64(load_ptr(state, 48), 48) or width < 32 or width > 1024:
             return 22
+        # Region zero is reserved for kernels with no model weights.
+        region: i64 = load_i64(op, 120)
+        if region < 0 or region > load_i64(load_ptr(state, 48), 56):
+            return 24
+        if region != 0 and region != bound:
+            record = ptr_add(state, 584 + (region - 1) * 32)
+            flash_join(record)
+            dense = load_ptr(record, 16)
+            _send_bind(ctx, encoder, cstr("setBuffer:offset:atIndex:"), dense, 0, 0)
+            bound = region
         pipeline = load_ptr(state, 72 + 8 * key)
         _send_void1(ctx, encoder, cstr("setComputePipelineState:"), pipeline)
-        _send_bind(ctx, encoder, cstr("setBytes:length:atIndex:"), ptr_add(op, 40), 88, 3)
+        _send_bind(ctx, encoder, cstr("setBytes:length:atIndex:"), ptr_add(op, 40), 80, 3)
         call_c_abi(load_ptr(ctx, CONTEXT_SEND), "void",
                    ("ptr", "ptr", "{i64,i64,i64}", "{i64,i64,i64}"),
                    (encoder, dispatch, (load_i64(op, 8), load_i64(op, 16), load_i64(op, 24)),
@@ -128,6 +155,29 @@ def flash_launch(ctx, state, ops, count: i64, reads: i64) -> i64:
     if _send_word(ctx, buffer, cstr("status")) != COMMAND_BUFFER_COMPLETED:
         return 23
     return result
+
+
+@c_abi_export("flash_prefault")
+def flash_prefault(record) -> i64:
+    # Resolve static file pages ahead of the first dependent command. They
+    # stay read-only and file-backed. Unmapping releases any successful lock.
+    # Locked memory can be limited, so failure leaves a pageable mapping.
+    pin = darwin_libsystem_symbol(cstr("mlock"))
+    if ptr_is_null(pin) == 0:
+        status = stack_alloc(8)
+        start: i64 = 0
+        size: i64 = load_i64(record, 8)
+        while start < size:
+            part: i64 = size - start
+            if part > 67108864:
+                part = 67108864
+            store_i64(status, 0, 0)
+            call_c_abi(pin, "i32", ("ptr", "i64"),
+                       (ptr_add(load_ptr(record, 0), start), part), status)
+            if load_i64(status, 0) != 0:
+                break
+            start = start + part
+    return 0
 
 
 @c_abi_export("flash_process")
@@ -150,6 +200,40 @@ def flash_process(ctx, state, h, plan, src) -> i64:
         i = i + 1
     if receive(src, load_i64(h, 40)) != 0:
         return 9
+    # After 9 state words and 64 pipelines, each mapping owns a pages
+    # pointer, a byte length, a borrowing Metal buffer and a dispatch group.
+    # Schedule in file order so pipeline compilation and later layers' page
+    # faults overlap. No later layer can delay the current region's fence.
+    get_queue = darwin_libsystem_symbol(cstr("dispatch_get_global_queue"))
+    create = darwin_libsystem_symbol(cstr("dispatch_group_create"))
+    submit = darwin_libsystem_symbol(cstr("dispatch_group_async_f"))
+    if ptr_is_null(get_queue) or ptr_is_null(create) or ptr_is_null(submit):
+        return 5
+    if ptr_is_null(darwin_libsystem_symbol(cstr("dispatch_group_wait"))):
+        return 5
+    if ptr_is_null(darwin_libsystem_symbol(cstr("dispatch_release"))):
+        return 5
+    queue = stack_alloc(8)
+    call_c_abi(get_queue, "ptr", ("i64", "i64"), (0, 0), queue)
+    if ptr_is_null(load_ptr(queue, 0)):
+        return 5
+    i = 0
+    while i < load_i64(h, 56):
+        if receive(plan, 16) != 0:
+            return 17
+        record = ptr_add(state, 584 + i * 32)
+        if _map_descriptor(ctx, load_i64(h, 0), load_i64(plan, 0), load_i64(plan, 8),
+                           record, ptr_add(record, 8)) != 0:
+            return 18
+        if pcc_metal_device_buffer_wrap(ctx, load_ptr(record, 0), load_i64(record, 8),
+                                        ptr_add(record, 16)) != 0:
+            return 19
+        call_c_abi(create, "ptr", (), (), ptr_add(record, 24))
+        if ptr_is_null(load_ptr(record, 24)):
+            return 5
+        call_c_abi(submit, "void", ("ptr", "ptr", "ptr", "ptr"),
+                   (load_ptr(record, 24), load_ptr(queue, 0), record, function_addr("flash_prefault")), None)
+        i = i + 1
     name = stack_alloc(33)
     diag = stack_alloc(4096)
     memset(name, 0, 33)
@@ -199,18 +283,21 @@ def flash_process(ctx, state, h, plan, src) -> i64:
 
 @c_abi_export("flash_main")
 def flash_main() -> i64:
-    h = stack_alloc(56)
+    h = stack_alloc(64)
     slot = stack_alloc(8)
-    if receive(h, 56) != 0:
+    if receive(h, 64) != 0:
         return 1
     size: i64 = load_i64(h, 40)
     count: i64 = load_i64(h, 48)
     if count < 1 or count > 64 or size <= 0 or size > 1048576:
         return 2
+    regions: i64 = load_i64(h, 56)
+    if regions < 0 or regions > 1024:
+        return 2
     if pcc_metal_device_open(slot) != 0:
         return 3
     ctx = load_ptr(slot, 0)
-    state = calloc(1, 72 + 64 * 8)
+    state = calloc(1, 584 + regions * 32)
     plan = calloc(1, 4096 * 32 + 512 * 128)
     src = calloc(1, size + 1)
     status: i64 = 4
@@ -221,6 +308,15 @@ def flash_main() -> i64:
             pipeline = load_ptr(state, 72 + 8 * i)
             if ptr_is_null(pipeline) == 0:
                 pcc_metal_device_pipeline_release(ctx, pipeline)
+            i = i + 1
+        i = 0
+        while i < regions:
+            record = ptr_add(state, 584 + i * 32)
+            flash_join(record)
+            if ptr_is_null(load_ptr(record, 16)) == 0:
+                pcc_metal_device_buffer_release(ctx, load_ptr(record, 16))
+            if ptr_is_null(load_ptr(record, 0)) == 0:
+                page_free(load_ptr(record, 0), load_i64(record, 8))
             i = i + 1
         i = 0
         while i < 3:

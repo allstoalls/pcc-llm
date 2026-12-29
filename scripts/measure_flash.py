@@ -1,6 +1,7 @@
 """Match ds4-bench raw prompt prefill and teacher-forced token steps."""
 
 import argparse
+import hashlib
 import json
 import math
 import statistics
@@ -13,18 +14,27 @@ from pcc_llm.muse_driver import flash_runner
 from pcc_llm.packs import open_pack
 
 
-def measure(session, ids, count, steps, reference=None):
+def measure(session, ids, count, steps, reference=None, *, trace=None):
     if count < 1 or steps < 1 or count+steps > min(len(ids), session.context):
         raise ValueError("need the complete prompt and continuation within the session")
+    def record(scores):
+        if trace is not None:
+            if not all(map(math.isfinite, scores)):
+                raise ArithmeticError("nonfinite continuation logits")
+            trace.append({"first": max(range(len(scores)), key=scores.__getitem__),
+                          "sha256": hashlib.sha256(scores.tobytes()).hexdigest()})
+
     start = time.perf_counter()
     logits = session.append(ids[:count])
     prefill = time.perf_counter()-start
+    record(logits)
     cold = session.cache.misses
     times = []
     for token in ids[count:count+steps]:
         start = time.perf_counter()
-        session.append([token])
+        scores = session.append([token])
         times.append(time.perf_counter()-start)
+        record(scores)
     if not all(map(math.isfinite, logits)):
         raise ArithmeticError("nonfinite Flash frontier")
     data = {
@@ -49,21 +59,26 @@ def main():
     parser.add_argument("prompt", type=Path)
     parser.add_argument("--prefill", type=int, default=256)
     parser.add_argument("--steps", type=int, default=100)
-    parser.add_argument("--context", type=int, default=4096)
+    parser.add_argument("--context", type=int, default=4608)
     parser.add_argument("--cache-gib", type=int, default=20)
     parser.add_argument("--batch-size", type=int)
+    parser.add_argument("--trace", type=Path, help="save a top ID and full logit digest per position")
     parser.add_argument("--reference", type=Path, help="ds4-bench frontier logits JSON")
     args = parser.parse_args()
     reference = json.loads(args.reference.read_text()) if args.reference else None
     with open_pack(args.model) as pack:
         ids = FlashTokenizer(pack.metadata).encode(args.prompt.read_bytes().decode())
-        batch = min(1024, args.prefill) if args.batch_size is None else args.batch_size
+        batch = min(4096, args.prefill) if args.batch_size is None else args.batch_size
         with (
             flash_runner() as (runner, driver),
             FlashSession(pack, context=args.context, batch=batch,
                          cache_gib=args.cache_gib, runner=runner) as session,
         ):
-            data = measure(session, ids, args.prefill, args.steps, reference)
+            trace = [] if args.trace else None
+            data = measure(session, ids, args.prefill, args.steps, reference, trace=trace)
+            if trace is not None:
+                args.trace.write_text(json.dumps({"prefill": args.prefill, "steps": args.steps,
+                                                 "positions": trace}, indent=2) + "\n")
             data.update(driver=driver, cache_gib=args.cache_gib, context=args.context)
             print(json.dumps(data, indent=2))
 

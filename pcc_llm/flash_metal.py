@@ -8,7 +8,7 @@ from array import array
 from . import flash_kernels
 from .flash_layout import (
     ENGRAM, EXPERT_BYTES, INDEX_SOURCES, KV_SOURCES, LAYERS, RATIOS, VOCAB, FlashLayout, SlotCache,
-    route_waves,
+    decode_reads, route_waves,
 )
 from .flash_stream import FlashDevice
 
@@ -36,29 +36,44 @@ class Arena:
             return start
 
         self.freq = alloc(64)
-        self.raw = alloc(self.ring*512*LAYERS)
-        self.latent = {i: alloc(context*512) for i in KV_SOURCES}
+        self.raw = alloc(self.ring*256*LAYERS)
+        self.latent = {i: alloc((context//RATIOS[i])*256) for i in KV_SOURCES}
         self.index = {i: alloc(context*128) for i in KV_SOURCES}
         # Retain the even member of an unfinished pair across tile boundaries.
         self.pairs = {i: (alloc(context*512), alloc(context*512)) for i in KV_SOURCES if RATIOS[i] == 2}
         self.logits = alloc(VOCAB)
-        self.scores = alloc(batch*context)
-        for name, cols in {
-            "tokens": 1, "h": 20480, "att": 24, "ffn": 24, "x": 5120, "qr": 1280,
-            "query": 32768, "kv": 512, "tmp": 512, "pooled": 512, "heads": 32768,
-            "groups": 8192, "out": 5120, "index_k": 128, "index_q": 4096,
-            "index_w": 32, "indices": 512, "routing": 384, "chosen": 30, "gain": 6,
-            "gate": 2304, "up": 2304, "mid": 6*2304, "down": 6*5120,
-            "rows": 24*66, "features": 6144, "injection": 25600,
-        }.items():
-            setattr(self, name, alloc(batch*cols))
+
+        def reserve(**widths):
+            for name, cols in widths.items():
+                setattr(self, name, alloc(batch*cols))
+
+        # The previous layer can still be reading expert activations while
+        # the host fills Engram rows. Keep all streamed destinations separate.
+        reserve(h=20480, att=24, ffn=24, x=5120, rows=24*66, indices=512,
+                chosen=30, gain=6, out=5120)
+        # Serial kernels let the three mutually exclusive phases reuse a
+        # scratch range. Keep every phase's inputs live until its last read.
+        scratch = self.size
+        reserve(tokens=2560, features=6144, injection=25600)
+        peak = self.size
+        self.size = scratch
+        reserve(qr=1280, query=32768, kv=512, tmp=512, pooled=512,
+                index_k=128, index_q=4096, index_w=32, scores=context)
+        self.heads = self.query  # one threadgroup consumes a complete head
+        peak = max(peak, self.size)
+        self.size = self.kv  # KV and index projections are finished
+        reserve(groups=8192)
+        peak = max(peak, self.size)
+        self.size = scratch
+        reserve(routing=384, gate=2304, up=2304, mid=6*2304, down=6*5120)
+        self.size = max(peak, self.size)
 
 
 class FlashSession:
-    """A single append-only context. The caller owns the open GGUF."""
+    """One sequence at a time. The caller owns the open GGUF."""
 
-    def __init__(self, pack, *, context=4096, batch=1024, cache_gib=20, runner=None):
-        if not (1 <= context <= 4096 and 1 <= batch <= 1024 and 1 <= cache_gib <= 48):
+    def __init__(self, pack, *, context=4608, batch=4096, cache_gib=20, runner=None):
+        if not (1 <= context <= 4608 and 1 <= batch <= 4096 and 1 <= cache_gib <= 48):
             raise ValueError("invalid Flash context, batch or cache")
         self.context = context
         self.batch = min(context, batch)
@@ -66,13 +81,14 @@ class FlashSession:
         self.layout = FlashLayout(pack)
         self.cache = SlotCache(pack, cache_gib << 30, self.batch)
         self.a = Arena(self.batch, context)
-        sizes = self.layout.size, self.cache.capacity * EXPERT_BYTES, self.a.size * 4
+        sizes = 4096, self.cache.capacity * EXPERT_BYTES, self.a.size * 4
         names = re.findall(r"kernel void (\w+)\(", flash_kernels.KERNELS)
-        self.device = FlashDevice(pack.sources[0], sizes, flash_kernels.source(), names, runner=runner)
+        self.device = FlashDevice(pack.sources[0], sizes, flash_kernels.source(), names,
+                                  regions=self.layout.regions, runner=runner)
         self.closed = False
         try:
             rotary = struct.pack("<64f", *_frequencies(10000), *_frequencies(160000))
-            self.device.run(sorted(self.layout.reads), rotary, self.a.freq)
+            self.device.run(upload=rotary, at=self.a.freq)
         except BaseException:
             self.close()
             raise
@@ -87,24 +103,43 @@ class FlashSession:
         self.closed = True
         self.device.close()
 
+    def reset(self):
+        """Start a new text sequence while keeping the loaded weights and expert slots.
+
+        A new sequence cannot attend beyond its own causal frontier. It
+        overwrites every visible KV row and both members of a completed
+        compression pair before reading them.
+        """
+        if self.closed:
+            raise RuntimeError("closed Flash session")
+        self.cache.restart(len(self.tokens))
+        self.tokens.clear()
+
     def _tile(self, ids, final):
         a, dev, weights = self.a, self.device, self.layout.dense
         op = dev.add
         n, pos = len(ids), len(self.tokens)
         end = pos+n
         dev.begin_tile(n)
-        op("embed", (20, n, 1), 256, a.tokens, weights["token_embd.weight"], a.h, a.ffn)
-        dev.run(upload=struct.pack(f"<{n}f", *ids), at=a.tokens)
+        op("embed", (20, n, 1), 256, a.tokens, a.h, a.ffn)
+        # Only the requested 10 KiB rows of the 1.23 GiB table are needed.
+        dev.run(sorted((self.layout.embedding+t*10240, 2, a.tokens*4+i*10240, 10240)
+                       for i, t in enumerate(ids)))
 
         def w(name):
             return weights[prefix + name + ".weight"]
 
         def dense(name, x, y, cols, rows, count=n, f32=False):
-            op("dense", (rows//4, count, 1), 128, w(name), x, y, cols, rows, f32)
+            kernel, tile = ("dense_tile", 8) if count % 8 == 0 else ("dense", 1)
+            op(kernel, (rows//4, count//tile, 1), 128, w(name), x, y, cols, rows, f32)
 
         def q8(name, x, y, cols, rows, *, groups=1, rounded=True, count=n):
-            chunk = min(count, 4)
-            kernel, lanes = ("q8_mv", 8) if count == 1 else ("q8", 4)
+            if count == 1:
+                kernel, lanes, chunk = "q8_mv", 8, 1
+            elif count % 8 == 0:
+                kernel, lanes, chunk = "q8_tile", 8, 8
+            else:
+                kernel, lanes, chunk = "q8", 4, min(count, 4)
             op(kernel, (rows//lanes, (count+chunk-1)//chunk, 1), 128,
                w(name), x, y, cols, rows, count, chunk, groups, rounded)
 
@@ -147,7 +182,7 @@ class FlashSession:
             norm("attn_kv_a_norm", a.kv, 512)
             q8("attn_q_b", a.qr, a.query, 1280, 32768)
             rotate(a.query, a.query, 64)
-            raw = a.raw + layer*a.ring*512
+            raw = a.raw + layer*a.ring*256
             rotate(a.kv, raw, 1, 1, ring=a.ring)
             if layer in KV_SOURCES:
                 owner = layer
@@ -167,7 +202,7 @@ class FlashSession:
                         norm("indexer.k_norm", a.index_k, 128, done)
                         rotate(a.index_k, a.index[owner]+128*first, 1, 2, dim=128,
                                count=done, start=first*ratio, step=ratio)
-                    rotate(a.pooled, a.latent[owner]+512*first, 1, 3,
+                    rotate(a.pooled, a.latent[owner]+256*first, 1, 3,
                            count=done, start=first*ratio, step=ratio)
             if layer in INDEX_SOURCES and end//ratio > 512:
                 dense("indexer.attn_q_b", a.qr, a.index_q, 1280, 4096)
@@ -188,6 +223,8 @@ class FlashSession:
             chosen = dev.run(reads, slot_ids, a.chosen, out=a.chosen, count=n*6, early=early)
             experts = [int(x) for x in struct.unpack(f"<{n*6}f", chosen)]
             slots, loads = self.cache.plan(layer, experts, pos)
+            if n == 1 and loads:
+                loads = decode_reads(loads)
             q8("ffn_gate_shexp", a.x, a.gate, 5120, 2304)
             q8("ffn_up_shexp", a.x, a.up, 5120, 2304)
             op("shared_gate", (9, n, 1), 256, a.gate, a.up)
@@ -237,30 +274,34 @@ class FlashSession:
             self.close()
             raise
 
-    def generate(self, tokens, count):
-        """Greedy generation with a separate prompt timer. Exclude EOS."""
+    def generate(self, tokens, count, *, on_token=None):
+        """Emit each greedy ID immediately, excluding EOS. Keep append's logits API."""
         import time
 
         if count < 1 or len(self.tokens)+len(tokens)+count > self.context:
             raise ValueError("invalid Flash generation budget")
+        hits, misses = self.cache.hits, self.cache.misses
         start = time.perf_counter()
         scores = self.append(tokens)
         generated = []
-        first = time.perf_counter()
         for i in range(count):
             if i:
                 scores = self.append([generated[-1]])
             token = max(range(len(scores)), key=scores.__getitem__)
             if not math.isfinite(scores[token]):
                 raise ArithmeticError("nonfinite Flash logits")
+            if not i:
+                first = time.perf_counter()
             if token == 1:
                 break
             generated.append(token)
+            if on_token is not None:
+                on_token(token)
         stop = time.perf_counter()
         steps = min(count-1, len(generated))
         return generated, {
             "prompt_tokens": len(tokens), "prefill_seconds": first-start,
             "prefill_tps": len(tokens)/(first-start), "decode_steps": steps,
             "decode_seconds": stop-first, "decode_tps": steps/(stop-first) if steps else None,
-            "expert_hits": self.cache.hits, "expert_misses": self.cache.misses,
+            "expert_hits": self.cache.hits-hits, "expert_misses": self.cache.misses-misses,
         }

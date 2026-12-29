@@ -6,11 +6,12 @@ import struct
 import subprocess
 from contextlib import ExitStack
 
+from .flash_layout import DenseRef
 from .muse_driver import flash_runner
 
 
 class FlashDevice:
-    def __init__(self, source, sizes, shader, names, *, runner=None, timeout=180):
+    def __init__(self, source, sizes, shader, names, *, regions=(), runner=None, timeout=180):
         import fcntl
 
         self.timeout = timeout
@@ -28,22 +29,23 @@ class FlashDevice:
                 raise ValueError("GGUF changed after indexing")
             self.fd = fd
             self.direct = False
-            fcntl.fcntl(fd, fcntl.F_RDAHEAD, 0)
             self.proc = subprocess.Popen([runner], pass_fds=(fd,), stdin=subprocess.PIPE,
                                          stdout=subprocess.PIPE, bufsize=0)
             self.stack.callback(self._stop)
             code = shader.encode()
-            header = struct.pack("<7q", fd, source.size, *sizes, len(code), len(names))
+            header = struct.pack("<8q", fd, source.size, *sizes, len(code), len(names), len(regions))
             self.ack = header[:8]
-            self._write(header + code + b"".join(struct.pack("32s", k.encode()) for k in names))
+            table = b"".join(struct.pack("<2q", start, length) for start, length in regions)
+            self._write(header + code + table + b"".join(struct.pack("32s", k.encode()) for k in names))
             self._read(0)
+            fcntl.fcntl(fd, fcntl.F_RDAHEAD, 0)
             guard.pop_all()
 
     def begin_tile(self, count):
-        # The inherited descriptor shares these flags. Prefill can reuse
-        # filesystem pages across large tiles. Decode misses are sparse,
-        # so avoid filling the page cache with a second expert working set.
-        direct = count == 1
+        # The inherited descriptor shares these flags. Large tiles reuse
+        # filesystem pages. Bypass the second working set for sparse reads
+        # in short prompts and decode.
+        direct = count <= 64
         if direct != self.direct:
             import fcntl
             fcntl.fcntl(self.fd, fcntl.F_NOCACHE, int(direct))
@@ -84,8 +86,15 @@ class FlashDevice:
         return result[:length]
 
     def add(self, name, grid, threads, *params):
-        self.ops.extend(struct.pack("<5q22I", self.keys[name], *grid, threads,
-                                    *params, *([0] * (22 - len(params)))))
+        values = list(params)
+        region = 0
+        for i, value in enumerate(params):
+            if isinstance(value, DenseRef):
+                if region and region != value.region:
+                    raise ValueError(f"split Flash weight pair for {name}")
+                region, values[i] = value
+        self.ops.extend(struct.pack("<5q20Iq", self.keys[name], *grid, threads,
+                                    *values, *([0] * (20 - len(values))), region))
 
     def run(self, reads=(), upload=b"", at=0, out=0, count=0, early=0):
         # File and buffer ranges are in bytes. Arena offsets are in words.

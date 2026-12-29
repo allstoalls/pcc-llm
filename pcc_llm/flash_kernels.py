@@ -171,6 +171,7 @@ kernel void q8_mv(ARGS) {
         a[p[2]+r+1]=p[8] ? bf(sums.y) : sums.y;
     }
 }
+
 // Four tokens share each Q8 load in prefill.
 kernel void q8(ARGS) {
     uint r=4*g.x+sg, n=p[3], m=p[4], count=p[5], batch=p[6];
@@ -191,27 +192,62 @@ kernel void q8(ARGS) {
         if (!lane) a[p[2]+(g.y*batch+t)*m+r]=p[8] ? bf(val) : val;
     }
 }
-kernel void dense(ARGS) {
+// Share inputs over a pair of rows and weights over eight positions.
+// Keep the same lane assignment and reduction order as the 4-token path.
+kernel void q8_tile(ARGS) {
+    uint r=g.x*8+2*sg, n=p[3], m=p[4], pitch=n*p[7];
+    uint base=p[1]+g.y*8*pitch+(r/(m/p[7]))*n;
+    auto w=D+4ul*p[0]+ulong(r)*(n/32)*34;
+    float2 sums[8]={0};
+    for(uint j=lane/8;j<n/32;j+=4) {
+        auto b=w+j*34;
+        auto other=b+(n/32)*34;
+        float4 v0=float4(reinterpret_cast<device const packed_char4 *>(b+2)[lane%8])*half_at(b);
+        float4 v1=float4(reinterpret_cast<device const packed_char4 *>(other+2)[lane%8])*half_at(other);
+        #pragma unroll
+        for(uint t=0;t<8;t++) {
+            float4 x=reinterpret_cast<device const float4 *>(a+base+t*pitch)[j*8+lane%8];
+            sums[t]+=float2(dot(v0,x),dot(v1,x));
+        }
+    }
+    #pragma unroll
+    for(uint t=0;t<8;t++) {
+        float2 v=simd_sum(sums[t]);
+        uint index=p[2]+(g.y*8+t)*m+r;
+        if(!lane) {
+            a[index]=p[8] ? bf(v.x) : v.x;
+            a[index+1]=p[8] ? bf(v.y) : v.y;
+        }
+    }
+}
+template <uint N>
+inline void dense_rows(device const uchar *D, device float *a, constant uint *p,
+                       uint3 g, uint sg, uint lane) {
     uint r=4*g.x+sg, n=p[3];
-    auto x=reinterpret_cast<device const float4 *>(a+p[1]+g.y*n);
+    auto x=reinterpret_cast<device const float4 *>(a+p[1]+g.y*N*n);
     auto matrix=D+4ul*p[0];
-    float sum=0;
+    float sums[N]={0};
     for (uint j=lane;j<n/4;j+=32) {
         uint i=r*(n/4)+j;
         float4 w=p[5] ? reinterpret_cast<device const float4 *>(matrix)[i]
                       : float4(reinterpret_cast<device const half4 *>(matrix)[i]);
-        sum+=dot(w,x[j]);
+        #pragma unroll
+        for(uint t=0;t<N;t++) sums[t]+=dot(w,x[t*(n/4)+j]);
     }
-    sum=simd_sum(sum);
-    if (!lane) a[p[2]+g.y*p[4]+r]=sum;
+    #pragma unroll
+    for(uint t=0;t<N;t++) {
+        float v=simd_sum(sums[t]);
+        if (!lane) a[p[2]+(g.y*N+t)*p[4]+r]=v;
+    }
 }
+kernel void dense(ARGS) { dense_rows<1>(D,a,p,g,sg,lane); }
+kernel void dense_tile(ARGS) { dense_rows<8>(D,a,p,g,sg,lane); }
 
 kernel void embed(ARGS) {
     uint i=g.x*256+tid;
-    uint token=uint(a[p[0]+g.y]);
-    float v=half_at(D+4ul*p[1]+2ul*(token*5120+i));
-    for (uint j=0;j<4;j++) a[p[2]+g.y*20480+j*5120+i]=bf(v);
-    if (i<4) a[p[3]+g.y*24+i]=float(i==0);
+    float v=float(reinterpret_cast<device const half *>(a+p[0])[g.y*5120+i]);
+    for (uint j=0;j<4;j++) a[p[1]+g.y*20480+j*5120+i]=bf(v);
+    if (i<4) a[p[2]+g.y*24+i]=float(i==0);
 }
 
 kernel void engram(ARGS) {
@@ -377,7 +413,12 @@ kernel void rotate(ARGS) {
         v=bf(copysign(mode==1 ? e4(u) : e2(u),v)*scale);
     }
     uint row=p[9] ? pos%p[9] : g.y;
-    a[p[1]+row*stride+head*dim+j]=v;
+    uint offset=row*stride+head*dim+j;
+    // Raw and compressed KV are already BF16-rounded. Keep only the
+    // upper word, with no further quantization of the rotated tail.
+    if(mode==1 || mode==3)
+        reinterpret_cast<device ushort *>(a+p[1])[offset]=ushort(as_type<uint>(v)>>16);
+    else a[p[1]+offset]=v;
 }
 
 kernel void pool_kv(ARGS) {
@@ -436,9 +477,14 @@ kernel void index_top(ARGS) {
 
 inline uint cache_row(constant uint *p,device const float *indices,
                       uint end,uint window,uint extra,uint j) {
-    if(j<window) return p[1]+((end-window+j)%p[7])*512;
+    if(j<window) return p[1]+((end-window+j)%p[7])*256;
     uint i=j-window;
-    return p[2]+512*(extra>512 ? uint(indices[i]) : i);
+    return p[2]+256*(extra>512 ? uint(indices[i]) : i);
+}
+
+inline float2 value_at(device const float *row, uint i) {
+    ushort2 v=reinterpret_cast<device const ushort2 *>(row)[i];
+    return as_type<float2>(uint2(v)<<16);
 }
 
 kernel void attention(ARGS) {
@@ -447,18 +493,22 @@ kernel void attention(ARGS) {
     auto indices=a+p[8]+g.y*512;
     auto q=reinterpret_cast<device const float4 *>(a+p[0]+(g.y*64+g.x)*512);
     threadgroup float scores[640], peaks[8], sums[8];
+    // Resolve each indirect row once, shared by all 256 value lanes.
+    threadgroup uint rows[640];
+    for(uint j=tid;j<count;j+=256) rows[j]=cache_row(p,indices,end,window,extra,j);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float sink=weights(D,p[4])[g.x];
     float high=sink;
     for(uint j=sg;j<count;j+=8) {
-        auto k=reinterpret_cast<device const float4 *>(a+cache_row(p,indices,end,window,extra,j));
+        auto k=reinterpret_cast<device const ushort4 *>(a+rows[j]);
         float s=0;
-        for(uint d=lane;d<128;d+=32) s+=dot(q[d],k[d]);
+        for(uint d=lane;d<128;d+=32) s+=dot(q[d],as_type<float4>(uint4(k[d])<<16));
         s=simd_sum(s)*rsqrt(512.f);
         if(!lane) scores[j]=s;
         high=max(high,s);
     }
     if(!lane) peaks[sg]=high;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     high=simd_max(lane<8 ? peaks[lane] : sink);
     float total=0;
     for(uint j=tid;j<count;j+=256) {
@@ -471,10 +521,18 @@ kernel void attention(ARGS) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     total=simd_sum(lane<8 ? sums[lane] : 0.f)+exp(sink-high);
     float2 result=0;
-    for(uint j=0;j<count;j++) {
-        auto k=reinterpret_cast<device const float2 *>(a+cache_row(p,indices,end,window,extra,j));
-        result+=scores[j]*k[tid];
+    uint j=0;
+    for(;j+3<count;j+=4) {
+        float2 v0=value_at(a+rows[j],tid);
+        float2 v1=value_at(a+rows[j+1],tid);
+        float2 v2=value_at(a+rows[j+2],tid);
+        float2 v3=value_at(a+rows[j+3],tid);
+        result+=scores[j]*v0;
+        result+=scores[j+1]*v1;
+        result+=scores[j+2]*v2;
+        result+=scores[j+3]*v3;
     }
+    for(;j<count;j++) result+=scores[j]*value_at(a+rows[j],tid);
     auto out=reinterpret_cast<device float2 *>(a+p[3]+(g.y*64+g.x)*512);
     out[tid]=result/total;
 }

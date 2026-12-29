@@ -60,20 +60,24 @@ def _flash(parser, args, pack):
     if args.encode_only:
         return {"tokens": tokens}
     count = args.count if args.count is not None else (1 if args.tokens else 256)
-    context = args.context if args.context is not None else 4096
-    if count < 1 or len(tokens)+count > context or not 1 <= context <= 4096:
-        parser.error("Flash needs room for input and output in at most 4096 tokens")
-    batch = min(len(tokens), 1024) if args.batch_size is None else args.batch_size
+    context = args.context if args.context is not None else 4608
+    if count < 1 or len(tokens)+count > context or not 1 <= context <= 4608:
+        parser.error("Flash needs room for input and output in at most 4608 tokens")
+    batch = min(len(tokens), 4096) if args.batch_size is None else args.batch_size
     budget = 20 if args.cache_gib is None else args.cache_gib
-    if not 1 <= batch <= 1024 or not 1 <= budget <= 48:
-        parser.error("Flash needs --batch-size 1..1024 and --cache-gib 1..48")
+    if not 1 <= batch <= 4096 or not 1 <= budget <= 48:
+        parser.error("Flash needs --batch-size 1..4096 and --cache-gib 1..48")
     if any(not 0 <= t < VOCAB for t in tokens):
         parser.error("invalid Flash token ID")
     with (
         flash_runner(cache=not args.no_driver_cache) as (runner, driver),
         FlashSession(pack, context=context, batch=batch, cache_gib=budget, runner=runner) as session,
     ):
-        ids, stats = session.generate(tokens, count)
+        def emit(token):
+            sys.stdout.buffer.write(tok.pieces[token])
+            sys.stdout.buffer.flush()
+
+        ids, stats = session.generate(tokens, count, on_token=emit if args.stream else None)
         result = {"tokens": ids}
         if args.prompt is not None:
             result["message"] = {"role": "assistant", "content": tok.decode(ids)}
@@ -95,6 +99,7 @@ def main():
     parser.add_argument("--count", type=int, help="maximum new tokens")
     add_inference_options(parser, flash=True)
     parser.set_defaults(batch_size=None, kv_dtype=None)
+    parser.add_argument("--stream", action="store_true", help="stream Flash text on stdout, stats on stderr")
     parser.add_argument("--cache-gib", type=int, help="Flash expert slots including staging (default 20 GiB)")
     parser.add_argument("--no-driver-cache", action="store_true", help="rebuild the driver for this invocation")
     parser.add_argument("--context", type=int, help="context size in tokens (Muse also accepts it for planning)")
@@ -104,10 +109,18 @@ def main():
     if args.reasoning_effort is not None and args.prompt is None:
         parser.error("--reasoning-effort requires --prompt. For --chat set reasoning_effort in the request.")
     with open_pack(*args.parts) as pack:
+        if args.stream and (args.prompt is None or args.encode_only or pack.architecture != "deepseek41"):
+            parser.error("--stream requires a Flash --prompt")
         if pack.architecture == "deepseek41" and (args.prompt is not None or args.tokens or args.chat):
             if args.kv_dtype is not None:
                 parser.error("--kv-dtype only applies to Muse")
-            print(json.dumps(_flash(parser, args, pack), sort_keys=True, ensure_ascii=False))
+            result = _flash(parser, args, pack)
+            if args.stream:
+                print()
+                if args.stats:
+                    print(json.dumps({"driver": result["driver"], "timing": result["timing"]}), file=sys.stderr)
+            else:
+                print(json.dumps(result, sort_keys=True, ensure_ascii=False))
             return
         if args.cache_gib is not None:
             parser.error("--cache-gib requires Flash generation")

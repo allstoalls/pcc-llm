@@ -2,6 +2,8 @@
 
 import heapq
 import math
+import mmap
+from typing import NamedTuple
 from collections import Counter
 
 from .experts import ExpertCache
@@ -58,6 +60,29 @@ def _schema(rows):
             yield prefix + "indexer.proj.weight", "F16", (32, 5120)
 
 
+class DenseRef(NamedTuple):
+    region: int
+    word: int
+
+
+def map_ranges(dense, page=mmap.PAGESIZE):
+    """Merge consecutive file pages without wrapping the interleaved MoE banks."""
+    regions = []
+    refs = {}
+    for name, span in sorted(dense.items(), key=lambda item: item[1].offset):
+        start = span.offset - span.offset % page
+        end = span.offset + span.size
+        if span.offset % 4:
+            raise ValueError("misaligned Flash tensor")
+        if regions and start < regions[-1][0] + regions[-1][1] + page:
+            start = regions[-1][0]
+            regions[-1] = (start, end - start)
+        else:
+            regions.append((start, end - start))
+        refs[name] = DenseRef(len(regions), (span.offset - start)//4)
+    return regions, refs
+
+
 class FlashLayout:
     def __init__(self, pack):
         if pack.architecture != "deepseek41" or pack.format != "GGUF" or len(pack.sources) != 1:
@@ -85,23 +110,18 @@ class FlashLayout:
         if rows != meta.get("engram.rows"):
             raise ValueError("invalid Engram row counts")
         self.tables = {}
-        self.dense = {}
-        self.reads = []
-        size = 0
+        dense = {}
         for name, kind, shape in _schema(rows):
             w = pack.weights.get(name)
             if w is None or (w.encoding, w.shape) != (kind, shape):
                 raise ValueError(f"missing or incompatible Flash tensor {name}")
-            if kind == "I8":
+            if name == "token_embd.weight":
+                self.embedding = w.span.offset
+            elif kind == "I8":
                 self.tables[int(name.split(".")[1])] = w.span.offset
             elif not kind.startswith("TQ"):
-                size = (size + 255) & ~255
-                self.dense[name] = size // 4
-                # Keep very large matrices from serializing startup on one worker.
-                for j in range(0, w.span.size, 16 << 20):
-                    self.reads.append((w.span.offset+j, 0, size+j, min(16 << 20, w.span.size-j)))
-                size += w.span.size
-        self.size = size
+                dense[name] = w.span
+        self.regions, self.dense = map_ranges(dense)
 
     def engram_reads(self, layer, history, tokens, dst):
         which = ENGRAM.index(layer)
@@ -138,17 +158,35 @@ class SlotCache:
         self.heap = []
         self.hits = self.misses = 0
 
+    def restart(self, length):
+        """Rebase resident popularity before position numbers restart at zero."""
+        factor = math.exp2(-length/32)
+        # Give a resident slot priority over a single cold use in a new
+        # prompt, but let two new uses displace a low-frequency incumbent.
+        # Bound prior popularity so the new sequence can change the mix.
+        self.scores = Counter({k: min(4.0, max(1.5, self.scores[k]*factor)) for k in self.live})
+        self.heap = [(self.scores[k], -1, k) for k in self.live]
+        heapq.heapify(self.heap)
+
     def plan(self, layer, ids, position):
         if any(not 0 <= i < 384 for i in ids):
             raise ValueError("invalid routed expert")
         counts = Counter((layer, i) for i in ids)
         reads = []
         pinned = []
-        # A large prefill tile represents recent activity as well as its
-        # first position. Cap its effective age at two half-lives.
-        weight = math.exp2((position + max(0, len(ids)//6 - 64)) / 32)
+        # A large prompt should not drown out the continuation. Mix
+        # global frequency with the last 192 positions and cap the total
+        # prompt contribution at 64 positions at the current frontier.
+        n = len(ids)//6
+        weight = math.exp2(position/32)
+        if n > 64:
+            weight = math.exp2((position+n)/32)*min(64, n/4)
+            window = min(192, n)
+            recent = Counter(ids[-6*window:])
         self.hits += len(ids)
         for key, count in counts.items():
+            if n > 64:
+                count = 0.125*count/n + 0.875*recent[key[1]]/window
             self.scores[key] += count * weight
             if key in self.live:
                 slot = self.live[key]
@@ -175,6 +213,13 @@ class SlotCache:
             self.heap = [e for e in self.heap if e[2] in self.live and e[0] == self.scores[e[2]]]
             heapq.heapify(self.heap)
         return [self.live[layer, i] for i in ids], reads
+
+
+def decode_reads(loads):
+    """Split isolated misses to expose more concurrent reads during decode."""
+    stride = 2 << 20
+    return [(offset+i, target, dest+i, min(size-i, stride))
+            for offset, target, dest, size in loads for i in range(0, size, stride)]
 
 
 def route_waves(slots, loads, width=1):

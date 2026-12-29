@@ -64,14 +64,16 @@ The inference host then needs only Python, pcc-llm, the driver and the model.
 
 Use the [single-file TQ2 checkpoint](docs/flash.md#checkpoint) on a
 local SSD. The 40-layer text path defaults to a 20 GiB expert cache
-and a 4,096-token context. Set `model` to your downloaded file.
+and a 4,608-token context, enough for 4,096 input tokens and 512 new
+tokens. Set `model` to your downloaded file.
 
 ```sh
 model="$HOME/Models/DeepSeek-V4.1-Flash-1214/DeepSeek-V4.1-Flash-1214-TQ2-TQ2_5-layer.gguf"
-python -m examples.packed_model "$model" --prompt "What is 17 times 23?" --stats
+python -m examples.packed_model "$model" --prompt "What is 17 times 23?" --stream
 ```
 
-See [Flash requirements, limits and comparison with ds4](docs/flash.md).
+Omit `--stream` for JSON. See [Flash requirements, limits and the
+4,096-token comparison with ds4](docs/flash.md).
 
 ## Performance and development
 
