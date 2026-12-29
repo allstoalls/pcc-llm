@@ -3,8 +3,11 @@
 import math
 import re
 import struct
-from itertools import islice
+import threading
 from array import array
+from contextlib import contextmanager
+from dataclasses import dataclass
+from itertools import islice
 
 from . import flash_kernels
 from .flash_layout import (
@@ -24,24 +27,33 @@ def _frequencies(base):
         yield base**(-i/32) * (1-ramp*15/16)
 
 
+class SequenceBuffers:
+    """Private device ranges surviving between two appends."""
+
+    def __init__(self, alloc, ring, context):
+        self.raw = alloc(ring*256*LAYERS)
+        self.latent = {i: alloc((context//RATIOS[i])*256) for i in KV_SOURCES}
+        self.index = {i: alloc(context*128) for i in KV_SOURCES}
+        # Retain the even member of an unfinished compression pair.
+        self.pairs = {i: (alloc(context*512), alloc(context*512)) for i in KV_SOURCES if RATIOS[i] == 2}
+
+
 class Arena:
     """All offsets are float indices. Keep the oldest tile query's full window."""
 
-    def __init__(self, batch, context):
+    def __init__(self, batch, context, max_sessions=1):
         self.size = 0
         self.ring = 127 + batch
 
         def alloc(n):
             start = self.size
             self.size += (n+63) & ~63
+            if self.size >= 1 << 32:
+                raise ValueError("Flash arena exceeds Metal word offsets")
             return start
 
         self.freq = alloc(64)
-        self.raw = alloc(self.ring*256*LAYERS)
-        self.latent = {i: alloc((context//RATIOS[i])*256) for i in KV_SOURCES}
-        self.index = {i: alloc(context*128) for i in KV_SOURCES}
-        # Retain the even member of an unfinished pair across tile boundaries.
-        self.pairs = {i: (alloc(context*512), alloc(context*512)) for i in KV_SOURCES if RATIOS[i] == 2}
+        self.states = [SequenceBuffers(alloc, self.ring, context) for _ in range(max_sessions)]
         self.logits = alloc(VOCAB)
 
         def reserve(**widths):
@@ -70,18 +82,32 @@ class Arena:
         self.size = max(peak, self.size)
 
 
-class FlashSession:
-    """One sequence at a time. The caller owns the open GGUF."""
+@dataclass
+class SessionStats:
+    hits: int = 0
+    misses: int = 0
+    expert_bytes: int = 0
+    overlapped_bytes: int = 0
+    prefetched: int = 0
+    useful: int = 0
 
-    def __init__(self, pack, *, context=4608, batch=4096, cache_gib=20, runner=None):
+
+class FlashEngine:
+    """Own one shared Metal worker. The caller keeps the GGUF open."""
+
+    def __init__(self, pack, *, context=4608, batch=4096, cache_gib=20, max_sessions=1, runner=None):
+        if type(max_sessions) is not int or max_sessions < 1:
+            raise ValueError("invalid Flash session capacity")
         if not (1 <= context <= 4608 and 1 <= batch <= 4096 and 1 <= cache_gib <= 48):
             raise ValueError("invalid Flash context, batch or cache")
         self.context = context
         self.batch = min(context, batch)
-        self.tokens = []
+        self._lock = threading.RLock()
+        self._clock = 0
         self.layout = FlashLayout(pack)
         self.cache = SlotCache(pack, cache_gib << 30, self.batch)
-        self.a = Arena(self.batch, context)
+        self.a = Arena(self.batch, context, max_sessions)
+        self._free = list(reversed(self.a.states))
         sizes = 4096, self.cache.capacity * EXPERT_BYTES, self.a.size * 4
         names = re.findall(r"kernel void (\w+)\(", flash_kernels.KERNELS)
         self.device = FlashDevice(pack.sources[0], sizes, flash_kernels.source(), names,
@@ -100,28 +126,55 @@ class FlashSession:
     def __exit__(self, *exc):
         self.close()
 
+    def session(self):
+        """Reserve a sequence slot until the returned session is closed."""
+        return FlashSession._attach(self)
+
     def close(self):
-        self.closed = True
-        self.device.close()
+        with self._lock:
+            if not self.closed:
+                self.closed = True
+                self.device.close()
 
-    def reset(self):
-        """Start a new text sequence while keeping the loaded weights and expert slots.
+    def _forward(self, session, ids, final):
+        # A command can span several layers. Protect the entire tile and
+        # take its counter deltas before letting another sequence run.
+        with self._lock:
+            if self.closed:
+                raise RuntimeError("closed Flash engine")
+            cache, dev = self.cache, self.device
+            hits, misses = cache.hits, cache.misses
+            prefetched, useful = cache.prefetched, cache.useful
+            total, overlap = dev.expert_bytes, dev.overlapped_bytes
+            try:
+                # Cache heat ages in engine time, independently of RoPE
+                # and KV positions in each individual sequence.
+                if self._clock >= 8192:
+                    cache.restart(self._clock)
+                    self._clock = 0
+                result = self._tile(session, ids, final)
+            except BaseException:
+                # A failed read may have left a shared slot incomplete.
+                self.close()
+                raise
+            self._clock += len(ids)
+            session.stats.hits += cache.hits-hits
+            session.stats.misses += cache.misses-misses
+            session.stats.prefetched += cache.prefetched-prefetched
+            session.stats.useful += cache.useful-useful
+            session.stats.expert_bytes += dev.expert_bytes-total
+            session.stats.overlapped_bytes += dev.overlapped_bytes-overlap
+            return result
 
-        A new sequence cannot attend beyond its own causal frontier. It
-        overwrites every visible KV row and both members of a completed
-        compression pair before reading them.
-        """
-        if self.closed:
-            raise RuntimeError("closed Flash session")
-        self.cache.restart(len(self.tokens))
-        self.tokens.clear()
-
-    def _tile(self, ids, final):
+    def _tile(self, session, ids, final):
+        kv = session._kv
         a, dev, weights = self.a, self.device, self.layout.dense
         op = dev.add
-        n, pos = len(ids), len(self.tokens)
+        n, pos = len(ids), len(session.tokens)
         end = pos+n
         wide = n >= 2048
+        split = 128 if wide and n % 8 == 0 else 0
+        parts = ((0, split), (split, n-split)) if split else ((0, n),)
         # Intermediate tiles can reuse filesystem pages across layers
         # and batches. Direct reads keep long and sparse requests bounded.
         dev.set_direct(wide or n <= 64)
@@ -150,14 +203,15 @@ class FlashSession:
         def norm(name, x, cols, count=n):
             op("norm", (1, count, 1), 256, x, x, w(name), cols)
 
-        def collapse(mix):
-            op("collapse", (20, n, 1), 256, a.h, mix, a.x)
+        def collapse(mix, first=0, count=n):
+            op("collapse", (20, count, 1), 256, a.h+20480*first, mix+24*first, a.x+5120*first)
 
-        def hc(name, previous, mix):
-            dense("hc_"+name+"_fn", a.h, mix, 20480, 24)
-            op("mixes", (1, n, 1), 32, a.h, mix, w("hc_"+name+"_scale"), w("hc_"+name+"_base"))
-            collapse(previous)
-            norm(name+"_norm", a.x, 5120)
+        def hc(name, previous, mix, first=0, count=n):
+            h, dst = a.h+20480*first, mix+24*first
+            dense("hc_"+name+"_fn", h, dst, 20480, 24, count)
+            op("mixes", (1, count, 1), 32, h, dst, w("hc_"+name+"_scale"), w("hc_"+name+"_base"))
+            collapse(previous, first, count)
+            norm(name+"_norm", a.x+5120*first, 5120, count)
 
         def rotate(x, y, heads, mode=0, *, dim=512, count=n, start=pos, step=1, inverse=False, ring=0):
             op("rotate", (heads, count, 1), dim, x, y, dim, heads, start, step,
@@ -176,13 +230,13 @@ class FlashSession:
             # 2..13 instead of stalling on one large random read burst.
             if wide:
                 if layer == 0:
-                    reads += sorted(self.layout.engram_reads(1, self.tokens, ids, a.rows*4))
+                    reads += sorted(self.layout.engram_reads(1, session.tokens, ids, a.rows*4))
                 elif 2 <= layer < 14:
                     if layer == 2:
-                        next_rows = self.layout.engram_reads(14, self.tokens, ids, a.rows*4)
+                        next_rows = self.layout.engram_reads(14, session.tokens, ids, a.rows*4)
                     reads += sorted(islice(next_rows, 2*n))
             elif layer in ENGRAM:
-                reads = reads + sorted(self.layout.engram_reads(layer, self.tokens, ids, a.rows*4))
+                reads = reads + sorted(self.layout.engram_reads(layer, session.tokens, ids, a.rows*4))
             if layer in ENGRAM:
                 op("engram", (24, n, 1), 256, a.rows, a.features)
                 dense("engram_kv", a.features, a.injection, 6144, 25600)
@@ -192,15 +246,16 @@ class FlashSession:
             q8("attn_kv", a.x, a.kv, 5120, 512)
             norm("attn_q_a_norm", a.qr, 1280)
             norm("attn_kv_a_norm", a.kv, 512)
-            q8("attn_q_b", a.qr, a.query, 1280, 32768)
-            rotate(a.query, a.query, 64)
-            raw = a.raw + layer*a.ring*256
+            if not split:
+                q8("attn_q_b", a.qr, a.query, 1280, 32768)
+                rotate(a.query, a.query, 64)
+            raw = kv.raw + layer*a.ring*256
             rotate(a.kv, raw, 1, 1, ring=a.ring)
             if layer in KV_SOURCES:
                 owner = layer
                 first = pos//ratio
                 done = end//ratio-first
-                values, gates = a.pairs[layer] if ratio == 2 else (a.tmp, 0)
+                values, gates = kv.pairs[layer] if ratio == 2 else (a.tmp, 0)
                 offset = pos*512 if ratio == 2 else 0
                 dense("attn_compressor_kv", a.x, values+offset, 5120, 512)
                 if ratio == 2:
@@ -212,32 +267,50 @@ class FlashSession:
                     if self.context//ratio > 512:
                         dense("indexer.attn_k", a.pooled, a.index_k, 512, 128, done)
                         norm("indexer.k_norm", a.index_k, 128, done)
-                        rotate(a.index_k, a.index[owner]+128*first, 1, 2, dim=128,
+                        rotate(a.index_k, kv.index[owner]+128*first, 1, 2, dim=128,
                                count=done, start=first*ratio, step=ratio)
-                    rotate(a.pooled, a.latent[owner]+256*first, 1, 3,
+                    rotate(a.pooled, kv.latent[owner]+256*first, 1, 3,
                            count=done, start=first*ratio, step=ratio)
             if layer in INDEX_SOURCES and end//ratio > 512:
                 dense("indexer.attn_q_b", a.qr, a.index_q, 1280, 4096)
                 dense("indexer.proj", a.x, a.index_w, 5120, 32)
                 rotate(a.index_q, a.index_q, 32, 2, dim=128)
-                op("index_score", ((end//ratio+3)//4, n, 1), 128, a.index[owner],
+                op("index_score", ((end//ratio+3)//4, n, 1), 128, kv.index[owner],
                    a.index_q, a.index_w, a.scores, pos, ratio, self.context)
                 op("index_top", (1, n, 1), 256, a.scores, a.indices, pos, ratio, self.context)
-            kind, heads = ("attention_tile", 16) if n >= 8 else ("attention", 64)
-            op(kind, (heads, n, 1), 256, a.query, raw, a.latent.get(owner, 0),
-               a.heads, w("attn_sinks"), pos, ratio, a.ring, a.indices)
-            rotate(a.heads, a.heads, 64, inverse=True)
-            q8("attn_output_a", a.heads, a.groups, 4096, 8192, groups=8)
-            q8("attn_output_b", a.groups, a.out, 8192, 5120)
-            op("expand", (20, n, 1), 256, a.h, a.att, a.out, 0)
-            hc("ffn", a.att, a.ffn)
-            dense("ffn_gate_inp", a.x, a.routing, 5120, 384, f32=True)
-            op("routes", (1, n, 1), 32, a.routing, weights[prefix+"exp_probs_b.bias"], a.chosen, a.gain)
-            if wide and reads and not pending:
-                early = len(dev.ops)//128
-            chosen = dev.run(reads, slot_ids, a.chosen, out=a.chosen, count=n*6, early=early)
-            experts = [int(x) for x in struct.unpack(f"<{n*6}f", chosen)]
-            slots, loads = self.cache.plan(layer, experts, pos)
+            # Finish all KV and index writes before splitting the queries.
+            # The prefix router overwrites 384 words per position at the
+            # start of qr, safely below the tail's 1,280-word input rows.
+            # Keep both pieces aligned to the original dense and Q8 tiles.
+            experts = []
+            for start, count in parts:
+                query = a.query+32768*start
+                if split:
+                    q8("attn_q_b", a.qr+1280*start, query, 1280, 32768, count=count)
+                    rotate(query, query, 64, count=count, start=pos+start)
+                kind, heads = ("attention_tile", 16) if n >= 8 else ("attention", 64)
+                op(kind, (heads, count, 1), 256, query, raw, kv.latent.get(owner, 0),
+                   query, w("attn_sinks"), pos+start, ratio, a.ring, a.indices+512*start)
+                rotate(query, query, 64, inverse=True, count=count, start=pos+start)
+                q8("attn_output_a", query, a.groups, 4096, 8192, groups=8, count=count)
+                q8("attn_output_b", a.groups, a.out, 8192, 5120, count=count)
+                op("expand", (20, count, 1), 256, a.h+20480*start, a.att+24*start, a.out, 0)
+                hc("ffn", a.att, a.ffn, start, count)
+                dense("ffn_gate_inp", a.x+5120*start, a.routing, 5120, 384, count, f32=True)
+                op("routes", (1, count, 1), 32, a.routing, weights[prefix+"exp_probs_b.bias"],
+                   a.chosen, a.gain+6*start)
+                if reads and (start or (wide and not pending)):
+                    early = len(dev.ops)//128
+                if start and reads:
+                    dev.set_direct(False)
+                chosen = dev.run(reads, slot_ids, a.chosen, out=a.chosen, count=count*6, early=early)
+                if start and reads:
+                    dev.set_direct(True)
+                experts.extend(int(x) for x in struct.unpack(f"<{count*6}f", chosen))
+                if split and not start:
+                    reads = self.cache.stage_prefix(layer, experts)
+                    slot_ids, early = b"", 0
+            slots, loads = self.cache.plan(layer, experts, self._clock)
             if n == 1 and loads:
                 loads = decode_reads(loads)
             q8("ffn_gate_shexp", a.x, a.gate, 5120, 2304)
@@ -277,7 +350,7 @@ class FlashSession:
                     down_grid = (640, length//8, 1) if wide else (1280, length//width, 1)
                     op(kernel+"_down", down_grid, 128, a.chosen, a.mid, a.down, order_at)
             op("expand", (20, n, 1), 256, a.h, a.ffn, a.out, a.down)
-        self.tokens.extend(ids)
+        session.tokens.extend(ids)
         if final:
             prefix = ""
             collapse(a.ffn)
@@ -288,38 +361,110 @@ class FlashSession:
         dev.run(pending, slot_ids, a.chosen, early=early)
         return None
 
+
+class FlashSession:
+    """One conversation. Direct construction creates a private engine."""
+
+    def __init__(self, pack, *, context=4608, batch=4096, cache_gib=20, runner=None):
+        engine = FlashEngine(pack, context=context, batch=batch, cache_gib=cache_gib, runner=runner)
+        try:
+            self._bind(engine, True)
+        except BaseException:
+            engine.close()
+            raise
+
+    @classmethod
+    def _attach(cls, engine):
+        session = cls.__new__(cls)
+        session._bind(engine, False)
+        return session
+
+    def _bind(self, engine, owner):
+        self.engine = engine
+        self._owner = owner
+        self._busy = threading.Lock()
+        self.context, self.batch = engine.context, engine.batch
+        self.tokens = []
+        self.stats = SessionStats()
+        with engine._lock:
+            if engine.closed:
+                raise RuntimeError("closed Flash engine")
+            if not engine._free:
+                raise RuntimeError("no free Flash session slots")
+            self._kv = engine._free.pop()
+
+    @property
+    def closed(self):
+        return self._kv is None or self.engine.closed
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    @contextmanager
+    def _use(self, *, closing=False):
+        if not self._busy.acquire(blocking=False):
+            raise RuntimeError("Flash session is already in use")
+        try:
+            if self.closed and not closing:
+                raise RuntimeError("closed Flash session")
+            yield
+        finally:
+            self._busy.release()
+
+    def close(self):
+        with self._use(closing=True), self.engine._lock:
+            if self._kv is not None:
+                self.tokens.clear()
+                self.engine._free.append(self._kv)
+                self._kv = None
+                if self._owner:
+                    self.engine.close()
+
+    def reset(self):
+        """Forget the visible sequence without disturbing other sessions."""
+        with self._use(), self.engine._lock:
+            self.tokens.clear()
+            if self._owner:
+                self.engine.cache.restart(self.engine._clock)
+                self.engine._clock = 0
+
     def append(self, tokens):
         """Append prompt or decode IDs. Return logits for the following token."""
-        if self.closed:
-            raise RuntimeError("closed Flash session")
+        with self._use():
+            return self._append(tokens)
+
+    def _append(self, tokens):
         if not tokens or len(self.tokens)+len(tokens) > self.context:
             raise ValueError("empty input or Flash context overflow")
         if any(type(t) is not int or not 0 <= t < VOCAB for t in tokens):
             raise ValueError("invalid Flash token")
-        try:
-            for start in range(0, len(tokens), self.batch):
-                stop = min(len(tokens), start+self.batch)
-                result = self._tile(tokens[start:stop], stop == len(tokens))
-            return result
-        except BaseException:
-            self.close()
-            raise
+        batch = self.engine.batch
+        for start in range(0, len(tokens), batch):
+            stop = min(len(tokens), start+batch)
+            result = self.engine._forward(self, tokens[start:stop], stop == len(tokens))
+        return result
 
     def generate(self, tokens, count, *, on_token=None):
-        """Emit each greedy ID immediately, excluding EOS. Keep append's logits API."""
+        """Keep the conversation exclusive, releasing the engine between steps."""
+        with self._use():
+            return self._generate(tokens, count, on_token)
+
+    def _generate(self, tokens, count, on_token):
         import time
 
         if count < 1 or len(self.tokens)+len(tokens)+count > self.context:
             raise ValueError("invalid Flash generation budget")
-        hits, misses = self.cache.hits, self.cache.misses
-        prefetched = getattr(self.cache, "prefetched", 0)
-        useful = getattr(self.cache, "useful", 0)
+        hits, misses = self.stats.hits, self.stats.misses
+        prefetched, useful = self.stats.prefetched, self.stats.useful
         start = time.perf_counter()
-        scores = self.append(tokens)
+        scores = self._append(tokens)
         generated = []
         for i in range(count):
             if i:
-                scores = self.append([generated[-1]])
+                scores = self._append([generated[-1]])
             token = max(range(len(scores)), key=scores.__getitem__)
             if not math.isfinite(scores[token]):
                 raise ArithmeticError("nonfinite Flash logits")
@@ -336,7 +481,7 @@ class FlashSession:
             "prompt_tokens": len(tokens), "prefill_seconds": first-start,
             "prefill_tps": len(tokens)/(first-start), "decode_steps": steps,
             "decode_seconds": stop-first, "decode_tps": steps/(stop-first) if steps else None,
-            "expert_hits": self.cache.hits-hits, "expert_misses": self.cache.misses-misses,
-            "expert_prefetched": getattr(self.cache, "prefetched", 0)-prefetched,
-            "expert_prefetch_used": getattr(self.cache, "useful", 0)-useful,
+            "expert_hits": self.stats.hits-hits, "expert_misses": self.stats.misses-misses,
+            "expert_prefetched": self.stats.prefetched-prefetched,
+            "expert_prefetch_used": self.stats.useful-useful,
         }

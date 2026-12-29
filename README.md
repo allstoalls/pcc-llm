@@ -51,10 +51,18 @@ model="$HOME/Models/Muse-Glimmer-1.5-30B/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf
 python -m examples.packed_model "$model" --prompt "What is the capital of Japan?"
 ```
 
-Here `python` is CPython in the virtual environment. By default, the
-example builds the driver once with the installed `pcc1`, then reuses it.
-It stores the KV cache in FP16 and prefills up to 64 tokens at once. A single `--prompt`
-uses low reasoning effort and up to 256 new tokens. Use `--stats` to see
+Here `python` is CPython in the virtual environment. The default
+`--compiler pcc1` builds the native Metal driver with the installed
+compiler. For Muse, `--compiler pcc0` builds the same driver with
+`python -m pcc`. Each compiler has its own driver cache.
+
+```sh
+python -m examples.packed_model "$model" --compiler pcc0 --prompt "What is the capital of Japan?"
+```
+
+Muse stores the KV cache in FP16 and prefills up to 64 tokens at once.
+A single `--prompt` uses low reasoning effort and up to 256 new tokens.
+Use `--stats` to see
 timing and memory, or [change the defaults](docs/muse.md#send-a-prompt).
 For repeated requests,
 [build once and reuse the driver](docs/muse.md#reuse-a-muse-driver-from-python).
@@ -69,11 +77,14 @@ tokens. Set `model` to your downloaded file.
 
 ```sh
 model="$HOME/Models/DeepSeek-V4.1-Flash-1214/DeepSeek-V4.1-Flash-1214-TQ2-TQ2_5-layer.gguf"
-python -m examples.packed_model "$model" --prompt "What is 17 times 23?" --stream
+python -m examples.packed_model "$model" --compiler pcc1 --prompt "What is 17 times 23?" --stream
 ```
 
-Omit `--stream` for JSON. See [Flash requirements, limits and the
-4,096-token comparison with ds4](docs/flash.md).
+Flash requires `pcc1`, the default. The `--compiler pcc1` flag is optional.
+Remove `--stream` for JSON. In Python, use
+[`FlashEngine` with separate sessions](docs/flash.md#share-one-engine-across-conversations)
+to share one model across conversations. See [Flash requirements, limits
+and the 4,096-token comparison with ds4](docs/flash.md).
 
 ## Performance and development
 

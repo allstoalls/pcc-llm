@@ -18,6 +18,15 @@ from scripts.measure_muse_chat import intervals, measure, peak_footprint, strata
 from scripts.verify_muse_sequence import compare, read_header, score
 
 
+def test_packed_model_compiler_help():
+    parser = argparse.ArgumentParser()
+    add_inference_options(parser, flash=True)
+    help_text = " ".join(parser.format_help().split())
+    assert "Muse accepts pcc1, pcc0" in help_text
+    assert "Flash requires pcc1" in help_text
+    assert parser.parse_args([]).compiler == "pcc1"
+
+
 def test_muse_metal_defaults_and_overrides():
     parser = argparse.ArgumentParser()
     engines = parser.add_mutually_exclusive_group()

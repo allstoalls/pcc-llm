@@ -153,7 +153,7 @@ kernel void wide_up(ARGS) {
     uint offsets[16];
     #pragma unroll
     for(uint t=0;t<16;t++) offsets[t]=(uint(max(jobs[t],0.f))/6)*1280+2*lane;
-    float gate[16]={0}, up[16]={0};
+    float2 pair[16]={};
     for(uint i=0;i<20;i++) {
         Eight l=up_block(w+66*i,lane),r=up_block(w+3041280+66*i,lane);
         #pragma unroll
@@ -161,16 +161,15 @@ kernel void wide_up(ARGS) {
             uint at=offsets[t]+64*i;
             float4 x=as_type<float4>(uint4(src[at])<<16);
             float4 y=as_type<float4>(uint4(src[at+1])<<16);
-            gate[t]+=product(l,x,y);
-            up[t]+=product(r,x,y);
+            pair[t]+=float2(product(l,x,y),product(r,x,y));
         }
     }
     #pragma unroll
     for(uint t=0;t<16;t++) {
-        float v=simd_sum(gate[t]),u=simd_sum(up[t]);
+        float2 both=simd_sum(pair[t]);
         if(!lane && jobs[t]>=0) {
             uint slot=uint(jobs[t]);
-            a[p[2]+slot*2304+row]=swiglu(v,u)*a[p[3]+slot];
+            a[p[2]+slot*2304+row]=swiglu(both.x,both.y)*a[p[3]+slot];
         }
     }
 }
@@ -180,14 +179,17 @@ kernel void wide_down(ARGS) {
     auto jobs=a+p[3]+8*g.y;
     if(jobs[0]<0) return;
     auto w=E+ulong(a[p[0]+uint(jobs[0])])*9953280ul+6082560+row*756;
+    auto src=reinterpret_cast<device const float4 *>(a+p[1]);
+    uint offsets[8];
+    #pragma unroll
+    for(uint t=0;t<8;t++) offsets[t]=uint(max(jobs[t],0.f))*576+2*lane;
     float2 sums[8]={0};
     for (uint i=0;i<9;i++) {
         Eight l=down_block(w+84*i,lane), r=down_block(w+756+84*i,lane);
         #pragma unroll
         for(uint t=0;t<8;t++) {
             if(jobs[t]<0) continue;
-            auto in=reinterpret_cast<device const float4 *>(a+p[1]+uint(jobs[t])*2304);
-            float4 x=in[64*i+2*lane], y=in[64*i+2*lane+1];
+            float4 x=src[offsets[t]+64*i], y=src[offsets[t]+64*i+1];
             sums[t]+=float2(product(l,x,y),product(r,x,y));
         }
     }

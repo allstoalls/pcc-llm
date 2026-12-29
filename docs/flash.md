@@ -40,11 +40,9 @@ a ds4 or Strata installation for inference.
 
 Support is experimental and limited to the 40-layer text model. Multimodal
 input, speculative decoding, tool messages, thinking modes and longer
-contexts are outside this path. A read failure invalidates the session.
-The Python API accepts successive ID batches in one session. Call
-`session.reset()` between independent requests to clear text history and
-reuse warm expert slots. This resets the visible context without erasing
-the underlying buffers. Close the session to release the buffers.
+contexts are outside this path. The Python API accepts successive ID
+batches in one session. Direct construction creates a private engine.
+Use `session.reset()` to start a new sequence with warm expert slots.
 
 ```python
 from pathlib import Path
@@ -60,6 +58,47 @@ with open_pack(model) as pack, FlashSession(pack) as session:
     ids, timing = session.generate(tokenizer.chat("What is 17 times 23?"), 32)
     print(tokenizer.decode(ids))
 ```
+
+## Share one engine across conversations
+
+`FlashEngine` loads the model once. Choose `max_sessions` when opening the
+engine. Hold one session per active conversation and close it to release
+its slot. The service must associate each handle with its authorized
+caller. The Python API does not manage accounts or HTTP routing.
+
+```python
+from pcc_llm.flash_metal import FlashEngine
+
+# Use model, open_pack and FlashTokenizer from the example above.
+with open_pack(model) as pack, FlashEngine(pack, max_sessions=2) as engine:
+    tok = FlashTokenizer(pack.metadata)
+    with engine.session() as alice, engine.session() as bob:
+        a = alice.append(tok.chat("What is 17 times 23?"))
+        b = bob.append(tok.chat("Name the capital of Japan."))
+        first = max(range(len(a)), key=a.__getitem__)
+        if first != 1:  # EOS
+            a = alice.append([first])
+        bob.reset()  # Alice can continue from her own last position.
+```
+
+Each session has private token history, raw and compressed KV, index keys,
+unfinished compression pairs and cumulative `session.stats`. The engine
+shares the mapped weights, expert slots, Metal worker and scratch buffers.
+At the default batch and context sizes, each additional session reserves
+about 239 MiB of device storage. With `batch=64` this falls to about 82 MiB.
+Smaller batches may require more expert reads for long prompts.
+
+Different sessions can call `append` or `generate` from different threads.
+The engine serializes one tile at a time. It releases the lock between
+decode steps and before calling `on_token`. Simultaneous operations on the
+same session and requests for a slot beyond capacity raise `RuntimeError`.
+A callback exception releases the session lock. A device failure invalidates
+all sessions because the shared weights may be partially loaded.
+
+Reset and close discard the visible history. New sequences overwrite
+rows before reading them. The underlying storage is reused without secure
+erasure. Only share an engine within a trusted process. Close the engine
+before closing its pack.
 
 ## Execution
 
@@ -84,25 +123,30 @@ to float32 and retain the original accumulation and routing order.
 
 ### SSD scheduling
 
-Each layer returns six expert IDs per token before the host requests
-any expert weights. The cache pins every selected slot until the GPU
-finishes that layer. For large tiles, the host groups routes by slot
-and ranks missing slots by the number of 16-route strips they serve.
+Only confirmed expert IDs trigger reads. For tiles of at least 2,048
+positions divisible by eight, the host finishes KV and index updates,
+then runs the first 128 queries through the router. On a cold layer it
+stages up to 80 experts selected by this prefix while Metal processes
+the remaining queries. When more than 80 experts appear, it leaves
+alternate members of the busiest 16 for the following wave. Both parts
+see the same causal positions as a single pass. Prefix slots remain
+pinned until the full route is known.
+The cache scores each position once, including repeated prefix hits.
 
-At 2,048 positions or more, the shared FFN and resident experts can run
-while the first group loads. The first two groups split the busiest 32
-slots between them. The second also includes the next 64. Subsequent
-groups cover the next 128 and the remainder. Each group reads into slots
-disjoint from the work already submitted. A barrier protects each first
-use. The GPU reduces contributions in the original top-six order.
+The host groups routes by slot. With at least 12,288 ready routes after
+padding, it can run the shared FFN and ready experts while loading all
+remaining selected weights in one group. For less work, it distributes
+the busiest slots across smaller groups. Each group writes disjoint
+slots. A barrier protects each first use. The GPU reduces contributions
+in the original top-six order. Within each large group, the gate and up
+projections accumulate together as FP32 pairs. The down projection computes
+its input offsets once and reuses them across nine weight blocks.
 
-The host bypasses the filesystem cache for these long tiles except for
-the second group. Frequently reused weights can stay in the expert
-cache. The second group includes weights that may be evicted before
-decode but can still benefit from filesystem reuse. The OS controls how
-long these pages stay cached. Tiles of at most 64 positions use direct
-reads. Single-token decode splits each missing matrix into requests of
-at most 2 MiB.
+The host allows filesystem caching for prefix reads and for the second
+group of the smaller waves in long tiles. The OS controls how long these
+pages remain cached. Other long-tile transfers and tiles of at most 64
+positions use direct reads. Single-token decode splits each missing
+matrix into requests of at most 2 MiB.
 
 Engram rows are known from the input IDs alone. For long tiles, layer 0
 reads the rows for layer 1. Layers 2 through 13 share the work of reading
@@ -167,44 +211,43 @@ The benchmark counts expert bytes in completed device commands. Divide
 `prefill_expert_bytes` or `gen_expert_bytes` by 9,953,280 for complete slot
 transfers. `prefill_loads` already reports this count for the prompt.
 `prefill_overlapped_bytes` counts bytes submitted with independent GPU
-work. It cannot tell how much read latency was hidden. The older speculative
-counters `prefill_prefetched` and `prefill_prefetch_used` stay at zero when
-every read follows the actual route. Filesystem caching affects physical
-disk traffic.
+work. It cannot tell how much read latency was hidden. The counter
+`prefill_prefetched` includes experts requested from the confirmed prefix
+before the rest of the route was available. `prefill_prefetch_used`
+counts those verified against the full tile. Both are included in
+`prefill_loads`. Filesystem caching affects physical disk traffic.
 
 ## Local measurements
 
 Apple M2 Max, 96 GiB, macOS 27.2.1 arm64, installed `python-cc` 0.1.8
 candidate wheel and its `pcc1`. Each engine consumed the same 4,096 input
 tokens and 100 forced continuation tokens with 4,608 positions allocated,
-a 20 GiB expert budget and a fresh process per run. The prior version used
-its original settings and code. The two runs per engine were interleaved
-with development checks. File caches were not flushed. Rates use total
-tokens divided by total phase time. Memory columns show the higher of
-two readings from macOS `/usr/bin/time -l` for the native process. They
-exclude the Python host and compiler. File-backed pages contribute
-differently to footprint and RSS.
+a 20 GiB expert budget and a fresh process per run. The first pass ran
+the new version, the previous version and ds4. The second reversed that
+order. Background CPU load varied and file caches were not flushed.
+Rates use total tokens divided by total phase time. The memory columns
+show the larger of the two macOS `/usr/bin/time -l` readings for the
+native process, excluding the Python host and compiler. File-backed
+pages contribute differently to footprint and RSS.
 
 | Engine | Prefill tokens/s | Decode tokens/s | Peak footprint | Maximum RSS | Both runs, prefill / decode |
 | --- | ---: | ---: | ---: | ---: | --- |
-| pcc-llm 416eede | 44.44 | 4.38 | 21.52 GiB | 28.22 GiB | 43.82 / 4.25 and 45.07 / 4.52 |
-| pcc-llm routed reads | 40.31 | 4.68 | 21.52 GiB | 28.22 GiB | 42.31 / 4.64 and 38.50 / 4.72 |
-| ds4 f2593ef | 59.43 | 3.72 | 22.09 GiB | 29.91 GiB | 62.66 / 3.70 and 56.51 / 3.74 |
+| pcc-llm b3905fb | 29.72 | 4.45 | 21.52 GiB | 28.22 GiB | 30.29 / 4.30 and 29.17 / 4.60 |
+| pcc-llm prefix routing | 29.62 | 4.43 | 21.52 GiB | 28.22 GiB | 29.89 / 4.64 and 29.36 / 4.25 |
+| ds4 f2593ef | 52.41 | 3.30 | 22.09 GiB | 29.96 GiB | 50.92 / 3.14 and 54.00 / 3.48 |
 
-Decode improved 6.8% over 416eede and ran 25.8% faster than ds4. Prefill
-slowed by 9.3% versus 416eede and trailed ds4 by 32.2%. For this prompt
-and 100 steps, the two phases together took 123.0 seconds on average,
-up from 115.0 seconds. The previous version could start reading entire
-expert banks before the router finished. Waiting for confirmed routes
-reduces unnecessary reads at the cost of that head start.
+Prefill and decode both changed by less than 0.4% from b3905fb. The
+two runs do not establish a speedup. Combined phase time averaged
+160.83 seconds versus 160.32 previously. Decode ran 34.3% faster than
+ds4 and prefill ran 43.5% slower.
 
-The new schedule transferred 12,052 experts during prefill, exactly the
-number of distinct layer and expert pairs selected. The previous version
-transferred 14,792, including 2,740 unused predictions. Requested expert
-data fell from 137.12 to 111.72 GiB. Decode needed 3,178 loads in both
-versions. A replay of the same routes with 100 variations of recent
-access bonuses and history weights found no improvement in miss count
-over the existing retention rule.
+The number of host-to-device command round trips during prefill fell
+from 202 to 82, excluding driver initialization. Of the 12,052 experts
+read in prefill, 3,192 were read during the remaining queries. All 3,192
+were used. Both pcc-llm versions requested 111.72 GiB of expert data for
+prefill and loaded 3,178 experts in decode. The early reads moved work
+off the wait for the complete route but left the projection arithmetic
+and total transfer size largely unchanged.
 
 The pcc-llm versions produced identical float32 logit digests over
 129,280 entries at all 101 positions. At the prompt frontier both
@@ -212,14 +255,14 @@ pcc-llm and ds4 ranked token 80846 first, with a logit correlation
 of 0.99802. Only the pcc-llm versions were compared for bitwise
 identity across the continuation.
 
-A separate 4,096-token chat prompt asked for the remaining inventory
-after selling 99 items from 43 boxes of 17 items each. Both pcc-llm versions
-returned 632 and included the calculation despite a digits-only request.
-All 15 logit digests matched. Greedy decode took 14 steps at 2.33 and
-2.37 tokens/s respectively. Generation rates vary with the routed workload.
+Two 4,096-token sessions shared one engine in a separate check. One
+answered an inventory question and the other continued the benchmark
+text. The two streams matched their independent runs at all 15 and 16
+checked positions, including a continuation after resetting the other
+session and starting a new prompt. The inventory answer was 632. As in
+the independent run, the model included the calculation despite a
+digits-only instruction. These checks cover specific prompts and do
+not establish general answer quality.
 
-Three short greedy chat answers also matched ds4.
-The questions covered multiplication and geography in Chinese, a Python
-list comprehension and a division word problem. These regression checks
-do not establish general quality. For the prior release's separate
-short-request measurements see [the 7e8eefd measurements](https://github.com/allstoalls/pcc-llm/blob/7e8eefd6f932a0bcecea22ce3299b3ba13cac6f5/docs/flash.md#short-requests).
+See [the earlier single-session measurements](https://github.com/allstoalls/pcc-llm/blob/b3905fb802f1d519b3ddc13c2e1f352d4845af6c/docs/flash.md#local-measurements)
+for results under different background load.

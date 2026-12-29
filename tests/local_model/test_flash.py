@@ -8,7 +8,7 @@ import pytest
 
 from pcc_llm.byte_bpe import _alphabet
 from pcc_llm.flash_layout import EXPERT_BYTES, FlashLayout, SlotCache, route_waves
-from pcc_llm.flash_metal import FlashSession
+from pcc_llm.flash_metal import Arena, FlashEngine, FlashSession, SessionStats
 from pcc_llm.flash_tokenizer import FlashTokenizer, _PIECES
 from pcc_llm.quant import decode_row
 from pcc_llm.trellis import TQ2, TQ25
@@ -101,14 +101,13 @@ def test_teacher_forcing_and_greedy_stop():
 
     def append(ids):
         seen.append(ids)
-        session.cache.misses += 2
-        session.device.expert_bytes += 2*EXPERT_BYTES
-        session.device.overlapped_bytes += EXPERT_BYTES
+        session.stats.misses += 2
+        session.stats.expert_bytes += 2*EXPERT_BYTES
+        session.stats.overlapped_bytes += EXPERT_BYTES
         return [0., 1., 2.] if len(seen) == 1 else [0., 2., 1.]
 
-    device = SimpleNamespace(expert_bytes=2*EXPERT_BYTES, overlapped_bytes=EXPERT_BYTES)
-    session = SimpleNamespace(append=append, cache=SimpleNamespace(hits=8, misses=2),
-                              device=device, context=4)
+    session = SimpleNamespace(append=append, _append=append, context=4, tokens=[],
+                              stats=SessionStats(8, 2, 2*EXPERT_BYTES, EXPERT_BYTES))
     stats = measure(session, [1, 2, 3, 4], 2, 2,
                     {"frontier_tokens": 2, "logits": [0., 1., 2.], "argmax_id": 2})
     assert seen == [[1, 2], [3], [4]]
@@ -116,12 +115,11 @@ def test_teacher_forcing_and_greedy_stop():
     assert stats["prefill_loads"] == stats["prefill_misses"] == 2
     assert stats["prefill_overlapped_bytes"] == EXPERT_BYTES
     assert stats["gen_expert_bytes"] == 4*EXPERT_BYTES and stats["gen_misses"] == 4
-    session.tokens = []
     seen.clear()
-    ids, stats = FlashSession.generate(session, [1, 2], 2)
+    ids, stats = FlashSession._generate(session, [1, 2], 2, None)
     assert ids == [2] and stats["decode_steps"] == 1
     with pytest.raises(ValueError, match="budget"):
-        FlashSession.generate(session, [1, 2], 3)
+        FlashSession._generate(session, [1, 2], 3, None)
 
 
 def test_measure_records_the_frontier_and_every_continuation():
@@ -130,8 +128,7 @@ def test_measure_records_the_frontier_and_every_continuation():
 
     outputs = [array("f", values) for values in ([2., 0.], [0., 1.], [0., 3.])]
     session = SimpleNamespace(append=lambda ids: outputs[ids[0]],
-                              context=3, cache=SimpleNamespace(misses=0),
-                              device=SimpleNamespace(expert_bytes=0, overlapped_bytes=0))
+                              context=3, stats=SessionStats())
     trace = []
     measure(session, [0, 1, 2], 1, 2, trace=trace)
     assert [x["first"] for x in trace] == [0, 1, 1]
@@ -223,8 +220,6 @@ def test_mapped_ranges_skip_experts_and_preserve_word_offsets():
 
 
 def test_flash_arena_lifetimes_and_capacity():
-    from pcc_llm.flash_metal import Arena
-
     for batch, context in ((1, 1), (17, 65), (4096, 4608)):
         a = Arena(batch, context)
         assert a.ring == batch+127
@@ -243,9 +238,7 @@ def test_reuse_cache_after_sequence_reset():
         SimpleNamespace(offset=i*EXPERT_BYTES, size=EXPERT_BYTES)])
     old, loads = cache.plan(0, [0, 1, 2, 3, 4, 5], 4096)
     assert len(loads) == 6
-    session = SimpleNamespace(closed=False, cache=cache, tokens=[1]*4097)
-    FlashSession.reset(session)
-    assert session.tokens == []
+    cache.restart(4097)
     assert all(1 < score <= 4 for score in cache.scores.values())
     assert cache.plan(0, [0, 1, 2, 3, 4, 5], 0) == (old, [])
     assert len(cache.plan(0, [3, 4, 5, 6, 7, 8], 1)[1]) == 3
@@ -259,9 +252,9 @@ def test_long_prompt_retention_and_streaming():
     assert cache.scores[0, 6] > cache.scores[0, 0]
     got = []
     outputs = iter(([0, 0, 1], [0, 1, 0]))
-    session = SimpleNamespace(tokens=[], context=3, cache=SimpleNamespace(hits=4, misses=2),
-                              append=lambda ids: next(outputs))
-    ids, stats = FlashSession.generate(session, [0], 2, on_token=got.append)
+    session = SimpleNamespace(tokens=[], context=3, stats=SessionStats(4, 2),
+                              _append=lambda ids: next(outputs))
+    ids, stats = FlashSession._generate(session, [0], 2, on_token=got.append)
     assert got == ids == [2]
     assert stats["expert_hits"] == stats["expert_misses"] == 0
 
@@ -329,12 +322,10 @@ def test_mapped_projections_match_the_original_reduction(tmp_path):
             device.close()
 
 
-def test_engram_prefetch_schedule_and_sparse_fallback():
+@pytest.mark.parametrize("batch", [2048, 2049])
+def test_engram_prefetch_schedule_and_sparse_fallback(batch):
     from collections import Counter, defaultdict
 
-    from pcc_llm.flash_metal import Arena
-
-    batch = 2048
     arena = Arena(batch, batch)
     received = Counter()
     requested = Counter()
@@ -346,6 +337,8 @@ def test_engram_prefetch_schedule_and_sparse_fallback():
         def __init__(self):
             self.ops = bytearray()
             self.layer = 0
+            self.routed = 0
+            self.confirmed = set()
 
         def set_direct(self, direct):
             self.direct = direct
@@ -357,39 +350,45 @@ def test_engram_prefetch_schedule_and_sparse_fallback():
             for offset, buf, dst, length in reads:
                 if buf == 1:
                     layer, expert = divmod(offset//EXPERT_BYTES, 384)
-                    assert layer == self.layer-1 and early
+                    assert (layer, expert) in self.confirmed and early
                     assert 0 <= dst < 384*EXPERT_BYTES
                     requested[layer, expert] += 1
-                    if not self.direct:
-                        assert early == 2 and count == 0
-                        assert layer != 20
+                    if layer == self.layer:
+                        assert self.routed and count and early == len(self.ops)//128
                 if buf == 2 and length == 264:
                     received[self.layer] += 1
-                    assert early == len(self.ops)//128
+                    assert early
                     start = 0 if self.layer == 0 else 2*batch*(self.layer-2)
                     assert dst == arena.rows*4+(start+received[self.layer]-1)*264
             self.ops.clear()
-            if count == 6*batch:
-                # A sparse router must never trigger a bank load, even
-                # when the previous and following routers are dense.
-                assert self.direct
-                limit = 6 if self.layer == 20 else 384
-                self.layer += 1
-                return struct.pack(f"<{count}f", *(i % limit for i in range(count)))
+            if count:
+                # Limit the first segment to a strict subset. No unseen
+                # expert may be fetched before the remaining routes arrive.
+                limit = 6 if self.layer == 20 else (384 if self.routed or count == 6*batch else 96)
+                ids = [i % limit for i in range(count)]
+                self.confirmed.update((self.layer, i) for i in ids)
+                self.routed += count
+                if self.routed == 6*batch:
+                    self.layer += 1
+                    self.routed = 0
+                return struct.pack(f"<{count}f", *ids)
 
     def rows(layer, history, ids, dst):
         for j in range(24*len(ids)):
             yield (j*264, 2, dst+j*264, 264)
 
-    model = FlashSession.__new__(FlashSession)
+    model = FlashEngine.__new__(FlashEngine)
     model.a, model.cache, model.device = arena, cache, Device()
-    model.tokens, model.context = [], batch
+    model._clock, model.context = 0, batch
+    session = SimpleNamespace(tokens=[], _kv=arena.states[0], stats=SessionStats())
     model.layout = SimpleNamespace(embedding=0, dense=defaultdict(int), engram_reads=rows)
-    model._tile([0]*batch, False)
+    model._tile(session, [0]*batch, False)
+    assert model.device.layer == 40 and model.device.direct
     assert received == {0: 24*batch, **dict.fromkeys(range(2, 14), 2*batch)}
     assert requested == {(layer, i): 1 for layer in range(40)
                          for i in range(6 if layer == 20 else 384)}
     assert cache.misses == len(requested)
+    assert cache.prefetched == cache.useful == (39*80+6 if batch == 2048 else 0)
 
 
 @pytest.mark.parametrize("missing", [0, 1, 16, 17, 32, 96, 97, 224, 225, 384])
@@ -418,8 +417,6 @@ def test_wide_reads_are_disjoint_and_follow_confirmed_routes(missing):
 
 
 def test_wide_strips_never_mix_experts_and_fit_in_arena():
-    from pcc_llm.flash_metal import Arena
-
     for count in (2048, 4096):
         slots = list(range(383))+[383]*(count*6-383)
         order, waves = route_waves(slots, [], 16)
@@ -493,3 +490,178 @@ def test_parallel_index_cutoff_keeps_order_and_ties(tmp_path):
                 assert list(struct.unpack("<512f", out)) == expected[:512]
         finally:
             device.close()
+
+
+def test_session_storage_is_disjoint_and_only_kv_scales():
+    one = Arena(4096, 4608)
+    two = Arena(4096, 4608, 2)
+    first, second = two.states
+    stride = second.raw-first.raw
+    assert two.size-one.size == stride
+    assert first.raw < second.raw < two.logits
+    for state, end in ((first, second.raw), (second, two.logits)):
+        assert state.raw+two.ring*256*40 <= min(state.latent.values())
+        assert max(state.latent.values()) < min(state.index.values())
+        assert max(state.index.values()) < min(k for k, _ in state.pairs.values())
+        assert max(v for _, v in state.pairs.values())+4608*512 <= end
+    with pytest.raises(ValueError, match="offsets"):
+        Arena(4096, 4608, 100)
+
+
+@pytest.fixture
+def shared_flash(monkeypatch):
+    from pcc_llm import flash_metal
+
+    class Device:
+        def __init__(self, *args, **kwargs):
+            self.expert_bytes = self.overlapped_bytes = self.closes = 0
+
+        def run(self, *args, **kwargs):
+            pass
+
+        def close(self):
+            self.closes += 1
+
+    monkeypatch.setattr(flash_metal, "FlashLayout", lambda pack: SimpleNamespace(regions=()))
+    monkeypatch.setattr(flash_metal, "FlashDevice", Device)
+    pack = SimpleNamespace(sources=[None])
+    with FlashEngine(pack, max_sessions=2, context=16, batch=4, cache_gib=1) as engine:
+        def tile(session, ids, final):
+            engine.cache.misses += len(ids)
+            engine.device.expert_bytes += EXPERT_BYTES*len(ids)
+            session.tokens.extend(ids)
+            return [0., 0., 1.] if final else None
+
+        monkeypatch.setattr(engine, "_tile", tile)
+        yield engine
+    assert engine.device.closes == 1
+
+
+def test_shared_session_capacity_counters_and_slot_reuse(shared_flash):
+    engine = shared_flash
+    with engine.session() as left, engine.session() as right:
+        assert left._kv is not right._kv
+        with pytest.raises(RuntimeError, match="no free"):
+            engine.session()
+        left.append([4, 5, 6, 7, 8])
+        right.append([9, 10])
+        assert engine._clock == 7
+        assert left.stats.misses == 5 and right.stats.misses == 2
+        assert left.stats.expert_bytes == 5*EXPERT_BYTES
+        left.reset()
+        assert left.tokens == [] and right.tokens == [9, 10]
+        assert engine._clock == 7
+        with pytest.raises(ValueError, match="overflow"):
+            right.append([2]*15)
+        with pytest.raises(ValueError, match="invalid Flash token"):
+            left.append([-1])
+        assert not engine.closed
+        slot = left._kv
+        left.close()
+        left.close()
+        with engine.session() as replacement:
+            assert replacement._kv is slot and not replacement.tokens
+            assert replacement.stats == SessionStats()
+            with pytest.raises(RuntimeError, match="closed"):
+                left.append([2])
+            with pytest.raises(RuntimeError, match="no free"):
+                engine.session()
+            right.append([11])
+            assert right.tokens == [9, 10, 11]
+    assert not engine.closed
+
+
+def test_generation_releases_engine_but_keeps_session_exclusive(shared_flash):
+    from concurrent.futures import ThreadPoolExecutor
+
+    engine = shared_flash
+    with engine.session() as left, engine.session() as right, ThreadPoolExecutor(1) as pool:
+        def emit(token):
+            for action in (left.reset, left.close, lambda: left.append([2])):
+                with pytest.raises(RuntimeError, match="already in use"):
+                    action()
+            pool.submit(right.append, [token+1]).result(timeout=3)
+
+        result, stats = left.generate([5], 3, on_token=emit)
+        assert result == [2, 2, 2] and stats["expert_misses"] == 3
+        assert left.tokens == [5, 2, 2] and right.tokens == [3, 3, 3]
+
+        def abort(token):
+            raise InterruptedError
+
+        with pytest.raises(InterruptedError):
+            left.generate([5], 1, on_token=abort)
+        left.reset()
+        assert not engine.closed and right.tokens == [3, 3, 3]
+
+
+def test_device_failure_invalidates_every_session(shared_flash, monkeypatch):
+    def fail(*args):
+        raise OSError("short read")
+
+    engine = shared_flash
+    monkeypatch.setattr(engine, "_tile", fail)
+    with engine.session() as left, engine.session() as right:
+        with pytest.raises(OSError, match="short read"):
+            left.append([0])
+        assert left.closed and right.closed
+        with pytest.raises(RuntimeError, match="closed"):
+            right.append([2])
+        with pytest.raises(RuntimeError, match="closed"):
+            engine.session()
+
+
+def test_prefix_slot_pins_preserve_heat_and_counters():
+    # Occupy every slot, then admit a prefix from the next layer.
+    # The confirmed subset must survive eviction of the entire first layer.
+    def make():
+        cache = SlotCache(None, 384*EXPERT_BYTES, 4096)
+        cache.table = SimpleNamespace(spans=lambda layer, i: [
+            SimpleNamespace(offset=(layer*384+i)*EXPERT_BYTES, size=EXPERT_BYTES)])
+        cache.plan(0, list(range(384)), 0)
+        return cache
+
+    ids = list(range(383, -1, -1))*8
+    expected = make()
+    expected.plan(1, ids, 64)
+    cache = make()
+    first = cache.stage_prefix(1, ids[:768])
+    assert len(first) == 80 and cache.prefetched == 80 and cache.useful == 0
+    pins = {key: slot for key, slot in cache.live.items() if key[0] == 1}
+    with pytest.raises(RuntimeError, match="unconsumed"):
+        cache.stage_prefix(1, ids)
+    with pytest.raises(RuntimeError, match="not included"):
+        cache.plan(1, [0]*6, 64)
+    slots, rest = cache.plan(1, ids, 64)
+    assert len(set(slots)) == len(first+rest) == 384
+    assert {job[2] for job in first+rest} == {i*EXPERT_BYTES for i in range(384)}
+    assert all(cache.live[key] == slot for key, slot in pins.items())
+    assert cache.scores == expected.scores
+    assert cache.hits == expected.hits and cache.misses == expected.misses
+    assert cache.prefetched == cache.useful == 80
+    assert cache.stage_prefix(1, ids[:768]) == []
+    assert not cache.plan(1, ids, 576)[1]
+    with pytest.raises(ValueError, match="invalid routed"):
+        cache.stage_prefix(2, [-1])
+
+
+def test_ready_expert_wave_only_reads_the_missing_tail():
+    slots = list(range(80))*160+list(range(80, 384))
+    reads = [(i, 1, i*EXPERT_BYTES, 4) for i in range(80, 384)]
+    order, waves = route_waves(slots, reads, 16)
+    assert len(waves) == 2
+    assert waves[0] == (0, 12800, [])
+    assert waves[1][2] == reads
+    assert all(slots[j] < 80 for j in order[:12800])
+    assert {slots[j] for j in order[12800:] if j >= 0} == set(range(80, 384))
+
+
+def test_session_positions_survive_shared_heat_rebase(shared_flash):
+    engine = shared_flash
+    with engine.session() as left, engine.session() as right:
+        left.append([9, 10])
+        engine._clock = 8192
+        right.append([11])
+        assert engine._clock == 1
+        assert left.tokens == [9, 10] and right.tokens == [11]
+        assert left.stats.misses == 2 and right.stats.misses == 1

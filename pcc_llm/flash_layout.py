@@ -156,7 +156,8 @@ class SlotCache:
         self.live = {}
         self.scores = Counter()
         self.heap = []
-        self.hits = self.misses = 0
+        self.hits = self.misses = self.prefetched = self.useful = 0
+        self._prefix = set()
 
     def restart(self, length):
         """Rebase resident popularity before position numbers restart at zero."""
@@ -198,13 +199,42 @@ class SlotCache:
                 dst += span.size
         return reads
 
+    def stage_prefix(self, layer, ids):
+        """Start reads for confirmed routes while the rest of the tile runs.
+
+        Only split a cold layer. Entries added here are pinned by omission
+        from the eviction heap until plan scores the entire tile once.
+        """
+        if any(not 0 <= i < 384 for i in ids):
+            raise ValueError("invalid routed expert")
+        if self._prefix:
+            raise RuntimeError("unconsumed Flash prefix")
+        if self.capacity < 384 or any(k[0] == layer for k in self.live):
+            return []
+        # Leave alternate high-fanout slots for the second wave. Taking
+        # every hot slot up front leaves very little work for that wave.
+        ranked = [i for i, _ in Counter(ids).most_common(88)]
+        if len(ranked) > 80:
+            ranked = ranked[:16:2] + ranked[16:]
+        keys = dict.fromkeys((layer, i) for i in ranked)
+        self._prefix.update(keys)
+        jobs = sorted(self._stage(keys))
+        self.prefetched += len(keys)
+        return jobs
+
     def plan(self, layer, ids, position):
         if any(not 0 <= i < 384 for i in ids):
             raise ValueError("invalid routed expert")
         counts = Counter((layer, i) for i in ids)
+        staged = len(self._prefix)
+        if staged:
+            if not self._prefix.issubset(counts):
+                raise RuntimeError("Flash prefix not included in tile")
+            self.useful += staged
+            self._prefix.clear()
         missed = sum(key not in self.live for key in counts)
-        self.hits += len(ids)-missed
-        self.misses += missed
+        self.hits += len(ids)-missed-staged
+        self.misses += missed+staged
         reads = self._stage(counts) if missed else []
         # A large prompt should not drown out the continuation. Mix
         # global frequency with the last 192 positions and cap the total
@@ -253,7 +283,11 @@ def route_waves(slots, loads, width=1):
     waves = [(0, len(order), [])]
     count = min(8, (len(cold)+15)//16)
     ranked = sorted(cold, key=lambda slot: -len(groups[slot]))
-    if width == 16 and count > 1:
+    # When the ready wave includes at least half a full tile, its GPU
+    # work can cover one combined read for the remaining selected slots.
+    if width == 16 and len(order) >= 2048*6:
+        batches = [ranked]
+    elif width == 16 and count > 1:
         # Split the busiest slots between the first two waves so
         # neither exhausts the work that hides the following reads.
         batches = [ranked[:32:2], ranked[1:32:2]+ranked[32:96],
