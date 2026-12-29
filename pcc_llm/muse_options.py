@@ -7,16 +7,17 @@ DEFAULT_BATCH_SIZE = 64
 DEFAULT_KV_DTYPE = "f16"
 
 
-def add_inference_options(parser, *, engine=None):
+def add_inference_options(parser, *, engine=None, flash=False):
     """Allow the chat benchmark to make --compiler and --strata exclusive."""
     (parser if engine is None else engine).add_argument(
         "--compiler", default=DEFAULT_COMPILER,
         help="pcc1, pcc0 or the path to a native compiler (default: %(default)s)",
     )
-    parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE,
-                        help="prompt positions per chunk, 1..64 (default: %(default)s)")
+    batch_help = ("prompt positions per chunk (Muse 1..64, Flash 1..1024, default maximum)"
+                  if flash else "prompt positions per chunk, 1..64 (default: %(default)s)")
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE, help=batch_help)
     parser.add_argument("--kv-dtype", choices=("f32", "f16"), default=DEFAULT_KV_DTYPE,
-                        help="KV cache precision (default: %(default)s)")
+                        help="Muse KV cache precision (default f16)")
 
 
 def compiler_command(name):

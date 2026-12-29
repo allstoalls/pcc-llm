@@ -25,8 +25,8 @@ TYPES = {
     39: ("MXFP4", 32, 17), 40: ("NVFP4", 64, 36), 41: ("Q1_0", 128, 18),
     42: ("Q2_0", 64, 18),
 }
-# DwarfStar uses private IDs in its DeepSeek V4.1 GGUF. These describe
-# storage only. Keep them out of the generic GGML and Metal decoder maps.
+# DwarfStar uses private IDs in its DeepSeek V4.1 GGUF. Keep them out of
+# generic GGML and Metal maps. Flash has dedicated mixed-block kernels.
 _DS41_TYPES = {**TYPES, 128: ("TQ2", 256, 66), 129: ("TQ2_5", 256, 84)}
 _SCALARS = ("B", "b", "H", "h", "I", "i", "f", "B", None, None, "Q", "q", "d")
 _LIMIT = 128 << 20

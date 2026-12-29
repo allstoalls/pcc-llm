@@ -215,6 +215,8 @@ class MetalMatvec:
     def __call__(self, encoding, data, vector, rows):
         from pcc.gpu_runtime import metal_host as host
 
+        if encoding not in _CODES:
+            raise ValueError(f"unsupported packed Metal projection {encoding}")
         width = len(vector)
         stride = row_bytes(encoding, width)
         if rows <= 0 or len(data) != rows * stride or len(data) > _CHUNK:

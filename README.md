@@ -1,9 +1,9 @@
 # pcc-llm
 
 Run language models locally with [PCC](https://github.com/allstoalls/pcc)
-and Metal on Apple silicon. For Muse, Python handles tokenization and
-chat, and a native arm64 driver runs all 52 layers on the GPU. They
-communicate over a local pipe without an HTTP server.
+and Metal on Apple silicon. Python handles tokenization and schedules
+the model over a local pipe. A native arm64 process runs Metal kernels
+and reads weights from the SSD. No HTTP server is required.
 
 ## What runs here
 
@@ -11,7 +11,7 @@ communicate over a local pipe without an HTTP server.
 | --- | --- |
 | [Muse Glimmer 1.5 30B](docs/muse.md) | Local text generation from a quantized GGUF, with batched prefill and a reusable KV cache |
 | [llama2.c](docs/llama2c.md) | Local generation, constrained JSON, replay and a loopback server |
-| [DeepSeek V4.1 Flash 1214](docs/model-packs.md#deepseek-v41-flash-1214-storage) | Inspect GGUF tensors and locate experts. Generate with [ds4](https://github.com/antirez/ds4) separately. |
+| [DeepSeek V4.1 Flash 1214](docs/flash.md) | Local text generation from the TQ2 GGUF, with SSD streaming for experts and Engram embeddings |
 | [Other GGUF and Strata packs](docs/model-packs.md) | Support varies by model, from file inspection to individual operators. [Strata](docs/strata.md) can serve complete models separately. |
 
 ## Install
@@ -59,6 +59,19 @@ timing and memory, or [change the defaults](docs/muse.md#send-a-prompt).
 For repeated requests,
 [build once and reuse the driver](docs/muse.md#reuse-a-muse-driver-from-python).
 The inference host then needs only Python, pcc-llm, the driver and the model.
+
+## Run DeepSeek V4.1 Flash 1214 with pcc1
+
+Use the [single-file TQ2 checkpoint](docs/flash.md#checkpoint) on a
+local SSD. The 40-layer text path defaults to a 20 GiB expert cache
+and a 4,096-token context. Set `model` to your downloaded file.
+
+```sh
+model="$HOME/Models/DeepSeek-V4.1-Flash-1214/DeepSeek-V4.1-Flash-1214-TQ2-TQ2_5-layer.gguf"
+python -m examples.packed_model "$model" --prompt "What is 17 times 23?" --stats
+```
+
+See [Flash requirements, limits and comparison with ds4](docs/flash.md).
 
 ## Performance and development
 

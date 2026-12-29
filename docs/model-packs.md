@@ -23,7 +23,7 @@ while open.
 | --- | --- | ---: | --- |
 | Meta Muse Glimmer 1.5 30B | GSQ-RCO IQ2_S GGUF | 731 | Byte BPE, text chat, resident Metal prefill and greedy decoding |
 | DeepSeek-V4.1-Flash-1214 | GSQ-RCO IQ1_M, five GGUF shards | 1,042 | Expert matrix access, including the metadata-only first shard |
-| DeepSeek-V4.1-Flash-1214 | ds4 TQ2 / TQ2_5 GGUF | 1,046 | Directory and expert spans only |
+| DeepSeek-V4.1-Flash-1214 | ds4 TQ2 / TQ2_5 GGUF | 1,046 | [Native Metal text generation with SSD streaming](flash.md) |
 | Qwen3.8-Flash-Next | GSQ-RCO IQ2_XS, two GGUF shards | 1,224 | Expert matrix access |
 | Qwen3.6-35B-A3B | Q8_0 GGUF | 733 | Routed and gated shared MLP |
 | Ornith-1.5-35B-A3B | Q4_K_M GGUF | 753 | Routed and gated shared MLP |
@@ -47,31 +47,16 @@ For [ds4's 1214 TQ2 file](https://github.com/antirez/ds4/blob/f2593ef876c0bdbd44
 embeddings, 142.38 GiB of routed experts and 9.37 GiB of other tensors.
 These are indexed byte counts. Actual RAM use also depends on context,
 graph buffers and the chosen expert cache. The storage reader recognizes
-ds4 types 128 and 129 only for `deepseek41`. It can locate the packed
-expert matrices without decoding them.
+ds4 types 128 and 129 only for `deepseek41`. The Flash kernels and scalar
+reference decode both trellis blocks and interleaved IQ2_XXS or Q2_K blocks.
 
-For text generation on a single Mac with less RAM than the main weights,
-the separate upstream engine supports [SSD streaming](https://github.com/antirez/ds4/blob/f2593ef876c0bdbd4456b4fcf98004f261edec6b/docs/SSD_STREAMING.md#v41-flash-on-metal).
-The smaller `ds4f-q2` download targets V4 Flash 0731. For V4.1 Flash 1214
-the two-bit targets are `ds41f-tq2` and `ds41f-q2`.
-
-To inspect an existing 1214 file from the repository root, pass its path to
-the directory reader. It reads the tensor index without loading the full model.
+Inspect the file without loading its weights or starting Metal.
 
 ```sh
 python -m examples.packed_model /path/to/DeepSeek-V4.1-Flash-1214-TQ2-TQ2_5-layer.gguf
 ```
 
-For generation, build [ds4](https://github.com/antirez/ds4) separately.
-Run this command from the ds4 checkout on Apple silicon. The cache target
-covers streamed experts and prefill staging. Allow additional memory for
-other weights, the graph and the operating system.
-
-```sh
-./ds4 --metal -m /path/to/DeepSeek-V4.1-Flash-1214-TQ2-TQ2_5-layer.gguf \
-  --ssd-streaming --ssd-streaming-cache-experts 16GB --ctx 4096 \
-  --think-level 0 --temp 0 -n 96 -p "What is the capital of Japan?"
-```
+For generation see [Flash 1214 on Apple silicon](flash.md).
 
 ## Packed operations
 
@@ -82,7 +67,8 @@ rotation. GGUF storage support includes F32, F16, BF16, Q2_0, Q4_0/1,
 Q5_0/1, Q8_0, Q2_K through Q6_K, IQ1_S/M, IQ2_XXS/XS/S, IQ3_XXS/S,
 IQ4_NL/XS and NVFP4. Strata has Q8_ROW, S1_5, S2_K through S6_K, S8_K
 and an SF4 adapter. An indexed encoding without a decoder fails explicitly.
-The IQ lookup data and upstream MIT notice live in `pcc_llm/iq_tables.py`.
+The IQ lookup data and upstream MIT notice live in `pcc_llm/iq_tables.py`. Trellis tables and
+their MIT notice live in `pcc_llm/trellis.py`.
 
 `pcc_llm.experts.ExpertCache(pack, budget_bytes)` keeps host-side packed
 expert bodies for a single sequence. Use `with cache.acquire(layer, expert)`

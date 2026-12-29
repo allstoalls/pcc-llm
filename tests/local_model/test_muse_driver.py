@@ -96,3 +96,22 @@ def test_failed_build_never_publishes(installed, monkeypatch):
     with pytest.raises(RuntimeError, match="compiler failed"), driver.muse_runner():
         pytest.fail("unexpected driver")
     assert not driver._cache_file("pcc1").exists()
+
+
+def test_flash_cache_is_separate(installed, monkeypatch):
+    builds = []
+
+    def build(directory, model, command):
+        builds.append((model, command))
+        output = Path(directory) / (model+"-runner")
+        output.write_bytes(b"flash")
+        return output
+
+    monkeypatch.setattr(driver.metal_driver, "build_driver", build)
+    invoke("miss")
+    for expected in ("miss", "hit"):
+        with driver.flash_runner() as (path, stats):
+            assert stats["cache"] == expected
+            assert path.read_bytes() == b"flash"
+    assert builds == [("flash", ["pcc1"])]
+    invoke("hit")

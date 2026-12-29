@@ -3,16 +3,17 @@
 import math
 import struct
 
-from .gguf import TYPES
+from .gguf import _DS41_TYPES
+from .trellis import TQ2, TQ25
 from .iq_tables import GRIDS
 
-_GGML = {name: (width, size) for name, width, size in TYPES.values()}
+_GGML = {name: (width, size) for name, width, size in _DS41_TYPES.values()}
 _SK = {f"S{bits}_K": (256, 6 + bits * 32) for bits in (2, 3, 4, 5, 6, 8)}
 _SK["S1_5"] = (256, 58)
 _SK["SF4"] = (16, 9)
 _FP4 = (0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6)
 _NL = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)
-_FORMATS = {"F32", "F16", "BF16", "Q2_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0",
+_FORMATS = {"TQ2", "TQ2_5", "F32", "F16", "BF16", "Q2_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0",
             "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "NVFP4", "IQ4_NL", "IQ4_XS", "Q8_ROW"} | _SK.keys() | GRIDS.keys()
 
 
@@ -184,7 +185,35 @@ def _fp4(b, fmt):
             yield d * _FP4[index]
 
 
+def _trellis(b, down):
+    scale = _half(b, 80 if down else 0)
+    if scale >= 0:
+        yield from _block(b, "Q2_K" if down else "IQ2_XXS")
+        return
+    stride = 5 if down else 4
+    for group in range(16):
+        start = stride * group + (0 if down else 2)
+        code = int.from_bytes(b[start:start + stride], "little")
+        if down and group == 8:
+            scale = _half(b, 82)
+        history = 0
+        for i in range(16):
+            bits = 3 if down and i % 2 else 2
+            symbol = code & ((1 << bits) - 1)
+            code >>= bits
+            history = ((symbol << (6 - bits)) | (history >> bits))
+            if not i:
+                index = symbol
+            elif down:
+                index = (4 if i % 2 else 36) + (history >> 1)
+            else:
+                index = 4 + history
+            yield -scale * (TQ25 if down else TQ2)[index]
+
+
 def _block(b, fmt):
+    if fmt in ("TQ2", "TQ2_5"):
+        return _trellis(b, fmt == "TQ2_5")
     if fmt in ("SF4", "NVFP4"):
         return _fp4(b, fmt)
     if fmt in GRIDS:

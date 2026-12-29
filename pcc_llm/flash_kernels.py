@@ -1,0 +1,481 @@
+"""Flash 1214 Metal kernels for resident and SSD-backed tensors."""
+
+from .iq_tables import GRIDS
+from .trellis import TQ2, TQ25
+
+
+def source():
+    def table(name, values):
+        return "constant float " + name + "[] = {" + ",".join(f"{x}f" for x in values) + "};\n"
+
+    return (table("up_grid", TQ2) + table("down_grid", TQ25)
+            + "constant unsigned char iq[] = {" + ",".join(map(str, GRIDS["IQ2_XXS"])) + "};\n"
+            + KERNELS)
+
+
+KERNELS = r"""
+#include <metal_stdlib>
+using namespace metal;
+#define ARGS device const uchar *D [[buffer(0)]], device const uchar *E [[buffer(1)]], \
+             device float *a [[buffer(2)]], constant uint *p [[buffer(3)]], \
+             uint3 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], \
+             uint sg [[simdgroup_index_in_threadgroup]], uint tid [[thread_index_in_threadgroup]]
+
+inline float bf(float x) {
+    uint u = as_type<uint>(x);
+    return as_type<float>((u+32767u+((u>>16)&1)) & 0xffff0000u);
+}
+inline float half_at(device const uchar *b) {
+    return float(*reinterpret_cast<device const half *>(b));
+}
+inline uint word(device const uchar *b) {
+    auto h = reinterpret_cast<device const ushort *>(b);
+    return uint(h[0]) | (uint(h[1])<<16);
+}
+inline float swiglu(float gate, float up) {
+    gate = min(gate,10.0f);
+    return (gate/(1+exp(-gate)))*clamp(up,-10.f,10.f);
+}
+
+// One lane consumes eight weights. History starts at the 16-symbol boundary,
+// including the two symbols before the second lane's first weight.
+struct Eight {
+    float4 lo, hi;
+    float scale;
+};
+inline float product(Eight w, float4 x, float4 y) {
+    return w.scale*(dot(w.lo,x)+dot(w.hi,y));
+}
+inline Eight up_block(device const uchar *b, uint lane) {
+    float d = half_at(b);
+    float4 u, v;
+    if (d < 0) {
+        uint code = word(b+2+4*(lane/2));
+        #pragma unroll
+        for (uint j=0; j<8; ++j) {
+            uint i = (lane%2)*8+j;
+            uint k = i==0 ? code & 3u : 4u+(i==1 ? (code&15)<<2 : (code>>(2*i-4))&63);
+            if (j<4) u[j] = up_grid[k]; else v[j-4] = up_grid[k];
+        }
+        d = -d;
+    } else {
+        auto block = b+2+8*(lane/4);
+        uint bits = word(block+4);
+        uint sign = (bits>>(7*(lane%4)))&127;
+        sign |= (popcount(sign)&1u)<<7;
+        d *= (float(bits>>28)+.5f)*.25f;
+        uint index = 8*block[lane%4];
+        #pragma unroll
+        for (uint j=0; j<4; ++j) {
+            u[j] = float(iq[index+j])*((sign>>j)&1 ? -1 : 1);
+            v[j] = float(iq[index+4+j])*((sign>>(4+j))&1 ? -1 : 1);
+        }
+    }
+    return {u,v,d};
+}
+inline Eight down_block(device const uchar *b, uint lane) {
+    uint group = lane/2;
+    float d = half_at(b+80);
+    float4 u,v;
+    if (d < 0) {
+        auto q = b+5*group;
+        ulong code = ulong(q[0]) | (ulong(q[1])<<8) | (ulong(q[2])<<16)
+                   | (ulong(q[3])<<24) | (ulong(q[4])<<32);
+        #pragma unroll
+        for (uint j=0; j<8; ++j) {
+            uint i = (lane%2)*8+j;
+            uint shift = i/2*5-((i&1) ? 0 : 3);
+            uint k = !i ? code&3 : ((i&1) ? 4 : 36)+((code>>shift)&31);
+            if (j<4) u[j] = down_grid[k]; else v[j-4] = down_grid[k];
+        }
+        return {u,v,-half_at(b+80+2*(group/8))};
+    }
+    auto q = reinterpret_cast<device const uchar4 *>(b+16+32*(group/8)+8*(lane%4));
+    uint shift = 2*((group/2)%4);
+    float m = half_at(b+82)*float(b[group]>>4);
+    d *= float(b[group]&15);
+    u = d*float4((uint4(q[0])>>shift)&3u)-m;
+    v = d*float4((uint4(q[1])>>shift)&3u)-m;
+    return {u,v,1.f};
+}
+
+// Prefill jobs pack up to four routes to the same expert. Padded lanes
+// have no destination. Each row is reduced independently in decode order.
+template <uint N>
+inline void expert_rows(device const uchar *E, device float *a, constant uint *p,
+                        uint3 g, uint sg, uint lane, bool down) {
+    uint row=4*g.x+sg;
+    auto jobs=a+p[down ? 3 : 4]+N*g.y;
+    uint first=uint(jobs[0]);
+    auto base=E+ulong(a[p[0]+first])*9953280ul;
+    auto w=down ? base+6082560+row*756 : base+row*1320;
+    float sums[N]={0}, up[N]={0};
+    for (uint i=0;i<(down ? 9u : 20u);i++) {
+        Eight left=down ? down_block(w+84*i,lane) : up_block(w+66*i,lane);
+        Eight right;
+        if (!down) right=up_block(w+3041280+66*i,lane);
+        #pragma unroll
+        for(uint t=0;t<N;t++) {
+            if (jobs[t]<0) continue;
+            uint slot=uint(jobs[t]);
+            auto in=reinterpret_cast<device const float4 *>(a+p[1]+(down ? slot*2304 : (slot/6)*5120));
+            float4 x=in[64*i+2*lane], y=in[64*i+2*lane+1];
+            sums[t]+=product(left,x,y);
+            if (!down) up[t]+=product(right,x,y);
+        }
+    }
+    #pragma unroll
+    for (uint t=0;t<N;t++) {
+        float value=simd_sum(sums[t]);
+        float other=simd_sum(up[t]);
+        if (!lane && jobs[t]>=0) {
+            uint slot=uint(jobs[t]);
+            if (down) a[p[2]+slot*5120+row]=value;
+            else a[p[2]+slot*2304+row]=swiglu(value,other)*a[p[3]+slot];
+        }
+    }
+}
+kernel void routed_up(ARGS) { expert_rows<1>(E,a,p,g,sg,lane,false); }
+kernel void routed_down(ARGS) { expert_rows<1>(E,a,p,g,sg,lane,true); }
+kernel void tile_up(ARGS) { expert_rows<4>(E,a,p,g,sg,lane,false); }
+kernel void tile_down(ARGS) { expert_rows<4>(E,a,p,g,sg,lane,true); }
+"""
+
+KERNELS += r"""
+inline device const float *weights(device const uchar *D, uint at) {
+    return reinterpret_cast<device const float *>(D)+at;
+}
+inline float sigmoid(float x) { return 1.f/(1.f+exp(-x)); }
+
+// Output A is a block-diagonal projection over 8 groups.
+kernel void q8_mv(ARGS) {
+    // Each lane loads two adjacent float4 inputs once for a pair of rows.
+    uint r=8*g.x+2*sg, n=p[3], m=p[4], stride=n/32*34;
+    auto w=D+4ul*p[0]+r*stride;
+    auto x=reinterpret_cast<device const float4 *>(a+p[1]+(r/(m/p[7]))*n);
+    float2 sums=0;
+    for(uint j=lane/4;j<n/32;j+=8) {
+        uint i=(lane%4)*2;
+        float4 lo=x[j*8+i], hi=x[j*8+i+1];
+        #pragma unroll
+        for(uint k=0;k<2;k++) {
+            auto b=w+j*34+k*stride;
+            auto v=reinterpret_cast<device const packed_char4 *>(b+2);
+            float pair=dot(lo,float4(v[i]))+dot(hi,float4(v[i+1]));
+            sums[k]+=pair*half_at(b);
+        }
+    }
+    sums=simd_sum(sums);
+    if(!lane) {
+        a[p[2]+r]=p[8] ? bf(sums.x) : sums.x;
+        a[p[2]+r+1]=p[8] ? bf(sums.y) : sums.y;
+    }
+}
+// Four tokens share each Q8 load in prefill.
+kernel void q8(ARGS) {
+    uint r=4*g.x+sg, n=p[3], m=p[4], count=p[5], batch=p[6];
+    auto w = D + 4ul*p[0] + ulong(r)*(n/32)*34;
+    uint base=p[1]+g.y*batch*n*p[7]+(r/(m/p[7]))*n;
+    float sums[4]={0};
+    for (uint j=lane/8;j<n/32;j+=4) {
+        auto b=w+j*34;
+        auto q=reinterpret_cast<device const packed_char4 *>(b+2);
+        float4 v=float4(q[lane%8])*half_at(b);
+        for (uint t=0;t<batch && g.y*batch+t<count;t++) {
+            auto x=reinterpret_cast<device const float4 *>(a+base+t*n*p[7]);
+            sums[t]+=dot(v,x[j*8+lane%8]);
+        }
+    }
+    for (uint t=0;t<batch && g.y*batch+t<count;t++) {
+        float val=simd_sum(sums[t]);
+        if (!lane) a[p[2]+(g.y*batch+t)*m+r]=p[8] ? bf(val) : val;
+    }
+}
+kernel void dense(ARGS) {
+    uint r=4*g.x+sg, n=p[3];
+    auto x=reinterpret_cast<device const float4 *>(a+p[1]+g.y*n);
+    auto matrix=D+4ul*p[0];
+    float sum=0;
+    for (uint j=lane;j<n/4;j+=32) {
+        uint i=r*(n/4)+j;
+        float4 w=p[5] ? reinterpret_cast<device const float4 *>(matrix)[i]
+                      : float4(reinterpret_cast<device const half4 *>(matrix)[i]);
+        sum+=dot(w,x[j]);
+    }
+    sum=simd_sum(sum);
+    if (!lane) a[p[2]+g.y*p[4]+r]=sum;
+}
+
+kernel void embed(ARGS) {
+    uint i=g.x*256+tid;
+    uint token=uint(a[p[0]+g.y]);
+    float v=half_at(D+4ul*p[1]+2ul*(token*5120+i));
+    for (uint j=0;j<4;j++) a[p[2]+g.y*20480+j*5120+i]=bf(v);
+    if (i<4) a[p[3]+g.y*24+i]=float(i==0);
+}
+
+kernel void engram(ARGS) {
+    auto b=reinterpret_cast<device const uchar *>(a+p[0])+(g.y*24+g.x)*264;
+    uint code=b[tid], e=(code>>3)&15, m=code&7;
+    float x=ldexp(float(e ? m+8 : m),e ? int(e)-10 : -9);
+    float v=ldexp(x,int(b[256+tid/32])-127);
+    a[p[1]+g.y*6144+g.x*256+tid]=bf(code&128 ? -v : v);
+}
+
+kernel void inject(ARGS) {
+    auto h=a+p[0]+g.y*20480+g.x*5120;
+    auto k=a+p[1]+g.y*25600+g.x*5120;
+    auto v=a+p[1]+g.y*25600+20480;
+    auto qw=weights(D,p[2])+g.x*5120;
+    auto kw=weights(D,p[3])+g.x*5120;
+    float q2=0,k2=0,s=0;
+    for(uint i=lane;i<5120;i+=32) {
+        float x=h[i],y=bf(k[i]);
+        q2+=x*x; k2+=y*y; s+=x*(qw[i]*kw[i])*y;
+    }
+    s=simd_sum(s)*rsqrt(simd_sum(q2)/5120+1e-20f)*rsqrt(simd_sum(k2)/5120+1e-20f)*rsqrt(5120.f);
+    float gate=sigmoid(copysign(sqrt(max(abs(s),1e-6f)),s));
+    for(uint i=lane;i<5120;i+=32) h[i]=bf(h[i]+gate*bf(v[i]));
+}
+
+kernel void norm(ARGS) {
+    uint n=p[3];
+    auto x=a+p[0]+g.y*n;
+    auto y=a+p[1]+g.y*n;
+    auto w=weights(D,p[2]);
+    float sum=0;
+    for(uint i=tid;i<n;i+=256) sum+=x[i]*x[i];
+    threadgroup float part[8];
+    sum=simd_sum(sum);
+    if(!lane) part[sg]=sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float scale=rsqrt(simd_sum(lane<8 ? part[lane] : 0.f)/float(n)+1e-20f);
+    for(uint i=tid;i<n;i+=256) y[i]=bf((x[i]*scale)*w[i]);
+}
+
+// HC maps four residual streams to the next 4 pre, 4 post and 4x4
+// combination coefficients. The current collapse uses the preceding pre.
+kernel void mixes(ARGS) {
+    auto r=a+p[0]+g.y*20480;
+    auto m=a+p[1]+g.y*24;
+    auto s=weights(D,p[2]);
+    auto b=weights(D,p[3]);
+    float sq=0;
+    for(uint i=lane;i<20480;i+=32) sq+=r[i]*r[i];
+    float scale=rsqrt(simd_sum(sq)/20480+1e-20f);
+    float x=0;
+    if (lane<24) x=(m[lane]*scale)*s[min(lane/4,2u)]+b[lane];
+    float v=lane<8 ? sigmoid(x)*(lane<4 ? 1.f : 2.f)+(lane<4 ? 1e-6f : 0.f) : x;
+    // Lanes 8..23 form a 4x4 matrix. Every shuffle runs on all lanes.
+    ushort row=lane&28u, col=8+(lane%4);
+    float hi=-INFINITY;
+    for(ushort i=0;i<4;i++) hi=max(hi,simd_shuffle(v,row+i));
+    float c=v;
+    v=exp(v-hi);
+    for(uint step=0;step<20;step++) {
+        float sum=0;
+        for(ushort i=0;i<4;i++) sum+=simd_shuffle(v,row+i);
+        v=step ? v/(sum+1e-6f) : v/sum+1e-6f;
+        sum=0;
+        for(ushort i=0;i<4;i++) sum+=simd_shuffle(v,col+i*4);
+        v/=sum+1e-6f;
+    }
+    if(lane<24) m[lane]=lane<8 ? c : v;
+}
+
+kernel void collapse(ARGS) {
+    auto r=a+p[0]+g.y*20480;
+    auto m=a+p[1]+g.y*24;
+    uint i=256*g.x+tid;
+    float x=0;
+    for(uint j=0;j<4;j++) x+=m[j]*r[j*5120+i];
+    a[p[2]+g.y*5120+i]=bf(x);
+}
+kernel void expand(ARGS) {
+    auto r=a+p[0]+g.y*20480;
+    auto m=a+p[1]+g.y*24;
+    uint i=256*g.x+tid;
+    float x=a[p[2]+g.y*5120+i];
+    if(p[3]) {
+        float sum=0;
+        for(uint j=0;j<6;j++) sum+=a[p[3]+(g.y*6+j)*5120+i];
+        x=bf(x+sum);
+    }
+    float h[4];
+    for(uint j=0;j<4;j++) h[j]=r[j*5120+i];
+    for(uint j=0;j<4;j++) {
+        float y=m[4+j]*x;
+        for(uint k=0;k<4;k++) y+=m[8+k*4+j]*h[k];
+        r[j*5120+i]=bf(y);
+    }
+}
+
+kernel void routes(ARGS) {
+    auto logits=a+p[0]+g.y*384;
+    auto bias=weights(D,p[1]);
+    float scores[12], ranks[12], total=0;
+    for(uint i=0;i<12;i++) {
+        uint j=i*32+lane;
+        float v=logits[j];
+        scores[i]=sqrt(v < -9.f ? exp(v) : max(v,0.f)+log(1.f+exp(-abs(v))));
+        ranks[i]=scores[i]+bias[j];
+    }
+    for(uint t=0;t<6;t++) {
+        uint i=0;
+        for(uint j=1;j<12;j++) if(ranks[j]>ranks[i]) i=j;
+        float high=simd_max(ranks[i]);
+        uint winner=simd_min(ranks[i]==high ? i*32+lane : 384u);
+        float value=simd_shuffle(scores[i],ushort(winner%32));
+        if (winner%32==lane) ranks[i]=-INFINITY;
+        if(!lane) a[p[2]+6*g.y+t]=float(winner);
+        if(lane==t) a[p[3]+6*g.y+t]=value;
+        total+=value;
+    }
+    if(lane<6) a[p[3]+6*g.y+lane]*=1.5f/max(total,1e-20f);
+}
+kernel void shared_gate(ARGS) {
+    uint j=g.y*2304+g.x*256+tid;
+    a[p[0]+j]=bf(swiglu(a[p[0]+j],a[p[1]+j]));
+}
+"""
+
+KERNELS += r"""
+inline float e4(float x) {
+    float step=exp2(max(-9.f,floor(log2(max(x,1e-20f)))-3.f));
+    return min(448.f,rint(x/step)*step);
+}
+inline float e2(float x) {
+    if (x<=2.f) return .5f*rint(2*x);
+    return x<=2.5f ? 2.f : x<3.5f ? 3.f : x<=5.f ? 4.f : 6.f;
+}
+
+// Modes 0,1,2,3 are BF16, FP8, index FP4 and latent FP4 respectively.
+// Quantize after rotation, including the rotated tail in the scale groups.
+kernel void rotate(ARGS) {
+    uint head=g.x, mode=p[7], dim=p[2], heads=p[3], pos=p[4]+g.y*p[5];
+    uint j=sg*32+lane;
+    uint stride=dim*heads;
+    auto x=a+p[0]+(g.y*heads+head)*dim;
+    float v=bf(x[j]);
+    if (j>=dim-64) {
+        float other=simd_shuffle_xor(v,1);
+        float angle=a[p[6]+(j%64)/2]*float(pos);
+        float s=precise::sin(angle)*(p[8] ? -1.f : 1.f);
+        float c=precise::cos(angle);
+        v=bf(fma(v,c,(j&1 ? s : -s)*other));
+    }
+    if (mode) {
+        float z=abs(v);
+        float mx=simd_max(z);
+        if(mode==3) {
+            mx=z;
+            for(ushort i=8;i;i>>=1) mx=max(mx,simd_shuffle_xor(mx,i));
+        }
+        float scale=mode==3 ? e4(precise::divide(max(mx,.01171875f),6.f))
+                     : exp2(ceil(log2(mode==1 ? max(mx,1e-4f)/448.f : max(mx,7.053e-38f)/6.f)));
+        float u=precise::divide(z,scale);
+        v=bf(copysign(mode==1 ? e4(u) : e2(u),v)*scale);
+    }
+    uint row=p[9] ? pos%p[9] : g.y;
+    a[p[1]+row*stride+head*dim+j]=v;
+}
+
+kernel void pool_kv(ARGS) {
+    uint i=g.x*256+tid, start=g.y*512*p[3]+i;
+    float x=a[p[0]+start];
+    if (p[3]==2) {
+        float u=a[p[1]+start],v=a[p[1]+start+512],m=max(u,v);
+        u=exp(u-m); v=exp(v-m);
+        x=(x*u+a[p[0]+start+512]*v)/(u+v);
+    }
+    a[p[2]+512*g.y+i]=bf(x);
+}
+
+// One warp scores a compressed position with all 32 index heads.
+kernel void index_score(ARGS) {
+    uint j=g.x*4+sg;
+    if(j>=(p[4]+g.y+1)/p[5]) return;
+    auto k=reinterpret_cast<device const float4 *>(a+p[0]+j*128);
+    auto q=reinterpret_cast<device const float4 *>(a+p[1]+g.y*4096);
+    float sum=0;
+    for (uint i=0;i<32;i++) {
+        float s=simd_sum(dot(q[i*32+lane],k[lane]));
+        sum+=max(s,0.f)*bf(a[p[2]+g.y*32+i]);
+    }
+    if(!lane) a[p[3]+g.y*p[6]+j]=sum;
+}
+
+// Find the 512th score by radix selection, then compact above and at the cutoff.
+// Equal scores at the cutoff break toward earlier positions.
+kernel void index_top(ARGS) {
+    uint n=(p[2]+g.y+1)/p[3];
+    if(n<=512) return;
+    auto x=a+p[0]+g.y*p[4];
+    auto y=a+p[1]+g.y*512;
+    uint threshold=0;
+    for(uint bit=0x80000000u;bit;bit>>=1) {
+        uint candidate=threshold|bit, hits=0;
+        for(uint i=lane;i<n;i+=32) {
+            uint u=as_type<uint>(x[i]);
+            hits+=((u ^ ((u>>31) ? 0xffffffffu : 0x80000000u))>=candidate);
+        }
+        if(simd_sum(hits)>=512) threshold=candidate;
+    }
+    uint offset=0;
+    for(uint pass=0;pass<2;pass++) {
+        for(uint i=0;i<n;i+=32) {
+            uint u=i+lane<n ? as_type<uint>(x[i+lane]) : 0;
+            u^=(u>>31) ? 0xffffffffu : 0x80000000u;
+            uint yes=(i+lane<n && (pass ? u==threshold : u>threshold));
+            uint dest=offset+simd_prefix_exclusive_sum(yes);
+            if(yes && dest<512) y[dest]=float(i+lane);
+            offset+=simd_sum(yes);
+        }
+    }
+}
+
+inline uint cache_row(constant uint *p,device const float *indices,
+                      uint end,uint window,uint extra,uint j) {
+    if(j<window) return p[1]+((end-window+j)%p[7])*512;
+    uint i=j-window;
+    return p[2]+512*(extra>512 ? uint(indices[i]) : i);
+}
+
+kernel void attention(ARGS) {
+    uint end=p[5]+g.y+1, window=min(end,128u), extra=p[6] ? end/p[6] : 0u;
+    uint count=window+min(extra,512u);
+    auto indices=a+p[8]+g.y*512;
+    auto q=reinterpret_cast<device const float4 *>(a+p[0]+(g.y*64+g.x)*512);
+    threadgroup float scores[640], peaks[8], sums[8];
+    float sink=weights(D,p[4])[g.x];
+    float high=sink;
+    for(uint j=sg;j<count;j+=8) {
+        auto k=reinterpret_cast<device const float4 *>(a+cache_row(p,indices,end,window,extra,j));
+        float s=0;
+        for(uint d=lane;d<128;d+=32) s+=dot(q[d],k[d]);
+        s=simd_sum(s)*rsqrt(512.f);
+        if(!lane) scores[j]=s;
+        high=max(high,s);
+    }
+    if(!lane) peaks[sg]=high;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    high=simd_max(lane<8 ? peaks[lane] : sink);
+    float total=0;
+    for(uint j=tid;j<count;j+=256) {
+        float e=exp(scores[j]-high);
+        scores[j]=e;
+        total+=e;
+    }
+    total=simd_sum(total);
+    if(!lane) sums[sg]=total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    total=simd_sum(lane<8 ? sums[lane] : 0.f)+exp(sink-high);
+    float2 result=0;
+    for(uint j=0;j<count;j++) {
+        auto k=reinterpret_cast<device const float2 *>(a+cache_row(p,indices,end,window,extra,j));
+        result+=scores[j]*k[tid];
+    }
+    auto out=reinterpret_cast<device float2 *>(a+p[3]+(g.y*64+g.x)*512);
+    out[tid]=result/total;
+}
+"""

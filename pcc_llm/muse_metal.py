@@ -7,7 +7,6 @@ import subprocess
 import tempfile
 import time
 from contextlib import ExitStack
-from pathlib import Path
 
 from .iq_tables import GRIDS
 from .muse import MuseLayout
@@ -22,36 +21,8 @@ def build_muse_runner(directory, *, compiler=(DEFAULT_COMPILER,)):
     The selected frontend emits library IR. The same PCC object emitter
     and Mach-O linker finish both paths. CLI failures are fatal.
     """
-    from pcc.backend.macho_exec import link_executable
-    from pcc.backend.owned_object_emit import emit_owned_object
-    from pcc.frontends.python import pipeline
-    from pcc.gpu_runtime import metal_device, metal_host
-
-    root = Path(directory).resolve()
-    root.mkdir(exist_ok=True, parents=True)
-    source = root / "muse_runner.py"
-    ir = root / "muse_runner.ll"
-    binary = root / "muse-runner"
-    # PCC's raw-pointer runtime functions are local to the freestanding
-    # compilation unit. Add a second process entry beside its packet entry.
-    runtime = Path(metal_device.__file__).read_text()
-    driver = Path(__file__).with_name("muse_device.py").read_text()
-    metrics = "from pcc.unsafe import darwin_current_rss_bytes, darwin_peak_rss_bytes\n\n"
-    source.write_text(runtime + "\n\n" + metrics + driver[driver.index("@c_abi_export("):])
-    if compiler is None:
-        pipeline.compile_python(str(source), str(ir), emit_llvm_only=True,
-                                python_library=True, backend="self", target_triple=metal_host.TARGET)
-    else:
-        if not isinstance(compiler, (list, tuple)) or not compiler:
-            raise ValueError("expected a PCC command")
-        ir.unlink(missing_ok=True)
-        subprocess.run([*compiler, "--no-cache", "--backend=self", "--python-library",
-                        "--target", metal_host.TARGET, f"--emit-llvm={ir}", str(source)],
-                       check=True, timeout=120)
-    obj = emit_owned_object(ir.read_text(), metal_host.TARGET)
-    binary.write_bytes(link_executable([obj], entry="_muse_main", identifier=b"pcc-muse"))
-    binary.chmod(0o755)
-    return binary
+    from .metal_driver import build_driver
+    return build_driver(directory, "muse", compiler)
 
 
 # Reserved function constants shared with the freestanding device driver.

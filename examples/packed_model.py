@@ -1,4 +1,4 @@
-"""Inspect ordered local parts or run a Muse token prompt on Apple silicon."""
+"""Inspect ordered local parts or run Muse or Flash 1214 on Apple silicon."""
 
 import argparse
 import json
@@ -7,7 +7,7 @@ from collections import Counter
 
 from pcc_llm.experts import ExpertCache
 from pcc_llm.muse import MuseLayout
-from pcc_llm.muse_options import add_inference_options
+from pcc_llm.muse_options import DEFAULT_BATCH_SIZE, DEFAULT_KV_DTYPE, add_inference_options
 from pcc_llm.packs import open_pack
 
 
@@ -43,26 +43,77 @@ def describe(pack):
     return result
 
 
+def _flash(parser, args, pack):
+    from pcc_llm.flash_layout import VOCAB
+    from pcc_llm.flash_metal import FlashSession
+    from pcc_llm.flash_tokenizer import FlashTokenizer
+    from pcc_llm.muse_driver import flash_runner
+
+    if args.chat or args.reasoning_effort or args.buffer_mib is not None or args.compiler != "pcc1":
+        parser.error("Flash uses pcc1 with --prompt or --tokens and --cache-gib")
+    tok = FlashTokenizer(pack.metadata)
+    if len(tok.pieces) != VOCAB:
+        parser.error("Flash tokenizer and embedding sizes differ")
+    tokens = tok.chat(args.prompt) if args.prompt is not None else args.tokens
+    if not tokens:
+        parser.error("Flash requires --prompt or --tokens")
+    if args.encode_only:
+        return {"tokens": tokens}
+    count = args.count if args.count is not None else (1 if args.tokens else 256)
+    context = args.context if args.context is not None else 4096
+    if count < 1 or len(tokens)+count > context or not 1 <= context <= 4096:
+        parser.error("Flash needs room for input and output in at most 4096 tokens")
+    batch = min(len(tokens), 1024) if args.batch_size is None else args.batch_size
+    budget = 20 if args.cache_gib is None else args.cache_gib
+    if not 1 <= batch <= 1024 or not 1 <= budget <= 48:
+        parser.error("Flash needs --batch-size 1..1024 and --cache-gib 1..48")
+    if any(not 0 <= t < VOCAB for t in tokens):
+        parser.error("invalid Flash token ID")
+    with (
+        flash_runner(cache=not args.no_driver_cache) as (runner, driver),
+        FlashSession(pack, context=context, batch=batch, cache_gib=budget, runner=runner) as session,
+    ):
+        ids, stats = session.generate(tokens, count)
+        result = {"tokens": ids}
+        if args.prompt is not None:
+            result["message"] = {"role": "assistant", "content": tok.decode(ids)}
+        if args.stats:
+            result.update(driver=driver, timing=stats, cache_gib=budget)
+        return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("parts", nargs="+", help="model files in on-disk order")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--tokens", type=int, nargs="+", help="run these Muse token IDs")
-    mode.add_argument("--prompt", help="Muse user message")
+    mode.add_argument("--tokens", type=int, nargs="+", help="run these raw token IDs")
+    mode.add_argument("--prompt", help="user message")
     mode.add_argument("--chat", action="store_true", help="read a Muse chat JSON object on stdin")
     parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh"),
-                        help="reasoning effort for --prompt (default: low)")
+                        help="Muse reasoning effort for --prompt (default: low)")
     parser.add_argument("--encode-only", action="store_true", help="render and encode without a GPU")
     parser.add_argument("--count", type=int, help="maximum new tokens")
-    add_inference_options(parser)
-    parser.add_argument("--no-driver-cache", action="store_true", help="rebuild the Muse driver for this invocation")
-    parser.add_argument("--context", type=int, help="plan a session of this size, even without a prompt")
+    add_inference_options(parser, flash=True)
+    parser.set_defaults(batch_size=None, kv_dtype=None)
+    parser.add_argument("--cache-gib", type=int, help="Flash expert slots including staging (default 20 GiB)")
+    parser.add_argument("--no-driver-cache", action="store_true", help="rebuild the driver for this invocation")
+    parser.add_argument("--context", type=int, help="context size in tokens (Muse also accepts it for planning)")
     parser.add_argument("--buffer-mib", type=int, help="limit the Metal arena and codebook buffers")
-    parser.add_argument("--stats", action="store_true", help="include the plan and dispatch counters")
+    parser.add_argument("--stats", action="store_true", help="include timings and model-specific counters")
     args = parser.parse_args()
     if args.reasoning_effort is not None and args.prompt is None:
         parser.error("--reasoning-effort requires --prompt. For --chat set reasoning_effort in the request.")
     with open_pack(*args.parts) as pack:
+        if pack.architecture == "deepseek41" and (args.prompt is not None or args.tokens or args.chat):
+            if args.kv_dtype is not None:
+                parser.error("--kv-dtype only applies to Muse")
+            print(json.dumps(_flash(parser, args, pack), sort_keys=True, ensure_ascii=False))
+            return
+        if args.cache_gib is not None:
+            parser.error("--cache-gib requires Flash generation")
+        if args.batch_size is None:
+            args.batch_size = DEFAULT_BATCH_SIZE
+        args.kv_dtype = args.kv_dtype or DEFAULT_KV_DTYPE
         result = describe(pack)
         tokens = args.tokens
         chat = None

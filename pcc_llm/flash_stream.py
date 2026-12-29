@@ -1,0 +1,102 @@
+"""Bounded resident buffers and binary protocol for the Flash Metal process."""
+
+import os
+import select
+import struct
+import subprocess
+from contextlib import ExitStack
+
+from .muse_driver import flash_runner
+
+
+class FlashDevice:
+    def __init__(self, source, sizes, shader, names, *, runner=None, timeout=180):
+        import fcntl
+
+        self.timeout = timeout
+        self.keys = {name: i for i, name in enumerate(names)}
+        self.ops = bytearray()
+        self.stack = ExitStack()
+        with ExitStack() as guard:
+            guard.callback(self.stack.close)
+            if runner is None:
+                runner, _ = self.stack.enter_context(flash_runner())
+            # Use a private descriptor so the caller keeps its cache policy.
+            model = self.stack.enter_context(open(source.stream.name, "rb"))
+            fd = model.fileno()
+            if not os.path.samestat(os.fstat(fd), os.fstat(source.stream.fileno())):
+                raise ValueError("GGUF changed after indexing")
+            self.fd = fd
+            self.direct = False
+            fcntl.fcntl(fd, fcntl.F_RDAHEAD, 0)
+            self.proc = subprocess.Popen([runner], pass_fds=(fd,), stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, bufsize=0)
+            self.stack.callback(self._stop)
+            code = shader.encode()
+            header = struct.pack("<7q", fd, source.size, *sizes, len(code), len(names))
+            self.ack = header[:8]
+            self._write(header + code + b"".join(struct.pack("32s", k.encode()) for k in names))
+            self._read(0)
+            guard.pop_all()
+
+    def begin_tile(self, count):
+        # The inherited descriptor shares these flags. Prefill can reuse
+        # filesystem pages across large tiles. Decode misses are sparse,
+        # so avoid filling the page cache with a second expert working set.
+        direct = count == 1
+        if direct != self.direct:
+            import fcntl
+            fcntl.fcntl(self.fd, fcntl.F_NOCACHE, int(direct))
+            self.direct = direct
+
+    def _stop(self):
+        self.proc.stdin.close()
+        self.proc.stdout.close()
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+
+    def close(self):
+        self.stack.close()
+
+    def _write(self, data):
+        view = memoryview(data)
+        while view:
+            written = self.proc.stdin.write(view)
+            if not written:
+                raise BrokenPipeError("Flash device input closed")
+            view = view[written:]
+
+    def _read(self, length):
+        pipe = self.proc.stdout
+        result = bytearray()
+        while len(result) < length + 8:
+            if not select.select([pipe], [], [], self.timeout)[0]:
+                raise TimeoutError("Flash device response")
+            part = pipe.read(length + 8 - len(result))
+            if not part:
+                raise RuntimeError(f"Flash device exited with status {self.proc.wait()}")
+            result.extend(part)
+        if result[length:] != self.ack:
+            raise RuntimeError("Flash device protocol mismatch")
+        return result[:length]
+
+    def add(self, name, grid, threads, *params):
+        self.ops.extend(struct.pack("<5q22I", self.keys[name], *grid, threads,
+                                    *params, *([0] * (22 - len(params)))))
+
+    def run(self, reads=(), upload=b"", at=0, out=0, count=0, early=0):
+        # File and buffer ranges are in bytes. Arena offsets are in words.
+        if len(reads) > 4096 or len(self.ops) > 512 * 128:
+            raise ValueError("oversized Flash command")
+        data = bytearray(struct.pack("<7q", len(reads), len(self.ops) // 128,
+                                     at * 4, len(upload), out * 4, count * 4, early))
+        for item in reads:
+            data.extend(struct.pack("<4q", *item))
+        data.extend(self.ops)
+        data.extend(upload)
+        self.ops.clear()
+        self._write(data)
+        return self._read(count * 4)

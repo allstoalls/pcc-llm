@@ -1,4 +1,4 @@
-"""Reuse a freestanding Muse driver for an unchanged installed PCC wheel."""
+"""Reuse freestanding Metal drivers for an unchanged installed PCC wheel."""
 
 import hashlib
 import os
@@ -11,11 +11,11 @@ from contextlib import contextmanager
 from importlib import metadata, util
 from pathlib import Path
 
-from . import muse_metal
+from . import metal_driver, muse_metal
 from .muse_options import DEFAULT_COMPILER, compiler_command
 
 
-def _wheel_key(compiler):
+def _wheel_key(compiler, model="muse"):
     # A checkout, editable install or external compiler may have additional
     # untracked inputs. In that case keep the original, uncached build path.
     if os.name != "posix":
@@ -33,7 +33,9 @@ def _wheel_key(compiler):
         key = hashlib.sha256(record.encode())
         key.update(repr((compiler, sys.executable, sys.version, sys.platform, os.uname().machine)).encode())
         key.update(repr(sorted((k, v) for k, v in os.environ.items() if k.startswith("PCC_"))).encode())
-        for path in (Path(muse_metal.__file__), Path(__file__).with_name("muse_device.py")):
+        if model == "muse":
+            key.update(Path(muse_metal.__file__).read_bytes())
+        for path in (Path(__file__).with_name(f"{model}_device.py"), Path(metal_driver.__file__)):
             key.update(path.read_bytes())
         native = compiler != "pcc0"
         command = shutil.which(compiler) if native else None
@@ -56,8 +58,8 @@ def _wheel_key(compiler):
         return None
 
 
-def _cache_file(compiler):
-    key = _wheel_key(compiler)
+def _cache_file(compiler, model="muse"):
+    key = _wheel_key(compiler, model)
     if not key:
         return None
     folder = Path.home() / "Library" / "Caches" / "pcc-llm"
@@ -68,7 +70,7 @@ def _cache_file(compiler):
             return None
     except OSError:
         return None
-    return folder / f"muse-{key}.image"
+    return folder / f"{model}-{key}.image"
 
 
 def _restore(path, runner):
@@ -105,17 +107,29 @@ def _publish(path, runner):
 
 
 @contextmanager
-def muse_runner(compiler=DEFAULT_COMPILER, *, cache=True):
+def _runner(model, compiler, cache):
     """Yield a temporary executable and preparation stats for one session."""
     start = time.perf_counter_ns()
     with tempfile.TemporaryDirectory() as directory:
-        runner = Path(directory) / "muse-runner"
-        path = _cache_file(compiler) if cache else None
+        runner = Path(directory) / f"{model}-runner"
+        path = _cache_file(compiler, model) if cache else None
         if path and _restore(path, runner):
             status = "hit"
         else:
-            runner = muse_metal.build_muse_runner(directory, compiler=compiler_command(compiler))
+            command = compiler_command(compiler)
+            if model == "muse":
+                runner = muse_metal.build_muse_runner(directory, compiler=command)
+            else:
+                runner = metal_driver.build_driver(directory, model, command)
             status = "bypass"
-            if path and _wheel_key(compiler) == path.stem.removeprefix("muse-") and _publish(path, runner):
+            if path and _wheel_key(compiler, model) == path.stem.removeprefix(f"{model}-") and _publish(path, runner):
                 status = "miss"
         yield runner, {"compiler": compiler, "cache": status, "prepare_ms": (time.perf_counter_ns()-start)/1e6}
+
+
+def muse_runner(compiler=DEFAULT_COMPILER, *, cache=True):
+    return _runner("muse", compiler, cache)
+
+
+def flash_runner(*, cache=True):
+    return _runner("flash", "pcc1", cache)
