@@ -2,7 +2,7 @@
 
 Each section records a separate experiment on an M2 Max. Compiler versions,
 context lengths, batch sizes and power conditions vary. Compare results
-within each experiment. See the [current comparison](../README.md#muse-metal-results)
+within each experiment. See the [current comparison](muse-validation.md#muse-metal-results)
 for the latest execution settings and memory definitions.
 
 ## Sustained inference at 55cd43f

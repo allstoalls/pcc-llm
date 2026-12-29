@@ -1,0 +1,108 @@
+# Muse Glimmer 1.5 30B
+
+Run the commands in this guide from the pcc-llm repository root.
+For repeated requests, [reuse a driver](#reuse-a-muse-driver-from-python)
+and keep the session open. For one request, use the [chat example](#send-a-prompt).
+
+## Checkpoint
+
+The explicit download command below fetches the complete 52-layer text
+checkpoint used for the local checks, including the tokenizer and template.
+It does not fetch a vision adapter or speculative drafter. The 11,805,729,024
+byte file comes from [ISTA-DASLab revision 910b6e20](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF/tree/910b6e20c9764098ef08b708df2e2be98a3c8394).
+The downloader resumes verified ranges and checks the full SHA-256 before
+publishing a local file. It refuses to replace a mismatched existing file.
+
+```sh
+python -m scripts.muse_model
+python -m scripts.muse_model --verify-only
+model="$HOME/Models/Muse-Glimmer-1.5-30B/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf"
+```
+
+The pinned SHA-256 is `fe871ecf9420538c62023caaa024f77c023e8df0509a75ae6e57b7282d2281d0`.
+For another local Muse GGUF, chat requires the embedded Llama 4 byte
+vocabulary, merges and [Meta's 1.5 chat template](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa/chat_template.jinja).
+
+## Build the driver
+
+The generation commands use PCC to build a native driver. The following
+setup checks out the revision used for the [published measurements](muse-validation.md#muse-metal-results).
+If you already have a compatible PCC tree, use its path instead.
+
+```sh
+git clone https://github.com/allstoalls/pcc.git ../pcc
+git -C ../pcc switch --detach c8bfcece5601b0d908747e6e6917b439f39ce545
+export PYTHONPATH="$(cd ../pcc && pwd)"
+```
+
+Each invocation of the command-line example builds its own driver.
+You can also [save a driver](#reuse-a-muse-driver-from-python) for use from Python.
+
+## Send a prompt
+
+```sh
+python -m examples.packed_model "$model" --prompt "What is the capital of Japan?" --count 256 --stats
+python -m scripts.check_muse_answers "$model"
+```
+
+```sh
+python -m examples.packed_model "$model" --prompt "Explain a circular buffer" --encode-only
+python -m examples.packed_model "$model" --prompt "Explain a circular buffer" --count 512
+echo '{"messages":[{"role":"system","content":"Be concise."},{"role":"user","content":"Hello"}],"reasoning_effort":"low"}' | python -m examples.packed_model "$model" --chat --count 256
+python -m examples.packed_model "$model" --tokens 200000 42 --count 1
+```
+
+`--encode-only` works without Metal. The chat JSON accepts `messages`,
+`tools`, `reasoning_effort`, `current_date`, `cutoff_date`,
+`deferred_render_mode` and `response_format`. The date defaults to the local
+date. Set it explicitly to reproduce a prompt. The effort options are
+`low`, `medium`, `high` and the template default `xhigh`. Tool descriptions,
+namespace deferral, calls, results and JSON schema instructions are rendered
+into the prompt. The command never executes a tool. Schema guidance here
+does not constrain individual token choices. Media inputs are refused.
+
+The response separates user-visible text, commentary and completed tool
+calls. A budget that expires before the public answer can return empty
+content with `finish_reason` set to `length`. Increase `--count` in that case.
+Chat defaults to 256 new tokens. The raw token mode defaults to one.
+Decoding is greedy. EOM separates messages, while EOT and EOS end a turn.
+
+## Reuse a Muse driver from Python
+
+Build once on the Mac with the PCC source tree on `PYTHONPATH`.
+The default host API needs no native `pcc1`. Rebuild after changing
+the driver or its protocol. The build directory contains intermediate
+sources and IR alongside the executable.
+
+```sh
+python -c 'from pcc_llm.muse_metal import build_muse_runner; print(build_muse_runner("build/muse"))'
+```
+
+The example below uses the default download path. Adjust it for a different file.
+In a Python environment with the matching `pcc_llm` package, pass the
+executable to `MetalMuse`. This step needs neither the PCC source tree
+nor a compiler on `PATH`. Only run a driver you trust. Keep the session
+open across requests to reuse a conversation prefix.
+
+```python
+from pathlib import Path
+
+from pcc_llm.muse_chat import MuseChat
+from pcc_llm.muse_metal import MetalMuse
+from pcc_llm.packs import open_pack
+
+runner = Path("build/muse/muse-runner").resolve()
+with open_pack(Path.home() / "Models/Muse-Glimmer-1.5-30B/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf") as pack:
+    chat = MuseChat(pack.metadata)
+    with MetalMuse(pack, runner, context=4096, batch_size=64, kv_dtype="f16") as model:
+        messages = [{"role": "user", "content": "What is the capital of Japan?"}]
+        reply = chat.complete(model, messages, 256, reasoning_effort="low")
+        print(reply["message"])
+```
+
+`model.generate` reuses an exact retained token prefix. Divergence starts
+at position zero so an overwritten local window is never read as history.
+Budget and token validation precede dispatch. Cancelling an in-flight device
+request closes the session. A device failure raises an error.
+
+See [Metal execution](muse-metal.md) for cache sizing and [validation](muse-validation.md) for numerical checks.
