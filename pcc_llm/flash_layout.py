@@ -225,7 +225,9 @@ class SlotCache:
     def plan(self, layer, ids, position):
         if any(not 0 <= i < 384 for i in ids):
             raise ValueError("invalid routed expert")
-        counts = Counter((layer, i) for i in ids)
+        # Large tiles repeat the same keys thousands of times. Count
+        # integers first and build one cache key per distinct expert.
+        counts = {(layer, i): count for i, count in Counter(ids).items()}
         staged = len(self._prefix)
         if staged:
             if not self._prefix.issubset(counts):
@@ -253,6 +255,9 @@ class SlotCache:
         if len(self.heap) > 2*self.capacity:
             self.heap = [e for e in self.heap if e[2] in self.live and e[0] == self.scores[e[2]]]
             heapq.heapify(self.heap)
+        if n > 64:
+            slots = {key[1]: self.live[key] for key in counts}
+            return list(map(slots.__getitem__, ids)), reads
         return [self.live[layer, i] for i in ids], reads
 
 
@@ -261,6 +266,15 @@ def decode_reads(loads):
     stride = 2 << 20
     return [(offset+i, target, dest+i, min(size-i, stride))
             for offset, target, dest, size in loads for i in range(0, size, stride)]
+
+
+def wide_jobs(slots, order):
+    """Pack one slot and route into each GPU job, preserving strip padding.
+
+    A 48 GiB cache holds fewer than 5,200 slots. A 4,096-token tile
+    contains at most 24,576 routes. The unused slot 0xffff marks padding.
+    """
+    return [(slots[i] << 16) | i if i >= 0 else 0xffff0000 for i in order]
 
 
 def route_waves(slots, loads, width=1):

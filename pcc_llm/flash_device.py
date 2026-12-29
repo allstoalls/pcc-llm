@@ -127,11 +127,21 @@ def flash_launch(ctx, state, ops, count: i64, reads: i64) -> i64:
         key: i64 = load_i64(op, 0)
         width: i64 = load_i64(op, 32)
         if key < 0 or key >= load_i64(load_ptr(state, 48), 48) or width < 32 or width > 1024:
+            _send_void(ctx, encoder, cstr("endEncoding"))
             return 22
-        # Region zero is reserved for kernels with no model weights.
-        region: i64 = load_i64(op, 120)
-        if region < 0 or region > load_i64(load_ptr(state, 48), 56):
+        # Two 16-bit mapping IDs share the last command field.
+        # Most kernels only bind buffer 0. Zero means no new binding.
+        regions: i64 = load_i64(op, 120)
+        region: i64 = regions & 65535
+        second: i64 = regions >> 16
+        limit: i64 = load_i64(load_ptr(state, 48), 56)
+        if regions < 0 or region > limit or second > limit:
+            _send_void(ctx, encoder, cstr("endEncoding"))
             return 24
+        if second != 0:
+            extra = ptr_add(state, 584 + (second - 1) * 32)
+            flash_join(extra)
+            _send_bind(ctx, encoder, cstr("setBuffer:offset:atIndex:"), load_ptr(extra, 16), 0, 4)
         if region != 0 and region != bound:
             record = ptr_add(state, 584 + (region - 1) * 32)
             flash_join(record)

@@ -117,9 +117,50 @@ remains pageable. Six experts per layer use mixed
 TQ2/IQ2_XXS gate and up projections and TQ2_5/Q2_K down projections.
 Each slot occupies 9,953,280 bytes. A large tile groups up to 16 routes
 to the same expert for gate and up and eight routes for paired down rows.
-After shared expert evaluation, the gate and up buffers hold the high
-words of the BF16-rounded input. The kernels expand these values back
-to float32 and retain the original accumulation and routing order.
+The default path rounds FFN inputs to BF16 and stores their high words
+in the shared gate and up workspace after the shared down projection.
+
+### CPU and Metal cooperation
+
+| Stage | CPU and SSD | Metal |
+| --- | --- | --- |
+| Embedding | Prepare the first Engram addresses while the worker processes the embedding command. | Expand the selected input embeddings. |
+| Layers 1 through 12 | Hash and sort the next batch of Engram rows while the current command is in flight. | Finish routing the current batch. |
+| Split prefill | Read only experts selected by the prefix. | Compute attention and routing for the remaining positions. |
+| Expert evaluation | Fill missing slots while the ready slots are in use. | Compute shared and routed projections and reduce in the original route order. |
+
+The host prepares addresses without writing into buffers that Metal can
+still read. A separate read phase fills those buffers after the previous
+consumer finishes. A failed host plan drains the submitted command before
+releasing its resources. The overlap windows depend on the route and tile
+size. Short requests keep demand reads.
+
+### Experimental fused FFN
+
+Set `fused_ffn=True` on `FlashEngine` or `FlashSession` to try the fused
+feed-forward path. The default remains separate projections. Fusion
+reduced dispatches and scratch space but did not improve full-model
+throughput on the test machine.
+
+For tiles of at least 2,048 tokens, FFN normalization writes BF16 high
+words into retired query rows while keeping the float32 result for
+routing. Even during split prefill the packed prefix ends before the
+first unprocessed query. The shared expert and wide routed kernels
+expand these high words to float32 without a second rounding step.
+
+In this mode the CPU sends one 32-bit word per padded route. The upper
+16 bits identify the resident expert slot, and the lower 16 bits identify
+the route in the original top-six order. The unused slot 65,535 marks
+padding. This removes a second slot lookup in both routed kernels.
+
+The shared expert uses two mapped Q8 matrices, which can lie on opposite
+sides of a large expert bank. On long tiles one dispatch binds both mappings,
+reuses each input for the gate and up projections, rounds each reduction
+to BF16 and applies SwiGLU. The down projection consumes this result
+before the routed experts reuse its space. Short requests and decode keep
+the separate gate and up projections with their original store boundaries.
+At the default 4,096-token batch size, reusing these buffers saves 18 MiB
+of reserved arena space.
 
 ### SSD scheduling
 
@@ -170,7 +211,9 @@ activation storage, including in-place attention output per head.
 At eight or more positions, four heads share each KV row. A single
 decode step keeps separate groups per head for greater parallelism.
 
-Implementation references include [ds4's trellis codebooks](https://github.com/antirez/ds4/blob/f2593ef876c0bdbd4456b4fcf98004f261edec6b/metal/trellis.h),
+Implementation references include [Apple's CPU and GPU synchronization example](https://developer.apple.com/documentation/metal/synchronizing-cpu-and-gpu-work),
+[Strata's grouped expert kernels](https://github.com/niko1221/strata/blob/233fe3b3d56092434d36943ce7128b102cda3534/engine/metal/kernels/moe_mm.metal),
+[ds4's trellis codebooks](https://github.com/antirez/ds4/blob/f2593ef876c0bdbd4456b4fcf98004f261edec6b/metal/trellis.h),
 [ds4's Metal streaming implementation](https://github.com/antirez/ds4/blob/f2593ef876c0bdbd4456b4fcf98004f261edec6b/ds4_metal.m),
 [Strata's prefetch scheduler](https://github.com/niko1221/strata/blob/233fe3b3d56092434d36943ce7128b102cda3534/engine/src/core/expert_source.cpp)
 and the [DeepSeek model definition](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/8108c1f477ea07125394e8be834696f6f9b13cfe/inference/model.py).
@@ -194,6 +237,11 @@ results="$(mktemp -d)"
 python -m scripts.measure_flash "$model" "$text" \
   --prefill 4096 --steps 100 --context 4608 --reference "$results/frontier_004096.logits.json"
 ```
+
+Run the Python command again with `--fused-ffn` to compare the experimental
+path on the same checkpoint and sequence. The JSON field `fused_ffn`
+reports the requested mode. Tiles below 2,048 tokens use separate projections
+in both modes.
 
 The benchmark consumes the first 4,096 raw IDs and feeds the next 100 IDs one
 at a time. It times forward passes, including routing and SSD waits, separately
@@ -222,32 +270,36 @@ counts those verified against the full tile. Both are included in
 Apple M2 Max, 96 GiB, macOS 27.2.1 arm64, installed `python-cc` 0.1.8
 candidate wheel and its `pcc1`. Each engine consumed the same 4,096 input
 tokens and 100 forced continuation tokens with 4,608 positions allocated,
-a 20 GiB expert budget and a fresh process per run. The first pass ran
-the new version, the previous version and ds4. The second reversed that
-order. Background CPU load varied and file caches were not flushed.
-Rates use total tokens divided by total phase time. The memory columns
-show the larger of the two macOS `/usr/bin/time -l` readings for the
-native process, excluding the Python host and compiler. File-backed
-pages contribute differently to footprint and RSS.
+a 20 GiB expert budget and a fresh process per run. The table aggregates
+three measurements per engine. Rates use total tokens divided by total
+phase time. Memory is the maximum of the three macOS `/usr/bin/time -l`
+readings for the native process, excluding the Python host and compiler.
 
-| Engine | Prefill tokens/s | Decode tokens/s | Peak footprint | Maximum RSS | Both runs, prefill / decode |
+| Engine | Prefill tokens/s | Decode tokens/s | Peak footprint | Maximum RSS | Individual runs, prefill / decode |
 | --- | ---: | ---: | ---: | ---: | --- |
-| pcc-llm b3905fb | 29.72 | 4.45 | 21.52 GiB | 28.22 GiB | 30.29 / 4.30 and 29.17 / 4.60 |
-| pcc-llm prefix routing | 29.62 | 4.43 | 21.52 GiB | 28.22 GiB | 29.89 / 4.64 and 29.36 / 4.25 |
-| ds4 f2593ef | 52.41 | 3.30 | 22.09 GiB | 29.96 GiB | 50.92 / 3.14 and 54.00 / 3.48 |
+| pcc-llm 640a44b | 27.72 | 3.12 | 21.52 GiB | 28.22 GiB | 25.05 / 3.40, 26.36 / 2.34, 32.93 / 4.15 |
+| pcc-llm fused FFN | 27.01 | 2.02 | 21.50 GiB | 28.22 GiB | 25.57 / 1.54, 26.72 / 2.14, 28.97 / 2.72 |
+| ds4 f2593ef | 52.71 | 3.07 | 22.09 GiB | 29.90 GiB | 52.33 / 2.71, 48.92 / 3.28, 57.60 / 3.30 |
 
-Prefill and decode both changed by less than 0.4% from b3905fb. The
-two runs do not establish a speedup. Combined phase time averaged
-160.83 seconds versus 160.32 previously. Decode ran 34.3% faster than
-ds4 and prefill ran 43.5% slower.
+Background load varied, and file caches were not flushed. A failed
+decode experiment interrupted the first comparison. The last trial ran
+ds4, 640a44b and the corrected candidate consecutively. The candidate
+was slower in both phases in that trial too. The measurements do not
+isolate the cause of the decode slowdown. The final choice of default
+was made after these runs. Offline replay verified that the default and
+opt-in modes emit the corresponding tested shaders and command bytes.
 
-The number of host-to-device command round trips during prefill fell
-from 202 to 82, excluding driver initialization. Of the 12,052 experts
-read in prefill, 3,192 were read during the remaining queries. All 3,192
-were used. Both pcc-llm versions requested 111.72 GiB of expert data for
-prefill and loaded 3,178 experts in decode. The early reads moved work
-off the wait for the complete route but left the projection arithmetic
-and total transfer size largely unchanged.
+With fusion, Metal dispatches during prefill fell from 1,881 to 1,761 and route
+uploads fell from 8,313,216 to 4,381,056 bytes. Both versions made
+82 command round trips, excluding initialization. All 3,192 experts
+loaded from prefix routes were used. Each version requested 12,052
+expert slots (111.72 GiB) for prefill and 3,178 slots for decode.
+The smaller uploads carry route metadata. SSD request sizes stayed the same.
+
+A trial also fused single-token gate and up projections. Its prompt
+frontier matched, but the highest-ranked token changed at two of the
+100 forced continuation positions. The shipped implementation keeps
+these projections separate during decode.
 
 The pcc-llm versions produced identical float32 logit digests over
 129,280 entries at all 101 positions. At the prompt frontier both
@@ -264,5 +316,5 @@ the independent run, the model included the calculation despite a
 digits-only instruction. These checks cover specific prompts and do
 not establish general answer quality.
 
-See [the earlier single-session measurements](https://github.com/allstoalls/pcc-llm/blob/b3905fb802f1d519b3ddc13c2e1f352d4845af6c/docs/flash.md#local-measurements)
+See [the earlier single-session measurements](https://github.com/allstoalls/pcc-llm/blob/640a44ba76b68628c150d9739776150778a95935/docs/flash.md#local-measurements)
 for results under different background load.

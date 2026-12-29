@@ -75,6 +75,8 @@ def main():
     parser.add_argument("--context", type=int, default=4608)
     parser.add_argument("--cache-gib", type=int, default=20)
     parser.add_argument("--batch-size", type=int)
+    parser.add_argument("--fused-ffn", action="store_true",
+                        help="measure experimental fused Q8 and compact routes on long tiles")
     parser.add_argument("--trace", type=Path, help="save a top ID and full logit digest per position")
     parser.add_argument("--reference", type=Path, help="ds4-bench frontier logits JSON")
     args = parser.parse_args()
@@ -85,14 +87,15 @@ def main():
         with (
             flash_runner() as (runner, driver),
             FlashSession(pack, context=args.context, batch=batch,
-                         cache_gib=args.cache_gib, runner=runner) as session,
+                         cache_gib=args.cache_gib, runner=runner, fused_ffn=args.fused_ffn) as session,
         ):
             trace = [] if args.trace else None
             data = measure(session, ids, args.prefill, args.steps, reference, trace=trace)
             if trace is not None:
                 args.trace.write_text(json.dumps({"prefill": args.prefill, "steps": args.steps,
                                                  "positions": trace}, indent=2) + "\n")
-            data.update(driver=driver, cache_gib=args.cache_gib, context=args.context)
+            data.update(driver=driver, cache_gib=args.cache_gib, context=args.context,
+                        fused_ffn=args.fused_ffn)
             print(json.dumps(data, indent=2))
 
 

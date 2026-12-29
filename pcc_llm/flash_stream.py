@@ -15,6 +15,7 @@ class FlashDevice:
         import fcntl
 
         self.timeout = timeout
+        self.region_count = len(regions)
         self.keys = {name: i for i, name in enumerate(names)}
         self.ops = bytearray()
         self.expert_bytes = self.overlapped_bytes = 0
@@ -86,15 +87,27 @@ class FlashDevice:
     def add(self, name, grid, threads, *params):
         values = list(params)
         region = 0
-        for i, value in enumerate(params):
+        second = 0
+        # Shared gate and up can be separated by a multi-GiB expert bank.
+        # Buffer 4 holds up, even if both references share one mapping.
+        if name == "q8_swiglu":
+            gate, up = params[:2]
+            if not isinstance(gate, DenseRef) or not isinstance(up, DenseRef):
+                raise ValueError("missing Flash gate or up mapping")
+            if not 1 <= up.region <= self.region_count:
+                raise ValueError("invalid Flash projection region")
+            second, values[1] = up
+        for i, value in enumerate(values):
             if isinstance(value, DenseRef):
+                if not 1 <= value.region <= self.region_count:
+                    raise ValueError("unmapped Flash weight")
                 if region and region != value.region:
                     raise ValueError(f"split Flash weight pair for {name}")
                 region, values[i] = value
         self.ops.extend(struct.pack("<5q20Iq", self.keys[name], *grid, threads,
-                                    *values, *([0] * (20 - len(values))), region))
+                                    *values, *([0] * (20 - len(values))), region | (second << 16)))
 
-    def run(self, reads=(), upload=b"", at=0, out=0, count=0, early=0):
+    def run(self, reads=(), upload=b"", at=0, out=0, count=0, early=0, *, prepare=None):
         # File and buffer ranges are in bytes. Arena offsets are in words.
         if len(reads) > 100000 or len(self.ops) > 512 * 128:
             raise ValueError("oversized Flash command")
@@ -109,7 +122,13 @@ class FlashDevice:
         data.extend(upload)
         self.ops.clear()
         self._write(data)
-        result = self._read(count * 4)
+        # Only CPU planning is allowed here. Always drain the submitted
+        # command before releasing the scratch buffers, including on error.
+        try:
+            if prepare is not None:
+                prepare()
+        finally:
+            result = self._read(count * 4)
         # Count completed commands only. An independent prefix permits
         # overlap but does not imply that all I/O latency was hidden.
         self.expert_bytes += expert_bytes

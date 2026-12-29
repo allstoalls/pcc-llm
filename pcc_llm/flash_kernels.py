@@ -4,16 +4,16 @@ from .iq_tables import GRIDS
 from .trellis import TQ2, TQ25
 
 
-def source():
+def source(*, fused_ffn=False):
     def table(name, values):
         return "constant float " + name + "[] = {" + ",".join(f"{x}f" for x in values) + "};\n"
 
     return (table("up_grid", TQ2) + table("down_grid", TQ25)
             + "constant unsigned char iq[] = {" + ",".join(map(str, GRIDS["IQ2_XXS"])) + "};\n"
-            + KERNELS)
+            + (FUSED_KERNELS if fused_ffn else KERNELS))
 
 
-KERNELS = r"""
+_COMMON = r"""
 #include <metal_stdlib>
 using namespace metal;
 #define ARGS device const uchar *D [[buffer(0)]], device const uchar *E [[buffer(1)]], \
@@ -138,7 +138,9 @@ inline void expert_rows(device const uchar *E, device float *a, constant uint *p
         }
     }
 }
-// Normalization has already rounded every component to BF16. Retain
+"""
+
+_SEPARATE = r"""// Normalization has already rounded every component to BF16. Retain
 // the high words in the retired shared gate/up workspace. This is a
 // storage change only. Per-lane products still accumulate in float.
 kernel void pack_input(ARGS) {
@@ -202,13 +204,74 @@ kernel void wide_down(ARGS) {
         }
     }
 }
-kernel void routed_up(ARGS) { expert_rows<1>(E,a,p,g,sg,lane,false); }
+"""
+
+_PACKED = r"""// One word per wide job. The high half is the resident weight slot,
+// the low half the route in original top-six order. Padding has no slot.
+kernel void wide_up(ARGS) {
+    uint row=4*g.x+sg;
+    auto jobs=reinterpret_cast<device const uint *>(a+p[0])+16*g.y;
+    auto w=E+ulong(jobs[0]>>16)*9953280ul+row*1320;
+    auto src=reinterpret_cast<device const ushort4 *>(a+p[1]);
+    uint offsets[16];
+    #pragma unroll
+    for(uint t=0;t<16;t++) offsets[t]=((jobs[t]&65535u)/6)*1280+2*lane;
+    float2 pair[16]={};
+    for(uint i=0;i<20;i++) {
+        Eight l=up_block(w+66*i,lane),r=up_block(w+3041280+66*i,lane);
+        #pragma unroll
+        for(uint t=0;t<16;t++) {
+            uint at=offsets[t]+64*i;
+            float4 x=as_type<float4>(uint4(src[at])<<16);
+            float4 y=as_type<float4>(uint4(src[at+1])<<16);
+            pair[t]+=float2(product(l,x,y),product(r,x,y));
+        }
+    }
+    #pragma unroll
+    for(uint t=0;t<16;t++) {
+        float2 both=simd_sum(pair[t]);
+        if(!lane && jobs[t]!=0xffff0000u) {
+            uint slot=(jobs[t]&65535u);
+            a[p[2]+slot*2304+row]=swiglu(both.x,both.y)*a[p[3]+slot];
+        }
+    }
+}
+// The second half of a padded input strip may have no destinations.
+kernel void wide_down(ARGS) {
+    uint row=8*g.x+2*sg;
+    auto jobs=reinterpret_cast<device const uint *>(a+p[0])+8*g.y;
+    if(jobs[0]==0xffff0000u) return;
+    auto w=E+ulong(jobs[0]>>16)*9953280ul+6082560+row*756;
+    auto src=reinterpret_cast<device const float4 *>(a+p[1]);
+    uint offsets[8];
+    #pragma unroll
+    for(uint t=0;t<8;t++) offsets[t]=(jobs[t]&65535u)*576+2*lane;
+    float2 sums[8]={0};
+    for (uint i=0;i<9;i++) {
+        Eight l=down_block(w+84*i,lane), r=down_block(w+756+84*i,lane);
+        #pragma unroll
+        for(uint t=0;t<8;t++) {
+            if(jobs[t]==0xffff0000u) continue;
+            float4 x=src[offsets[t]+64*i], y=src[offsets[t]+64*i+1];
+            sums[t]+=float2(product(l,x,y),product(r,x,y));
+        }
+    }
+    #pragma unroll
+    for(uint t=0;t<8;t++) {
+        float2 v=simd_sum(sums[t]);
+        if(!lane && jobs[t]!=0xffff0000u) {
+            auto out=a+p[2]+(jobs[t]&65535u)*5120+row;
+            out[0]=v.x; out[1]=v.y;
+        }
+    }
+}
+"""
+
+_Q8 = r"""kernel void routed_up(ARGS) { expert_rows<1>(E,a,p,g,sg,lane,false); }
 kernel void routed_down(ARGS) { expert_rows<1>(E,a,p,g,sg,lane,true); }
 kernel void tile_up(ARGS) { expert_rows<4>(E,a,p,g,sg,lane,false); }
 kernel void tile_down(ARGS) { expert_rows<4>(E,a,p,g,sg,lane,true); }
-"""
 
-KERNELS += r"""
 inline device const float *weights(device const uchar *D, uint at) {
     return reinterpret_cast<device const float *>(D)+at;
 }
@@ -292,7 +355,52 @@ kernel void q8_tile(ARGS) {
         }
     }
 }
-template <uint N>
+"""
+
+_SWIGLU = r"""
+// The shared expert uses separate mappings for gate and up. A SIMD group
+// processes two row pairs and four tokens, loading each activation once.
+// Preserve q8_tile's lane assignment, F32 reductions and BF16 boundaries.
+kernel void q8_swiglu(ARGS, device const uchar *U [[buffer(4)]]) {
+    constexpr uint N=4, R=2;
+    uint row=(4*g.x+sg)*R, n=p[4], m=p[5], blocks=n/32;
+    auto gate=D+4ul*p[0]+ulong(row)*blocks*34;
+    auto up=U+4ul*p[1]+ulong(row)*blocks*34;
+    auto x=reinterpret_cast<device const ushort4 *>(a+p[2]);
+    float2 sums[N*R]={};
+    for(uint j=lane/8;j<blocks;j+=4) {
+        float4 left[R], right[R];
+        #pragma unroll
+        for(uint k=0;k<R;k++) {
+            uint offset=(k*blocks+j)*34;
+            auto l=gate+offset;
+            auto r=up+offset;
+            left[k]=float4(reinterpret_cast<device const packed_char4 *>(l+2)[lane%8])*half_at(l);
+            right[k]=float4(reinterpret_cast<device const packed_char4 *>(r+2)[lane%8])*half_at(r);
+        }
+        #pragma unroll
+        for(uint t=0;t<N;t++) {
+            uint token=g.y*N+t;
+            if(token>=p[6]) continue;
+            float4 v=as_type<float4>(uint4(x[token*(n/4)+j*8+lane%8])<<16);
+            #pragma unroll
+            for(uint k=0;k<R;k++)
+                sums[t*R+k]+=float2(dot(left[k],v),dot(right[k],v));
+        }
+    }
+    #pragma unroll
+    for(uint t=0;t<N;t++) {
+        #pragma unroll
+        for(uint k=0;k<R;k++) {
+            float2 v=simd_sum(sums[t*R+k]);
+            if(!lane && g.y*N+t<p[6])
+                a[p[3]+(g.y*N+t)*m+row+k]=bf(swiglu(bf(v.x),bf(v.y)));
+        }
+    }
+}
+"""
+
+_DENSE = r"""template <uint N>
 inline void dense_rows(device const uchar *D, device float *a, constant uint *p,
                        uint3 g, uint sg, uint lane) {
     uint r=4*g.x+sg, n=p[3];
@@ -346,7 +454,9 @@ kernel void inject(ARGS) {
     for(uint i=lane;i<5120;i+=32) h[i]=bf(h[i]+gate*bf(v[i]));
 }
 
-kernel void norm(ARGS) {
+"""
+
+_NORM = r"""kernel void norm(ARGS) {
     uint n=p[3];
     auto x=a+p[0]+g.y*n;
     auto y=a+p[1]+g.y*n;
@@ -361,7 +471,30 @@ kernel void norm(ARGS) {
     for(uint i=tid;i<n;i+=256) y[i]=bf((x[i]*scale)*w[i]);
 }
 
-// HC maps four residual streams to the next 4 pre, 4 post and 4x4
+"""
+
+_NORM_PACKED = r"""kernel void norm(ARGS) {
+    uint n=p[3];
+    auto x=a+p[0]+g.y*n;
+    auto y=a+p[1]+g.y*n;
+    auto w=weights(D,p[2]);
+    float sum=0;
+    for(uint i=tid;i<n;i+=256) sum+=x[i]*x[i];
+    threadgroup float part[8];
+    sum=simd_sum(sum);
+    if(!lane) part[sg]=sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float scale=rsqrt(simd_sum(lane<8 ? part[lane] : 0.f)/float(n)+1e-20f);
+    for(uint i=tid;i<n;i+=256) {
+        float value=bf((x[i]*scale)*w[i]);
+        y[i]=value;
+        if(p[4]) reinterpret_cast<device ushort *>(a+p[4])[g.y*n+i]=ushort(as_type<uint>(value)>>16);
+    }
+}
+
+"""
+
+_TAIL = r"""// HC maps four residual streams to the next 4 pre, 4 post and 4x4
 // combination coefficients. The current collapse uses the preceding pre.
 kernel void mixes(ARGS) {
     auto r=a+p[0]+g.y*20480;
@@ -445,9 +578,7 @@ kernel void shared_gate(ARGS) {
     uint j=g.y*2304+g.x*256+tid;
     a[p[0]+j]=bf(swiglu(a[p[0]+j],a[p[1]+j]));
 }
-"""
 
-KERNELS += r"""
 inline float e4(float x) {
     float step=exp2(max(-9.f,floor(log2(max(x,1e-20f)))-3.f));
     return min(448.f,rint(x/step)*step);
@@ -664,3 +795,8 @@ kernel void attention_tile(ARGS) {
     attend<4>(D,a,p,g,tid,sg,lane,rows,scores,peaks,sums);
 }
 """
+
+# Keep separate compiled sources so the default graph pays no branch or
+# register cost for the experimental packed route format.
+KERNELS = _COMMON + _SEPARATE + _Q8 + _DENSE + _NORM + _TAIL
+FUSED_KERNELS = _COMMON + _PACKED + _Q8 + _SWIGLU + _DENSE + _NORM_PACKED + _TAIL

@@ -12,7 +12,7 @@ from itertools import islice
 from . import flash_kernels
 from .flash_layout import (
     ENGRAM, EXPERT_BYTES, INDEX_SOURCES, KV_SOURCES, LAYERS, RATIOS, VOCAB, FlashLayout, SlotCache,
-    decode_reads, route_waves,
+    decode_reads, route_waves, wide_jobs,
 )
 from .flash_stream import FlashDevice
 
@@ -41,7 +41,7 @@ class SequenceBuffers:
 class Arena:
     """All offsets are float indices. Keep the oldest tile query's full window."""
 
-    def __init__(self, batch, context, max_sessions=1):
+    def __init__(self, batch, context, max_sessions=1, *, fused_ffn=False):
         self.size = 0
         self.ring = 127 + batch
 
@@ -73,12 +73,22 @@ class Arena:
         reserve(qr=1280, query=32768, kv=512, tmp=512, pooled=512,
                 index_k=128, index_q=4096, index_w=32, scores=context)
         self.heads = self.query  # one threadgroup consumes a complete head
+        # FFN norm overwrites only retired query rows. The packed prefix
+        # ends below the first tail query and above the router logits.
+        self.fused_ffn = fused_ffn
         peak = max(peak, self.size)
         self.size = self.kv  # KV and index projections are finished
         reserve(groups=8192)
         peak = max(peak, self.size)
         self.size = scratch
-        reserve(routing=384, gate=2304, up=2304, mid=6*2304, down=6*5120)
+        reserve(routing=384)
+        if fused_ffn:
+            self.packed = self.query
+            self.size = self.packed+batch*2560
+        else:
+            reserve(gate=2304, up=2304)
+            self.packed = self.gate
+        reserve(mid=6*2304, down=6*5120)
         self.size = max(peak, self.size)
 
 
@@ -95,7 +105,8 @@ class SessionStats:
 class FlashEngine:
     """Own one shared Metal worker. The caller keeps the GGUF open."""
 
-    def __init__(self, pack, *, context=4608, batch=4096, cache_gib=20, max_sessions=1, runner=None):
+    def __init__(self, pack, *, context=4608, batch=4096, cache_gib=20, max_sessions=1,
+                 runner=None, fused_ffn=False):
         if type(max_sessions) is not int or max_sessions < 1:
             raise ValueError("invalid Flash session capacity")
         if not (1 <= context <= 4608 and 1 <= batch <= 4096 and 1 <= cache_gib <= 48):
@@ -106,11 +117,12 @@ class FlashEngine:
         self._clock = 0
         self.layout = FlashLayout(pack)
         self.cache = SlotCache(pack, cache_gib << 30, self.batch)
-        self.a = Arena(self.batch, context, max_sessions)
+        self.a = Arena(self.batch, context, max_sessions, fused_ffn=fused_ffn)
         self._free = list(reversed(self.a.states))
         sizes = 4096, self.cache.capacity * EXPERT_BYTES, self.a.size * 4
-        names = re.findall(r"kernel void (\w+)\(", flash_kernels.KERNELS)
-        self.device = FlashDevice(pack.sources[0], sizes, flash_kernels.source(), names,
+        shader = flash_kernels.source(fused_ffn=fused_ffn)
+        names = re.findall(r"kernel void (\w+)\(", shader)
+        self.device = FlashDevice(pack.sources[0], sizes, shader, names,
                                   regions=self.layout.regions, runner=runner)
         self.closed = False
         try:
@@ -173,15 +185,29 @@ class FlashEngine:
         n, pos = len(ids), len(session.tokens)
         end = pos+n
         wide = n >= 2048
+        fused = wide and a.fused_ffn
         split = 128 if wide and n % 8 == 0 else 0
         parts = ((0, split), (split, n-split)) if split else ((0, n),)
         # Intermediate tiles can reuse filesystem pages across layers
         # and batches. Direct reads keep long and sparse requests bounded.
         dev.set_direct(wide or n <= 64)
         op("embed", (20, n, 1), 256, a.tokens, a.h, a.ffn)
-        # Only the requested 10 KiB rows of the 1.23 GiB table are needed.
-        dev.run(sorted((self.layout.embedding+t*10240, 2, a.tokens*4+i*10240, 10240)
-                       for i, t in enumerate(ids)))
+        # Hash and sort Engram addresses on the host while the device
+        # processes the preceding command. Reads still wait for the old
+        # user of the row buffer, and the plan never outlives this tile.
+        ready_rows = []
+        if wide:
+            rows = self.layout.engram_reads(14, session.tokens, ids, a.rows*4)
+
+            def plan_first():
+                ready_rows.extend(sorted(self.layout.engram_reads(1, session.tokens, ids, a.rows*4)))
+
+            def plan_next():
+                ready_rows.extend(sorted(islice(rows, 2*n)))
+
+        embeddings = sorted((self.layout.embedding+t*10240, 2, a.tokens*4+i*10240, 10240)
+                            for i, t in enumerate(ids))
+        dev.run(embeddings, prepare=plan_first if wide else None)
 
         def w(name):
             return weights[prefix + name + ".weight"]
@@ -200,8 +226,8 @@ class FlashEngine:
             op(kernel, (rows//lanes, (count+chunk-1)//chunk, 1), 128,
                w(name), x, y, cols, rows, count, chunk, groups, rounded)
 
-        def norm(name, x, cols, count=n):
-            op("norm", (1, count, 1), 256, x, x, w(name), cols)
+        def norm(name, x, cols, count=n, packed=0):
+            op("norm", (1, count, 1), 256, x, x, w(name), cols, packed)
 
         def collapse(mix, first=0, count=n):
             op("collapse", (20, count, 1), 256, a.h+20480*first, mix+24*first, a.x+5120*first)
@@ -211,7 +237,8 @@ class FlashEngine:
             dense("hc_"+name+"_fn", h, dst, 20480, 24, count)
             op("mixes", (1, count, 1), 32, h, dst, w("hc_"+name+"_scale"), w("hc_"+name+"_base"))
             collapse(previous, first, count)
-            norm(name+"_norm", a.x+5120*first, 5120, count)
+            packed = a.packed+2560*first if fused and name == "ffn" else 0
+            norm(name+"_norm", a.x+5120*first, 5120, count, packed)
 
         def rotate(x, y, heads, mode=0, *, dim=512, count=n, start=pos, step=1, inverse=False, ring=0):
             op("rotate", (heads, count, 1), dim, x, y, dim, heads, start, step,
@@ -221,22 +248,14 @@ class FlashEngine:
         # with the first half of i+1. Only router IDs cross the device boundary.
         pending, slot_ids, early = [], b"", 0
         owner = 0
-        next_rows = None
         for layer, ratio in enumerate(RATIOS):
             prefix = f"blk.{layer}."
-            reads = list(pending)
-            # Engram layer 1 releases the row buffer before layer 2.
-            # Spread the 24 rows per token for layer 14 across layers
-            # 2..13 instead of stalling on one large random read burst.
-            if wide:
-                if layer == 0:
-                    reads += sorted(self.layout.engram_reads(1, session.tokens, ids, a.rows*4))
-                elif 2 <= layer < 14:
-                    if layer == 2:
-                        next_rows = self.layout.engram_reads(14, session.tokens, ids, a.rows*4)
-                    reads += sorted(islice(next_rows, 2*n))
-            elif layer in ENGRAM:
-                reads = reads + sorted(self.layout.engram_reads(layer, session.tokens, ids, a.rows*4))
+            # Layer 0 loads the first table. Layers 2..13 stream the
+            # second into the same memory, after layer 1 has consumed it.
+            reads = pending + ready_rows
+            ready_rows = []
+            if not wide and layer in ENGRAM:
+                reads += sorted(self.layout.engram_reads(layer, session.tokens, ids, a.rows*4))
             if layer in ENGRAM:
                 op("engram", (24, n, 1), 256, a.rows, a.features)
                 dense("engram_kv", a.features, a.injection, 6144, 25600)
@@ -303,7 +322,9 @@ class FlashEngine:
                     early = len(dev.ops)//128
                 if start and reads:
                     dev.set_direct(False)
-                chosen = dev.run(reads, slot_ids, a.chosen, out=a.chosen, count=count*6, early=early)
+                prepare = plan_next if wide and 1 <= layer < 13 and start+count == n else None
+                chosen = dev.run(reads, slot_ids, a.chosen, out=a.chosen, count=count*6,
+                                 early=early, prepare=prepare)
                 if start and reads:
                     dev.set_direct(True)
                 experts.extend(int(x) for x in struct.unpack(f"<{count*6}f", chosen))
@@ -313,20 +334,28 @@ class FlashEngine:
             slots, loads = self.cache.plan(layer, experts, self._clock)
             if n == 1 and loads:
                 loads = decode_reads(loads)
-            q8("ffn_gate_shexp", a.x, a.gate, 5120, 2304)
-            q8("ffn_up_shexp", a.x, a.up, 5120, 2304)
-            op("shared_gate", (9, n, 1), 256, a.gate, a.up)
-            q8("ffn_down_shexp", a.gate, a.out, 2304, 5120)
-            if wide:
-                # The gate and up allocations together hold the packed
-                # input, which must survive every expert wave.
-                op("pack_input", (20, n, 1), 256, a.x, a.gate)
-                width, kernel, source = 16, "wide", a.gate
+            # The fused arena reuses the routed intermediate buffer for
+            # the shared expert. The down projection consumes it first.
+            if fused:
+                gate = a.mid
+                op("q8_swiglu", (288, (n+3)//4, 1), 128, w("ffn_gate_shexp"),
+                   w("ffn_up_shexp"), a.packed, gate, 5120, 2304, n)
             else:
-                source = a.x
-                width, kernel = (4, "tile") if n >= 32 else (1, "routed")
+                # Preserve the original decode reductions and the store
+                # boundary between the two projections and SwiGLU.
+                gate, up = (a.mid, a.mid+2304*n) if a.fused_ffn else (a.gate, a.up)
+                q8("ffn_gate_shexp", a.x, gate, 5120, 2304)
+                q8("ffn_up_shexp", a.x, up, 5120, 2304)
+                op("shared_gate", (9, n, 1), 256, gate, up)
+            q8("ffn_down_shexp", gate, a.out, 2304, 5120)
+            if wide and not fused:
+                op("pack_input", (20, n, 1), 256, a.x, a.packed)
+            width = 16 if wide else 4 if n >= 32 else 1
             order, waves = route_waves(slots, loads, width)
-            slot_ids = struct.pack(f"<{len(slots)+len(order)}f", *slots, *order)
+            if fused:
+                slot_ids = struct.pack(f"<{len(order)}I", *wide_jobs(slots, order))
+            else:
+                slot_ids = struct.pack(f"<{len(slots)+len(order)}f", *slots, *order)
             early, pending = 0, []
             for wave, (first, length, incoming) in enumerate(waves):
                 if incoming:
@@ -345,10 +374,17 @@ class FlashEngine:
                     else:
                         pending = incoming
                 if length:
-                    order_at = a.chosen+n*6+first
-                    op(kernel+"_up", (576, length//width, 1), 128, a.chosen, source, a.mid, a.gain, order_at)
-                    down_grid = (640, length//8, 1) if wide else (1280, length//width, 1)
-                    op(kernel+"_down", down_grid, 128, a.chosen, a.mid, a.down, order_at)
+                    if fused:
+                        jobs = a.chosen+first
+                        op("wide_up", (576, length//16, 1), 128, jobs, a.packed, a.mid, a.gain)
+                        op("wide_down", (640, length//8, 1), 128, jobs, a.mid, a.down)
+                    else:
+                        kernel = "wide" if wide else "tile" if width == 4 else "routed"
+                        order_at = a.chosen+n*6+first
+                        source = a.packed if wide else a.x
+                        op(kernel+"_up", (576, length//width, 1), 128, a.chosen, source, a.mid, a.gain, order_at)
+                        grid = (640, length//8, 1) if wide else (1280, length//width, 1)
+                        op(kernel+"_down", grid, 128, a.chosen, a.mid, a.down, order_at)
             op("expand", (20, n, 1), 256, a.h, a.ffn, a.out, a.down)
         session.tokens.extend(ids)
         if final:
@@ -365,8 +401,9 @@ class FlashEngine:
 class FlashSession:
     """One conversation. Direct construction creates a private engine."""
 
-    def __init__(self, pack, *, context=4608, batch=4096, cache_gib=20, runner=None):
-        engine = FlashEngine(pack, context=context, batch=batch, cache_gib=cache_gib, runner=runner)
+    def __init__(self, pack, *, context=4608, batch=4096, cache_gib=20, runner=None, fused_ffn=False):
+        engine = FlashEngine(pack, context=context, batch=batch, cache_gib=cache_gib,
+                             runner=runner, fused_ffn=fused_ffn)
         try:
             self._bind(engine, True)
         except BaseException:

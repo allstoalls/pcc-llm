@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from pcc_llm.byte_bpe import _alphabet
-from pcc_llm.flash_layout import EXPERT_BYTES, FlashLayout, SlotCache, route_waves
+from pcc_llm.flash_layout import EXPERT_BYTES, FlashLayout, SlotCache, route_waves, wide_jobs
 from pcc_llm.flash_metal import Arena, FlashEngine, FlashSession, SessionStats
 from pcc_llm.flash_tokenizer import FlashTokenizer, _PIECES
 from pcc_llm.quant import decode_row
@@ -174,24 +174,29 @@ def test_stream_mixed_blocks_and_short_read(tmp_path):
     down, d = matrix(True)
     path = tmp_path/"expert"
     path.write_bytes(gate*2304+up*2304+down*5120)
-    names = re.findall(r"kernel void (\w+)\(", flash_kernels.KERNELS)
+    shader = flash_kernels.source(fused_ffn=True)
+    names = re.findall(r"kernel void (\w+)\(", shader)
     x = [rng.randrange(-128, 129)/128 for _ in range(5120)]
     value = min(10, math.sumprod(g, x))
     mid = value/(1+math.exp(-value))*max(-10, min(10, math.sumprod(u, x)))
     expected = math.sumprod(d, [mid]*2304)
     with path.open("rb") as source:
         file = SimpleNamespace(stream=source, size=EXPERT_BYTES)
-        device = FlashDevice(file, (4096, EXPERT_BYTES, 1 << 20), flash_kernels.source(), names)
+        device = FlashDevice(file, (4096, EXPERT_BYTES, 1 << 20), shader, names)
         try:
             reference = None
             for kernel in ("tile", "routed", "wide"):
                 wide = kernel == "wide"
                 if wide:
-                    device.add("pack_input", (20, 1, 1), 256, 20, 8192)
-                device.add(kernel+"_up", (576, 1, 1), 128, 0, 8192 if wide else 20, 12288, 1, 4)
-                grid = (640, 2, 1) if wide else (1280, 1, 1)
-                device.add(kernel+"_down", grid, 128, 0, 12288, 16384, 4)
-                data = struct.pack("<5140f", 0, 1, 0, 0, 0, *([-1]*15), *x)
+                    high = struct.unpack("<5120I", struct.pack("<5120f", *x))
+                    device.run(upload=struct.pack("<5120H", *(u >> 16 for u in high)), at=8192)
+                    device.add("wide_up", (576, 1, 1), 128, 4, 8192, 12288, 1)
+                    device.add("wide_down", (640, 2, 1), 128, 4, 12288, 16384)
+                    data = struct.pack("<4f16I", 0, 1, 0, 0, *wide_jobs([0], [0]+[-1]*15))
+                else:
+                    device.add(kernel+"_up", (576, 1, 1), 128, 0, 20, 12288, 1, 4)
+                    device.add(kernel+"_down", (1280, 1, 1), 128, 0, 12288, 16384, 4)
+                    data = struct.pack("<5140f", 0, 1, 0, 0, 0, *([-1]*15), *x)
                 out = device.run([(0, 1, 0, EXPERT_BYTES)], data, out=16384, count=5120)
                 assert struct.unpack_from("<f", out)[0] == pytest.approx(expected, abs=2e-5, rel=2e-5)
                 if reference is None:
@@ -279,6 +284,9 @@ def test_reject_split_dense_weights_in_one_dispatch():
 
     dev = object.__new__(FlashDevice)
     dev.keys, dev.ops = {"mixes": 0}, bytearray()
+    dev.region_count = 2
+    with pytest.raises(ValueError, match="unmapped"):
+        dev.add("mixes", (1, 1, 1), 32, 0, 0, DenseRef(3, 0))
     with pytest.raises(ValueError, match="split Flash"):
         dev.add("mixes", (1, 1, 1), 32, 0, 0, DenseRef(1, 0), DenseRef(2, 512))
     assert not dev.ops
@@ -323,10 +331,11 @@ def test_mapped_projections_match_the_original_reduction(tmp_path):
 
 
 @pytest.mark.parametrize("batch", [2048, 2049])
-def test_engram_prefetch_schedule_and_sparse_fallback(batch):
+@pytest.mark.parametrize("fused", [False, True])
+def test_engram_prefetch_schedule_and_sparse_fallback(batch, fused):
     from collections import Counter, defaultdict
 
-    arena = Arena(batch, batch)
+    arena = Arena(batch, batch, fused_ffn=fused)
     received = Counter()
     requested = Counter()
     cache = SlotCache(None, 384*EXPERT_BYTES, batch)
@@ -339,14 +348,20 @@ def test_engram_prefetch_schedule_and_sparse_fallback(batch):
             self.layer = 0
             self.routed = 0
             self.confirmed = set()
+            self.kernels = Counter()
 
         def set_direct(self, direct):
             self.direct = direct
 
         def add(self, name, grid, threads, *args):
+            self.kernels[name] += 1
             self.ops.extend(bytes(128))
 
-        def run(self, reads=(), upload=b"", at=0, out=0, count=0, early=0):
+        def run(self, reads=(), upload=b"", at=0, out=0, count=0, early=0, *, prepare=None):
+            if prepare is not None:
+                assert self.ops
+                assert (self.layer == 0 and count == 0) or (1 <= self.layer < 13 and count)
+                prepare()
             for offset, buf, dst, length in reads:
                 if buf == 1:
                     layer, expert = divmod(offset//EXPERT_BYTES, 384)
@@ -384,6 +399,9 @@ def test_engram_prefetch_schedule_and_sparse_fallback(batch):
     model.layout = SimpleNamespace(embedding=0, dense=defaultdict(int), engram_reads=rows)
     model._tile(session, [0]*batch, False)
     assert model.device.layer == 40 and model.device.direct
+    assert model.device.kernels["q8_swiglu"] == (40 if fused else 0)
+    assert model.device.kernels["pack_input"] == (0 if fused else 40)
+    assert model.device.kernels["shared_gate"] == (0 if fused else 40)
     assert received == {0: 24*batch, **dict.fromkeys(range(2, 14), 2*batch)}
     assert requested == {(layer, i): 1 for layer in range(40)
                          for i in range(6 if layer == 20 else 384)}
@@ -425,9 +443,16 @@ def test_wide_strips_never_mix_experts_and_fit_in_arena():
         for i in range(0, len(order), 16):
             assert order[i] >= 0
             assert len({slots[t] for t in order[i:i+16] if t >= 0}) == 1
-        arena = Arena(count, 4608)
-        assert arena.gate+count*2560 <= arena.mid
-        assert arena.chosen+len(slots)+len(order) <= arena.gain
+        arena = Arena(count, 4608, fused_ffn=True)
+        assert arena.routing+384*count <= arena.packed
+        assert arena.packed+count*2560 <= arena.mid
+        assert arena.packed+128*2560 <= arena.query+128*32768
+        assert arena.chosen+len(order) <= arena.gain
+        for i, job in zip(order, wide_jobs(slots, order), strict=True):
+            if i == -1:
+                assert job == 0xffff0000
+            else:
+                assert job >> 16 == slots[i] and job & 0xffff == i
 
 
 @pytest.mark.metal
@@ -665,3 +690,109 @@ def test_session_positions_survive_shared_heat_rebase(shared_flash):
         assert engine._clock == 1
         assert left.tokens == [9, 10] and right.tokens == [11]
         assert left.stats.misses == 2 and right.stats.misses == 1
+
+
+def test_fused_mapping_pair_does_not_change_command_size():
+    from pcc_llm.flash_layout import DenseRef
+    from pcc_llm.flash_stream import FlashDevice
+
+    dev = object.__new__(FlashDevice)
+    dev.keys, dev.ops = {"q8_swiglu": 0}, bytearray()
+    dev.region_count = 1024
+    for name in dev.keys:
+        for other in (7, 1024):
+            dev.add(name, (1, 1, 1), 128, DenseRef(7, 23), DenseRef(other, 19), 32, 64, 256)
+            assert len(dev.ops) == 128
+            assert struct.unpack_from("<5I", dev.ops, 40) == (23, 19, 32, 64, 256)
+            assert struct.unpack_from("<q", dev.ops, 120) == (7 | other << 16,)
+            dev.ops.clear()
+        for invalid in (0, DenseRef(1025, 0), DenseRef(-1, 7)):
+            with pytest.raises(ValueError):
+                dev.add(name, (1, 1, 1), 128, DenseRef(1, 0), invalid)
+        assert not dev.ops
+
+
+def test_flash_plans_only_while_the_worker_owns_the_command():
+    from pcc_llm.flash_stream import FlashDevice
+
+    events = []
+    dev = object.__new__(FlashDevice)
+    dev.ops = bytearray()
+    dev.expert_bytes = dev.overlapped_bytes = 0
+    dev._write = lambda data: events.append("sent")
+    dev._read = lambda size: events.append(("drain", size))
+    dev.run(count=7, prepare=lambda: events.append("next"))
+    assert events == ["sent", "next", ("drain", 28)]
+
+    def stop():
+        raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        dev.run(prepare=stop)
+    assert events[-2:] == ["sent", ("drain", 0)]
+
+
+@pytest.mark.metal
+def test_shared_expert_matches_unfused_q8_and_bf16(tmp_path):
+    import mmap
+    import re
+
+    from pcc_llm import flash_kernels
+    from pcc_llm.flash_layout import DenseRef
+    from pcc_llm.flash_stream import FlashDevice
+
+    rng = random.Random(1214)
+    widths = (32, 64, 128, 224, 256, 512, 1024, 1280, 2304, 5120)
+    counts = (1, 2, 3, 4, 5, 7, 8, 12, 16, 33)
+    rows = 16
+
+    def weights():
+        return b"".join(struct.pack("<e", rng.uniform(.0001, .002))+rng.randbytes(32)
+                        for _ in range(rows*max(widths)//32))
+
+    norm = struct.pack("<5120f", *(rng.uniform(.2, 1.5) for _ in range(5120)))
+    gate, up = weights(), weights()
+    second = ((len(norm)+len(gate))//mmap.PAGESIZE+2)*mmap.PAGESIZE
+    path = tmp_path/"mapped"
+    path.write_bytes((norm+gate).ljust(second, b"\0")+up)
+    regions = [(0, len(norm)+len(gate)), (second, len(up))]
+    shader = flash_kernels.source(fused_ffn=True)+"""
+kernel void reference_gate(ARGS) {
+    uint i=128*g.x+tid;
+    if(i<p[2]) a[p[0]+i]=bf(swiglu(a[p[0]+i],a[p[1]+i]));
+}
+"""
+    names = re.findall(r"kernel void (\w+)\(", shader)
+    packed = max(counts)*max(widths)
+    reference = packed+packed//2
+    actual = reference+rows*max(counts)
+    scratch = actual+rows*max(counts)+32
+    first, other = DenseRef(1, len(norm)//4), DenseRef(2, 0)
+    values = struct.pack(f"<{packed}f", *(rng.uniform(-2., 2.) for _ in range(packed)))
+    with path.open("rb") as stream:
+        src = SimpleNamespace(stream=stream, size=path.stat().st_size)
+        dev = FlashDevice(src, (4096, 4096, 1 << 20), shader, names, regions=regions)
+        try:
+            for width in widths:
+                for n in counts:
+                    # Clear both destinations, including guard words. A skipped
+                    # dispatch must not inherit an earlier correct result.
+                    dev.run(upload=b"\xff"*(4*(scratch+rows*max(counts)-reference)), at=reference)
+                    dev.add("norm", (1, n, 1), 256, 0, 0, DenseRef(1, 0), width, packed)
+                    if n % 8 == 0:
+                        kernel, grid = "q8_tile", (1, n//4, 1)
+                    else:
+                        kernel, grid = "q8", (4, (n+3)//4, 1)
+                    for matrix, dest in ((first, reference), (other, scratch)):
+                        dev.add(kernel, grid, 128, matrix, 0, dest, width, rows, n, min(n, 4), 1, 1)
+                    dev.add("reference_gate", ((n*rows+127)//128, 1, 1), 128, reference, scratch, n*rows)
+                    dev.add("q8_swiglu", (2, (n+3)//4, 1), 128, first, other, packed, actual,
+                            width, rows, n)
+                    result = dev.run(upload=values[:4*width*n], out=reference, count=scratch-reference)
+                    length = n*rows*4
+                    start = (actual-reference)*4
+                    assert result[:length] != b"\xff"*length
+                    assert result[:length] == result[start:start+length], (width, n)
+                    assert result[start+length:] == b"\xff"*(len(result)-start-length)
+        finally:
+            dev.close()
