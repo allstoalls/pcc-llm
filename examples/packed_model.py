@@ -3,12 +3,11 @@
 import argparse
 import json
 import sys
-import tempfile
 from collections import Counter
 
 from pcc_llm.experts import ExpertCache
 from pcc_llm.muse import MuseLayout
-from pcc_llm.muse_options import add_inference_options, compiler_command
+from pcc_llm.muse_options import add_inference_options
 from pcc_llm.packs import open_pack
 
 
@@ -56,6 +55,7 @@ def main():
     parser.add_argument("--encode-only", action="store_true", help="render and encode without a GPU")
     parser.add_argument("--count", type=int, help="maximum new tokens")
     add_inference_options(parser)
+    parser.add_argument("--no-driver-cache", action="store_true", help="rebuild the Muse driver for this invocation")
     parser.add_argument("--context", type=int, help="plan a session of this size, even without a prompt")
     parser.add_argument("--buffer-mib", type=int, help="limit the Metal arena and codebook buffers")
     parser.add_argument("--stats", action="store_true", help="include the plan and dispatch counters")
@@ -90,7 +90,8 @@ def main():
         if args.encode_only:
             result = {"tokens": tokens}
         elif tokens or args.context is not None:
-            from pcc_llm.muse_metal import MetalMuse, MusePlan, build_muse_runner
+            from pcc_llm.muse_driver import muse_runner
+            from pcc_llm.muse_metal import MetalMuse, MusePlan
 
             count = args.count if args.count is not None else (256 if chat else 1)
             context = args.context if args.context is not None else len(tokens)+count
@@ -104,9 +105,8 @@ def main():
                 result["plan"] = plan.describe()
             else:
                 with (
-                    tempfile.TemporaryDirectory() as work,
-                    MetalMuse(pack, build_muse_runner(work, compiler=compiler_command(args.compiler)),
-                              context, **options) as model,
+                    muse_runner(args.compiler, cache=not args.no_driver_cache) as (runner, driver),
+                    MetalMuse(pack, runner, context, **options) as model,
                 ):
                     if chat:
                         result = chat.complete_prompt(model, tokens, count)
@@ -114,7 +114,7 @@ def main():
                         result["tokens"] = model.generate(tokens, count)
                     result["metal_launches"] = model.launches
                     if args.stats:
-                        result.update(plan=model.plan.describe(), counters=model.counters(),
+                        result.update(driver=driver, plan=model.plan.describe(), counters=model.counters(),
                                       timing=model.last_generation, memory=model.memory())
         print(json.dumps(result, sort_keys=True, ensure_ascii=False))
 

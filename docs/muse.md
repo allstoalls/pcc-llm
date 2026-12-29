@@ -94,6 +94,21 @@ content with `finish_reason` set to `length`. Increase `--count` in that case.
 Chat defaults to 256 new tokens. The raw token mode defaults to one.
 Decoding is greedy. EOM separates messages, while EOT and EOS end a turn.
 
+## Command-line startup
+
+With an installed PCC wheel, `examples.packed_model` reuses the native
+driver across launches. It keeps a private image under
+`~/Library/Caches/pcc-llm`. The cache contains no prompts, generated
+tokens, KV state or weights. The executable for each session is a
+temporary copy. The GPU still loads the model and initializes pipelines.
+
+Use `--stats` to see `driver.compiler`, `driver.cache` and `driver.prepare_ms`.
+A hit reuses an intact image. A miss builds and saves one. A bypass builds
+without saving, for example with `--no-driver-cache`, a PCC source override,
+an unrelated compiler binary or an unavailable private cache directory.
+Compiler and driver changes invalidate the image. A compiler error still
+ends the request. The measurement scripts build from scratch.
+
 ## Reuse a Muse driver from Python
 
 Build once on the Mac with `pcc1` from the active environment. Pass

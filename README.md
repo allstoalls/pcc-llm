@@ -52,8 +52,8 @@ python -m examples.packed_model "$model" --prompt "What is the capital of Japan?
 ```
 
 Here `python` is CPython in the virtual environment. By default, the
-example uses `pcc1` to build the native driver, stores the KV cache in
-FP16 and processes up to 64 prompt tokens at once. A single `--prompt`
+example builds the driver once with the installed `pcc1`, then reuses it.
+It stores the KV cache in FP16 and prefills up to 64 tokens at once. A single `--prompt`
 uses low reasoning effort and up to 256 new tokens. Use `--stats` to see
 timing and memory, or [change the defaults](docs/muse.md#send-a-prompt).
 For repeated requests,
