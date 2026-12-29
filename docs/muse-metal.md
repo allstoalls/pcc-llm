@@ -23,8 +23,9 @@ memory. The buffer budget
 covers the GPU arena and IQ codebooks. It excludes the file mapping, host
 tokenizer, compiler, pipeline and driver memory. Check `mapped_file_bytes`
 separately. A budget refusal happens before the device session starts.
-`--kv-dtype f32` is the default. The opt-in `f16` cache halves KV storage
+The default `f16` cache halves KV storage relative to `--kv-dtype f32`
 and retains float32 accumulation. It can change generated tokens.
+The numerical verification scripts keep FP32 as their reference default.
 
 For the indexed GSQ-RCO IQ2_S 30B file, these are planned allocations at
 4,096 positions, in bytes. The arena includes 100 bytes of padding to
@@ -66,7 +67,7 @@ chunk's result.
 
 ## Vector projections
 
-The default prefill chunk covers up to eight consecutive positions of
+The default prefill chunk covers up to 64 consecutive positions of
 one sequence. Set `--batch-size` from 1 to 64. The vector path reuses
 a decoded weight across up to four positions. For aligned Q2_0, Q2_K,
 Q3_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S projections, each lane

@@ -206,9 +206,9 @@ def test_plan_bounds(tmp_path):
     path = tmp_path / "muse.gguf"
     path.write_bytes(muse_image())
     with open_pack(path) as pack:
-        plan = MusePlan(pack, 8, batch_size=1)
+        plan = MusePlan(pack, 8, batch_size=1, kv_dtype="f32")
         assert plan.op_count == 33
-        assert plan.floats - MusePlan(pack, 4, batch_size=1).floats == 4 * 2 * 128
+        assert plan.floats - MusePlan(pack, 4, batch_size=1, kv_dtype="f32").floats == 4 * 2 * 128
         records = list(struct.iter_unpack("<3q3B5x12I4f", plan.records))
         assert [r[6] for r in records if r[3] == 1] == [13, 3, 11]
         # The two within-block pairs fit. The cross-block pair exceeds
@@ -286,17 +286,18 @@ def test_muse_batch_layout_and_budget(tmp_path):
     path = tmp_path / "tiny.gguf"
     path.write_bytes(muse_image())
     with open_pack(path) as pack:
-        plan = MusePlan(pack, 8, batch_size=3)
-        half = MusePlan(pack, 8, batch_size=3, kv_dtype="f16")
+        plan = MusePlan(pack, 8, batch_size=3, kv_dtype="f32")
+        half = MusePlan(pack, 8, batch_size=3)
+        assert half.kv_dtype == "f16"
         # Four local slots (2 visible + 2 extra) and 8 global slots.
         assert plan.kv_bytes == (4 + 8) * 2 * 128 * 4
         assert half.kv_bytes * 2 == plan.kv_bytes
         assert plan.scratch_bytes == 3 * 4 * (256*2 + 256*2)
         assert plan.buffer_bytes - half.buffer_bytes == half.kv_bytes
         assert plan.describe()["mapped_file_bytes"] == path.stat().st_size
-        assert MusePlan(pack, 8, batch_size=3, budget_bytes=plan.buffer_bytes).buffer_bytes == plan.buffer_bytes
+        assert MusePlan(pack, 8, batch_size=3, kv_dtype="f32", budget_bytes=plan.buffer_bytes).buffer_bytes == plan.buffer_bytes
         with pytest.raises(MemoryError):
-            MusePlan(pack, 8, batch_size=3, budget_bytes=plan.buffer_bytes-1)
+            MusePlan(pack, 8, batch_size=3, kv_dtype="f32", budget_bytes=plan.buffer_bytes-1)
         assert MusePlan(pack, 8, batch_size=64).batch_size == 8
         for bad in [0, True, -2, 65, 1.5]:
             with pytest.raises(ValueError):

@@ -1,18 +1,69 @@
 """Offline model acquisition, grading and per-position verification contracts."""
 
+import argparse
 import hashlib
 import io
 import json
 import math
 import struct
+import sys
 from types import SimpleNamespace
 
 import pytest
 
+from pcc_llm.muse_options import add_inference_options, compiler_command
 from scripts import muse_model as downloader
 from scripts.check_muse_answers import grade, run
 from scripts.measure_muse_chat import intervals, measure, peak_footprint, strata_runs, trajectory
 from scripts.verify_muse_sequence import compare, read_header, score
+
+
+def test_muse_metal_defaults_and_overrides():
+    parser = argparse.ArgumentParser()
+    engines = parser.add_mutually_exclusive_group()
+    engines.add_argument("--strata")
+    add_inference_options(parser, engine=engines)
+    opts = parser.parse_args([])
+    assert compiler_command(opts.compiler) == ["pcc1"]
+    assert (opts.batch_size, opts.kv_dtype) == (64, "f16")
+    opts = parser.parse_args(["--compiler", "pcc0", "--batch-size", "8", "--kv-dtype", "f32"])
+    assert compiler_command(opts.compiler) == [sys.executable, "-m", "pcc"]
+    assert (opts.batch_size, opts.kv_dtype) == (8, "f32")
+    assert compiler_command("/custom/bin/pcc1") == ["/custom/bin/pcc1"]
+    assert parser.parse_args(["--strata", "glimmer"]).strata == "glimmer"
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--compiler", "pcc0", "--strata", "glimmer"])
+
+
+@pytest.mark.parametrize("extra, effort", [
+    (["--prompt", "Hello"], "low"),
+    (["--prompt", "Hello", "--reasoning-effort", "high"], "high"),
+    (["--chat"], None),
+])
+def test_pack_prompt_effort_preserves_structured_requests(monkeypatch, extra, effort):
+    from contextlib import nullcontext
+
+    from examples import packed_model
+    from pcc_llm import muse_chat
+
+    requests = []
+
+    def encode(**request):
+        requests.append(request)
+        return [1]
+
+    chat = SimpleNamespace(tokenizer=SimpleNamespace(vocab_size=4), encode_chat=encode)
+    pack = SimpleNamespace(architecture="muse-glimmer", metadata={})
+    monkeypatch.setattr(muse_chat, "MuseChat", lambda _: chat)
+    monkeypatch.setattr(packed_model, "open_pack", lambda _: nullcontext(pack))
+    monkeypatch.setattr(packed_model, "describe", lambda _: {"vocab": 4})
+    monkeypatch.setattr(sys, "argv", ["packed_model", "local.gguf", "--encode-only", *extra])
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"messages":[{"role":"user","content":"Hello"}]}'))
+    packed_model.main()
+    expected = {"messages": [{"role": "user", "content": "Hello"}]}
+    if effort is not None:
+        expected["reasoning_effort"] = effort
+    assert requests == [expected]
 
 
 def test_contiguous_decode_intervals():

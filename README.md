@@ -43,19 +43,20 @@ Download the [complete text checkpoint](docs/muse.md#checkpoint) once
 python -m scripts.muse_model
 ```
 
-The first line below sets the path to that file. The rest sends a question
-to the local model. The JSON output includes `message.content` and `timing`.
+Set `model` to the file from the previous step. Ask a question with
+`examples.packed_model`. The answer is in `message.content`.
 
 ```sh
 model="$HOME/Models/Muse-Glimmer-1.5-30B/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf"
-echo '{"messages":[{"role":"user","content":"What is the capital of Japan?"}],"reasoning_effort":"low"}' | \
-  python -m scripts.measure_muse_chat "$model" --compiler pcc1 \
-    --kv-dtype f16 --batch-size 64 --context 4096 --count 256
+python -m examples.packed_model "$model" --prompt "What is the capital of Japan?"
 ```
 
-Here `python` is CPython in the virtual environment. It runs the chat
-script, which invokes `pcc1` to compile the driver. Use `--compiler pcc0`
-to run the compiler under CPython instead. For repeated requests,
+Here `python` is CPython in the virtual environment. By default, the
+example uses `pcc1` to build the native driver, stores the KV cache in
+FP16 and processes up to 64 prompt tokens at once. A single `--prompt`
+uses low reasoning effort and up to 256 new tokens. Use `--stats` to see
+timing and memory, or [change the defaults](docs/muse.md#send-a-prompt).
+For repeated requests,
 [build once and reuse the driver](docs/muse.md#reuse-a-muse-driver-from-python).
 The inference host then needs only Python, pcc-llm, the driver and the model.
 

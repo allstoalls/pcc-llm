@@ -105,7 +105,7 @@ def main():
         tokens, vocab = read_header(stream, pack)
         with (
             tempfile.TemporaryDirectory() as work,
-            MetalMuse(pack, build_muse_runner(work), len(tokens), batch_size=1) as model,
+            MetalMuse(pack, build_muse_runner(work, compiler=None), len(tokens), batch_size=1, kv_dtype="f32") as model,
         ):
             result = compare(model, tokens, vocab, stream, args.last_target)
             result.update(counters=model.counters(), memory=model.memory(), atol=args.atol)

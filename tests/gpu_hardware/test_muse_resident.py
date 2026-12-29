@@ -16,7 +16,7 @@ from scripts.pack_fixture import muse_image
 @pytest.mark.metal
 def test_muse_resident(tmp_path):
     assert platform.system() == "Darwin" and platform.machine() == "arm64"
-    runner = build_muse_runner(tmp_path)
+    runner = build_muse_runner(tmp_path, compiler=None)
     binary = inspect_artifact(runner)
     assert binary["kind"] == "executable" and binary["architecture"] == "aarch64"
     libraries = [item["name"] for item in binary["declared_dependencies"]]
@@ -24,7 +24,7 @@ def test_muse_resident(tmp_path):
     path = tmp_path / "tiny.gguf"
     path.write_bytes(muse_image(layers=3, head_size=128))
     errors = []
-    with open_pack(path) as pack, MetalMuse(pack, runner, 8, batch_size=3) as engine:
+    with open_pack(path) as pack, MetalMuse(pack, runner, 8, batch_size=3, kv_dtype="f32") as engine:
         reference = Muse(pack, reference_matvec, 8)
         memory = engine.memory()
         assert memory['driver_rss_bytes'] > 0 and memory['metal_allocated_bytes'] >= engine.plan.arena_bytes
@@ -96,7 +96,7 @@ def test_muse_resident(tmp_path):
 
     # Test all tail sizes, including a second tile with only one live
     # position. Compare every vocabulary score and the following step.
-    with open_pack(path) as pack, MetalMuse(pack, runner, 8, batch_size=8) as tiled:
+    with open_pack(path) as pack, MetalMuse(pack, runner, 8, batch_size=8, kv_dtype="f32") as tiled:
         serial = [tiled.step(item, logits=True) for item in tokens]
         for length in range(1, len(tokens)+1):
             tiled.reset()
@@ -151,7 +151,7 @@ def test_muse_resident(tmp_path):
     path.write_bytes(muse_image(layers=3, width=768, head_size=128))
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(muse_metal.MusePlan, "group_limit", 3)
-        with open_pack(path) as pack, MetalMuse(pack, runner, 8, batch_size=4) as traced:
+        with open_pack(path) as pack, MetalMuse(pack, runner, 8, batch_size=4, kv_dtype="f32") as traced:
             expected = traced.prefill(tokens, logits=True)
             assert not traced.last_gpu_intervals
             traced.reset()
@@ -202,7 +202,7 @@ def test_muse_resident(tmp_path):
     # Exercise both halves of each panel, an odd tail, the first decode
     # and a wrap with a nonzero starting position. Keep the KV dtype fixed.
     path.write_bytes(muse_image(layers=3, head_size=128, context=140, window=37))
-    with open_pack(path) as pack, MetalMuse(pack, runner, 140, batch_size=64, kv_dtype="f16") as tiled:
+    with open_pack(path) as pack, MetalMuse(pack, runner, 140) as tiled:
         def traverse(chunk):
             result = []
             tiled.reset()
@@ -213,6 +213,7 @@ def test_muse_resident(tmp_path):
             result.append(tiled.step(stream[139], logits=True))
             return result
 
+        assert (tiled.plan.batch_size, tiled.plan.kv_dtype) == (64, "f16")
         assert tiled.plan.matrix_projections > 0
         for (token, logits), (expected, scores) in zip(traverse(64), traverse(16), strict=True):
             assert token == expected
@@ -221,7 +222,7 @@ def test_muse_resident(tmp_path):
     # K and V share one input tile, but only V may bypass head RMS and
     # rotation. Exercise both a partial tile and a local cache wrap.
     path.write_bytes(muse_image(layers=1, paired_kv=True))
-    with open_pack(path) as pack, MetalMuse(pack, runner, 8, batch_size=5) as fused:
+    with open_pack(path) as pack, MetalMuse(pack, runner, 8, batch_size=5, kv_dtype="f32") as fused:
         expected = Muse(pack, reference_matvec, 8)
         for item in tokens:
             scores = expected.step(item)

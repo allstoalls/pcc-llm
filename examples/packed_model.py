@@ -8,6 +8,7 @@ from collections import Counter
 
 from pcc_llm.experts import ExpertCache
 from pcc_llm.muse import MuseLayout
+from pcc_llm.muse_options import add_inference_options, compiler_command
 from pcc_llm.packs import open_pack
 
 
@@ -50,14 +51,17 @@ def main():
     mode.add_argument("--tokens", type=int, nargs="+", help="run these Muse token IDs")
     mode.add_argument("--prompt", help="Muse user message")
     mode.add_argument("--chat", action="store_true", help="read a Muse chat JSON object on stdin")
+    parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "xhigh"),
+                        help="reasoning effort for --prompt (default: low)")
     parser.add_argument("--encode-only", action="store_true", help="render and encode without a GPU")
     parser.add_argument("--count", type=int, help="maximum new tokens")
-    parser.add_argument("--batch-size", type=int, default=8, help="prompt positions per chunk (1..64)")
-    parser.add_argument("--kv-dtype", choices=("f32", "f16"), default="f32")
+    add_inference_options(parser)
     parser.add_argument("--context", type=int, help="plan a session of this size, even without a prompt")
     parser.add_argument("--buffer-mib", type=int, help="limit the Metal arena and codebook buffers")
     parser.add_argument("--stats", action="store_true", help="include the plan and dispatch counters")
     args = parser.parse_args()
+    if args.reasoning_effort is not None and args.prompt is None:
+        parser.error("--reasoning-effort requires --prompt. For --chat set reasoning_effort in the request.")
     with open_pack(*args.parts) as pack:
         result = describe(pack)
         tokens = args.tokens
@@ -68,7 +72,9 @@ def main():
             if pack.architecture != "muse-glimmer":
                 parser.error("chat requires Muse Glimmer")
             request = json.load(sys.stdin) if args.chat else {
-                "messages": [{"role": "user", "content": args.prompt}]}
+                "messages": [{"role": "user", "content": args.prompt}],
+                "reasoning_effort": args.reasoning_effort or "low",
+            }
             if not isinstance(request, dict) or "messages" not in request:
                 parser.error("expected an object with messages")
             allowed = {"messages", "current_date", "cutoff_date", "reasoning_effort", "tools",
@@ -99,7 +105,8 @@ def main():
             else:
                 with (
                     tempfile.TemporaryDirectory() as work,
-                    MetalMuse(pack, build_muse_runner(work), context, **options) as model,
+                    MetalMuse(pack, build_muse_runner(work, compiler=compiler_command(args.compiler)),
+                              context, **options) as model,
                 ):
                     if chat:
                         result = chat.complete_prompt(model, tokens, count)

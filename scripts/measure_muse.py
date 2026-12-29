@@ -7,6 +7,7 @@ import tempfile
 import time
 
 from pcc_llm.muse_metal import MetalMuse, build_muse_runner
+from pcc_llm.muse_options import add_inference_options, compiler_command
 from pcc_llm.packs import open_pack
 
 
@@ -54,15 +55,14 @@ def main():
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--context", type=int, help="reserved positions including the prompt")
     parser.add_argument("--repeats", type=int, default=5)
-    parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--kv-dtype", choices=("f32", "f16"), default="f32")
+    add_inference_options(parser)
     args = parser.parse_args()
     needed = len(args.tokens) + args.steps
     context = needed if args.context is None else args.context
     if args.steps < 1 or args.repeats < 1 or context < needed:
         parser.error("expected positive steps, repeats and space for the full continuation")
     with open_pack(args.model) as pack, tempfile.TemporaryDirectory() as work:
-        runner = build_muse_runner(work)
+        runner = build_muse_runner(work, compiler=compiler_command(args.compiler))
         with MetalMuse(pack, runner, context, batch_size=args.batch_size, kv_dtype=args.kv_dtype) as model:
             result = measure(model, args.tokens, args.steps, args.repeats)
             result.update(plan=model.plan.describe(), counters=model.counters(), memory=model.memory())

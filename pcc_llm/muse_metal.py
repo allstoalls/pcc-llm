@@ -11,12 +11,13 @@ from pathlib import Path
 
 from .iq_tables import GRIDS
 from .muse import MuseLayout
+from .muse_options import DEFAULT_BATCH_SIZE, DEFAULT_COMPILER, DEFAULT_KV_DTYPE
 from .packed_metal import _CODES, DECODE_SOURCE
 from .quant import row_bytes
 
 
-def build_muse_runner(directory, *, compiler=None):
-    """Build the freestanding device image with the host API or an explicit PCC CLI.
+def build_muse_runner(directory, *, compiler=(DEFAULT_COMPILER,)):
+    """Build the native driver with pcc1 by default. Pass None for the host API.
 
     The selected frontend emits library IR. The same PCC object emitter
     and Mach-O linker finish both paths. CLI failures are fatal.
@@ -791,7 +792,8 @@ class MusePlan:
 
     group_limit = 128
 
-    def __init__(self, pack, context, *, batch_size=8, kv_dtype="f32", budget_bytes=None):
+    def __init__(self, pack, context, *, batch_size=DEFAULT_BATCH_SIZE,
+                 kv_dtype=DEFAULT_KV_DTYPE, budget_bytes=None):
         self.layout = c = MuseLayout(pack)
         c.check_encodings()
         if len(pack.sources) != 1 or c.size > 128:
@@ -1015,8 +1017,8 @@ class MusePlan:
 class MetalMuse:
     """One resident sequence. Use as a context manager within open_pack()."""
 
-    def __init__(self, pack, runner, context, *, timeout=120, batch_size=8,
-                 kv_dtype="f32", budget_bytes=None):
+    def __init__(self, pack, runner, context, *, timeout=120, batch_size=DEFAULT_BATCH_SIZE,
+                 kv_dtype=DEFAULT_KV_DTYPE, budget_bytes=None):
         self.plan = MusePlan(pack, context, batch_size=batch_size, kv_dtype=kv_dtype,
                              budget_bytes=budget_bytes)
         if timeout <= 0:

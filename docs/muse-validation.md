@@ -86,7 +86,7 @@ outside the inference times.
 Use [the installed compiler](muse.md#build-the-driver) and run the commands
 from the repository root. Set `pcc1="$(command -v pcc1)"` and, for the
 optional comparison, set `glimmer` to the Strata executable. The default
-build uses the host API. Selecting pcc0 invokes CPython with the PCC
+build uses pcc1. Selecting pcc0 invokes CPython with the PCC
 module. An explicit pcc1 path uses that binary.
 Both CLI paths emit freestanding library IR with the self backend and
 caching disabled. The same PCC object emitter and Mach-O linker then
@@ -94,7 +94,7 @@ build the driver. The chat host and compilation harness run on CPython.
 The reported build time includes driver generation and linking.
 
 ```sh
-python -m scripts.measure_muse_chat "$model" --context 4608 --batch-size 16 --repeats 3 < request.json
+python -m scripts.measure_muse_chat "$model" --repeats 3 < request.json
 python -m scripts.measure_muse_chat "$model" --compiler pcc0 --kv-dtype f16 --batch-size 64 < request.json
 python -m scripts.measure_muse_chat "$model" --compiler "$pcc1" --kv-dtype f16 --batch-size 64 < request.json
 python -m scripts.measure_muse_chat "$model" --strata "$glimmer" --kv-dtype f16 --batch-size 64 < request.json

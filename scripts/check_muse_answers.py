@@ -7,6 +7,7 @@ import tempfile
 
 from pcc_llm.muse_chat import MuseChat
 from pcc_llm.muse_metal import MetalMuse, build_muse_runner
+from pcc_llm.muse_options import add_inference_options, compiler_command
 from pcc_llm.packs import open_pack
 from pcc_llm.safetensors import json_object
 
@@ -65,13 +66,14 @@ def main():
     parser.add_argument("model")
     parser.add_argument("--cases", nargs="+", choices=QUESTIONS, default=list(QUESTIONS))
     parser.add_argument("--budget", type=int, default=256)
-    parser.add_argument("--batch-size", type=int, default=16)
+    add_inference_options(parser)
     args = parser.parse_args()
     if args.budget < 1:
         parser.error("expected a positive generation budget")
     with open_pack(args.model) as pack, tempfile.TemporaryDirectory() as work:
         chat = MuseChat(pack.metadata)
-        with MetalMuse(pack, build_muse_runner(work), 512 + args.budget, batch_size=args.batch_size) as model:
+        runner = build_muse_runner(work, compiler=compiler_command(args.compiler))
+        with MetalMuse(pack, runner, 512 + args.budget, batch_size=args.batch_size, kv_dtype=args.kv_dtype) as model:
             success = True
             for result in run(model, chat, args.cases, args.budget):
                 print(json.dumps(result, ensure_ascii=False), flush=True)

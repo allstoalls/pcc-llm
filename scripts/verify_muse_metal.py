@@ -15,8 +15,8 @@ def verify(metadata):
     with tempfile.TemporaryDirectory() as work:
         path = Path(work) / "transitions.gguf"
         path.write_bytes(muse_chat_image(metadata))
-        runner = build_muse_runner(work)
-        with open_pack(path) as pack, MetalMuse(pack, runner, 512) as model:
+        runner = build_muse_runner(work, compiler=None)
+        with open_pack(path) as pack, MetalMuse(pack, runner, 512, batch_size=8, kv_dtype="f32") as model:
             chat = MuseChat(pack.metadata)
             messages = [{"role": "system", "content": "请简洁回答。"},
                         {"role": "user", "content": "你好，PCC！"}]

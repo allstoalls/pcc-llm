@@ -94,7 +94,7 @@ def main():
     with open_pack(args.model) as pack, tempfile.TemporaryDirectory() as work:
         tokens, rows = load_reference(args.reference, pack)
         split_cases(len(tokens), args.cases, args.max_prefix)
-        runner = build_muse_runner(work)
+        runner = build_muse_runner(work, compiler=None)
         with MetalMuse(pack, runner, len(tokens), batch_size=args.batch_size, kv_dtype=args.kv_dtype) as model:
             results = check(model, tokens, rows, args.cases, args.atol, args.max_prefix)
             print(json.dumps({"plan": model.plan.describe(), "counters": model.counters(),

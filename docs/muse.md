@@ -46,9 +46,25 @@ later compiler revision, c8bfcece5.
 From the pcc-llm checkout, `python -m examples.packed_model` runs
 [examples/packed_model.py](../examples/packed_model.py). Without a prompt
 it inspects the file. With `--encode-only` it tokenizes without a GPU.
-For generation it builds a driver with the host PCC API. Use the
-[pcc1 example](../README.md#run-muse-with-pcc1) to select a native
-compiler explicitly.
+For generation it builds the driver with the installed `pcc1`.
+The chat benchmark, fixed-length benchmark and answer checker share
+these settings.
+
+| Option | Default | When to override |
+| --- | --- | --- |
+| `--compiler` | `pcc1` | Choose `pcc0` for the CPython frontend or pass an explicit native executable path. |
+| `--kv-dtype` | `f16` | Use `f32` for the numerical reference path. |
+| `--batch-size` | `64` | Reduce the prefill chunk to save scratch space. The full 64-token FP16 path uses matrix multiplication. |
+
+Single-message `--prompt` uses low reasoning effort so a short answer
+can fit the default budget. Set `--reasoning-effort` to `medium`, `high` or
+`xhigh` and increase `--count` for longer reasoning. Structured `--chat`
+requests keep the model template defaults unless the request overrides them.
+
+The example reserves the prompt length plus the output budget by default.
+The chat benchmark reserves 4608 positions and defaults to 256 new tokens.
+A 4096-token input with that budget needs at least 4352 positions.
+Set `--context` to the total capacity. The batch size affects prefill only.
 
 ```sh
 python -m examples.packed_model "$model"
@@ -80,13 +96,13 @@ Decoding is greedy. EOM separates messages, while EOT and EOS end a turn.
 
 ## Reuse a Muse driver from Python
 
-Build once on the Mac with `pcc1` from the active environment. Omit the
-`compiler` argument to use the host API. Rebuild after changing
+Build once on the Mac with `pcc1` from the active environment. Pass
+`compiler=None` to use the host API. Rebuild after changing
 the driver or its protocol. The build directory contains intermediate
 sources and IR alongside the executable.
 
 ```sh
-python -c 'from pcc_llm.muse_metal import build_muse_runner; print(build_muse_runner("build/muse", compiler=["pcc1"]))'
+python -c 'from pcc_llm.muse_metal import build_muse_runner; print(build_muse_runner("build/muse"))'
 ```
 
 The example below uses the default download path. Adjust it for a different file.
@@ -105,7 +121,7 @@ from pcc_llm.packs import open_pack
 runner = Path("build/muse/muse-runner").resolve()
 with open_pack(Path.home() / "Models/Muse-Glimmer-1.5-30B/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf") as pack:
     chat = MuseChat(pack.metadata)
-    with MetalMuse(pack, runner, context=4096, batch_size=64, kv_dtype="f16") as model:
+    with MetalMuse(pack, runner, context=4096) as model:
         messages = [{"role": "user", "content": "What is the capital of Japan?"}]
         reply = chat.complete(model, messages, 256, reasoning_effort="low")
         print(reply["message"])

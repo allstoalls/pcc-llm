@@ -18,6 +18,7 @@ from pathlib import Path
 
 from pcc_llm.muse_chat import MuseChat
 from pcc_llm.muse_metal import MetalMuse, build_muse_runner
+from pcc_llm.muse_options import add_inference_options, compiler_command
 from pcc_llm.packs import open_pack
 
 
@@ -133,17 +134,12 @@ def strata_runs(chat, prompt, args, *, prefix=()):
 
 
 def build(directory, compiler):
-    if compiler is None:
-        command = None
-    elif compiler == "pcc0":
-        command = [sys.executable, "-m", "pcc"]
-    else:
-        command = [compiler]
+    command = compiler_command(compiler)
     start = time.perf_counter_ns()
     runner = build_muse_runner(directory, compiler=command)
     elapsed = time.perf_counter_ns()-start
     artifacts = [Path(directory)/"muse_runner.py", Path(directory)/"muse_runner.ll", runner]
-    return runner, {"compiler": compiler or "host API", "build_ms": elapsed/1e6,
+    return runner, {"compiler": compiler, "build_ms": elapsed/1e6,
                     "sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in artifacts}}
 
 
@@ -175,11 +171,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model")
     engine = parser.add_mutually_exclusive_group()
-    engine.add_argument("--compiler", help="pcc0 or path to a native pcc1 (default: host API)")
     engine.add_argument("--strata", help="path to upstream strata-glimmer for an external comparison")
-    parser.add_argument("--kv-dtype", choices=("f32", "f16"), default="f32")
     parser.add_argument("--context", type=int, default=4608)
-    parser.add_argument("--batch-size", type=int, default=16)
+    add_inference_options(parser, engine=engine)
     parser.add_argument("--count", type=int, default=256)
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--interval", type=int, default=20)
