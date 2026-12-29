@@ -20,12 +20,14 @@ from pcc.gpu_runtime.metal_device import (
     CONSTANT_VALUE,
     CONTEXT_DEVICE,
     CONTEXT_QUEUE,
+    CONTEXT_SEND,
     DATA_TYPE_UINT,
     MAPPING_BUFFERS,
     _check_launch,
     _encode_dispatch,
     _pool_pop,
     _pool_push,
+    _selector,
     _send,
     _send_void,
     _send_word,
@@ -45,6 +47,7 @@ from pcc.gpu_runtime.metal_device import (
     pcc_metal_device_set_math_mode,
 )
 from pcc.unsafe import (
+    call_c_abi,
     calloc,
     cstr,
     darwin_current_rss_bytes,
@@ -143,6 +146,8 @@ def process(ctx, state, header, plan, src) -> i64:
     if final_ops < 1 or final_ops >= count:
         return 30
     command = stack_alloc(536)
+    timestamps = stack_alloc(16)
+    pending = stack_alloc(8 * 8)
     loc = stack_alloc(16)
     # The x dimension is always one 32-lane SIMD group.
     store_i64(grid, 0, 1)
@@ -228,6 +233,10 @@ def process(ctx, state, header, plan, src) -> i64:
             continue
         if batch < 1 or batch > batch_limit or pos < 0 or pos > context - batch:
             return 24
+        # Bit 2 requests the completed GPU time interval of each command
+        # buffer before the normal result. Keep the default wire format.
+        profile: i64 = mode & 4
+        mode = mode - profile
         if mode < 0 or mode > 2 or (pos != 0 and pos != position):
             return 25
         if receive(ptr_add(command, 24), 8 * batch) != 0:
@@ -246,57 +255,84 @@ def process(ctx, state, header, plan, src) -> i64:
         i = 0
         while i < active:
             pool = _pool_push(ctx)
-            buffer = _send(ctx, load_ptr(ctx, CONTEXT_QUEUE), cstr("commandBuffer"))
-            if ptr_is_null(buffer):
-                _pool_pop(ctx, pool)
-                return 34
-            stop: i64 = i + group_limit
-            while i < active and i < stop:
-                op = ptr_add(plan, i * 96)
-                kind: i64 = load_i8(op, 24)
-                variant: i64 = load_i8(op, 25)
-                store_i64(group, 8, load_i8(op, 26))
-                depth: i64 = batch
-                if kind == 1:
-                    depth = 1
-                # Position is zero-based. The plan also checks that
-                # the attention window holds at least 512 positions.
-                elif kind == 4 and batch == 1 and pos >= 511:
-                    store_i64(group, 8, 16)
-                    variant = 61
-                elif kind == 3 and batch == 64:
-                    depth = 1
-                    variant = 256 + (variant & 63)
-                elif kind == 2 or kind == 3:
-                    depth = (batch + 3) // 4
-                    if batch > 1:
-                        variant = variant + 128
-                pipeline = load_ptr(state, 24 + variant * 8)
-                bind_arg(records, 0, 1, load_ptr(op, 0), load_i64(op, 8))
-                bind_arg(records, 3, 2, ptr_add(op, 32), 64)
-                groups: i64 = load_i64(op, 16)
-                # The full matrix grid takes precedence over row pairing.
-                if variant >= 256:
-                    groups = groups // 8
-                elif (variant & 64) != 0:
-                    groups = groups // 2
-                store_i64(grid, 8, groups)
-                store_i64(grid, 16, depth)
-                if _encode_dispatch(ctx, buffer, pipeline, records, 5, grid, group) != 0:
-                    _pool_pop(ctx, pool)
-                    return 26
-                i = i + 1
-            _send_void(ctx, buffer, cstr("commit"))
-            wait: i64 = _wait_enter(ctx, frame_address())
-            _send_void(ctx, buffer, cstr("waitUntilCompleted"))
-            _wait_leave(ctx, wait)
-            status: i64 = _send_word(ctx, buffer, cstr("status"))
-            allocated: i64 = _send_word(ctx, device, cstr("currentAllocatedSize"))
-            if allocated > peak:  # noqa: PLR1730 - freestanding integer comparison
-                peak = allocated
+            # One autorelease pool owns a bounded group of command buffers.
+            # Commit in order so the GPU can run while the CPU encodes the
+            # next buffer. Drain every committed buffer even on failure.
+            queued: i64 = 0
+            failure: i64 = 0
+            while i < active and queued < 8:
+                buffer = _send(ctx, load_ptr(ctx, CONTEXT_QUEUE), cstr("commandBuffer"))
+                if ptr_is_null(buffer):
+                    failure = 34
+                    break
+                stop: i64 = i + group_limit
+                while i < active and i < stop:
+                    op = ptr_add(plan, i * 96)
+                    kind: i64 = load_i8(op, 24)
+                    variant: i64 = load_i8(op, 25)
+                    store_i64(group, 8, load_i8(op, 26))
+                    depth: i64 = batch
+                    if kind == 1:
+                        depth = 1
+                    # Position is zero-based. The plan also checks that
+                    # the attention window holds at least 512 positions.
+                    elif kind == 4 and batch == 1 and pos >= 511:
+                        store_i64(group, 8, 16)
+                        variant = 61
+                    elif kind == 3 and batch == 64:
+                        depth = 1
+                        variant = 256 + (variant & 63)
+                    elif kind == 2 or kind == 3:
+                        depth = (batch + 3) // 4
+                        if batch > 1:
+                            variant = variant + 128
+                    pipeline = load_ptr(state, 24 + variant * 8)
+                    bind_arg(records, 0, 1, load_ptr(op, 0), load_i64(op, 8))
+                    bind_arg(records, 3, 2, ptr_add(op, 32), 64)
+                    groups: i64 = load_i64(op, 16)
+                    # The full matrix grid takes precedence over row pairing.
+                    if variant >= 256:
+                        groups = groups // 8
+                    elif (variant & 64) != 0:
+                        groups = groups // 2
+                    store_i64(grid, 8, groups)
+                    store_i64(grid, 16, depth)
+                    if _encode_dispatch(ctx, buffer, pipeline, records, 5, grid, group) != 0:
+                        failure = 26
+                        break
+                    i = i + 1
+                if failure != 0:
+                    break
+                _send_void(ctx, buffer, cstr("commit"))
+                store_ptr(pending, queued*8, buffer)
+                queued = queued + 1
+            done: i64 = 0
+            while done < queued:
+                buffer = load_ptr(pending, done*8)
+                wait: i64 = _wait_enter(ctx, frame_address())
+                _send_void(ctx, buffer, cstr("waitUntilCompleted"))
+                _wait_leave(ctx, wait)
+                status: i64 = _send_word(ctx, buffer, cstr("status"))
+                if status != COMMAND_BUFFER_COMPLETED:
+                    failure = 35
+                if profile != 0 and failure == 0:
+                    call_c_abi(
+                        load_ptr(ctx, CONTEXT_SEND), "f64", ("ptr", "ptr"),
+                        (buffer, _selector(ctx, cstr("GPUStartTime"))), timestamps,
+                    )
+                    call_c_abi(
+                        load_ptr(ctx, CONTEXT_SEND), "f64", ("ptr", "ptr"),
+                        (buffer, _selector(ctx, cstr("GPUEndTime"))), ptr_add(timestamps, 8),
+                    )
+                    if send(timestamps, 16) != 0:
+                        failure = 40
+                allocated: i64 = _send_word(ctx, device, cstr("currentAllocatedSize"))
+                if allocated > peak:  # noqa: PLR1730 - freestanding integer comparison
+                    peak = allocated
+                done = done + 1
             _pool_pop(ctx, pool)
-            if status != COMMAND_BUFFER_COMPLETED:
-                return 35
+            if failure != 0:
+                return failure
         position = pos + batch
         store_i64(command, 8, position)
         if mode == 0:

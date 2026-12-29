@@ -312,8 +312,33 @@ kernel void muse(device const uchar *w [[buffer(0)]],
             float4 sum = 0;
             uint physical = index+sg;
             if (physical>=ring) physical -= ring;
-            #pragma unroll 4
-            for (uint j=sg; j<length; j+=workers) {
+            // Fetch four independent K/V pairs before advancing the
+            // dependent softmax state. Wrap each fetch, even within a
+            // group of four. Every stripe keeps its original sum order.
+            uint j=sg;
+            while (j+3*workers<length) {
+                float partial[4];
+                float4 values[4];
+                #pragma unroll
+                for (uint t=0; t<4; ++t) {
+                    auto k = cache + ulong(physical)*2*kv + lane*4;
+                    float4 keys = float4(*reinterpret_cast<device const vec<kv_t,4> *>(k));
+                    values[t] = float4(*reinterpret_cast<device const vec<kv_t,4> *>(k+kv));
+                    partial[t] = simd_sum(dot(q,keys))*rsqrt(float(n));
+                    physical += workers;
+                    if (physical>=ring) physical -= ring;
+                }
+                #pragma unroll
+                for (uint t=0; t<4; ++t) {
+                    float next = max(peak,partial[t]);
+                    float keep = exp(peak-next), add = exp(partial[t]-next);
+                    sum = sum*keep + values[t]*add;
+                    mass = mass*keep + add;
+                    peak = next;
+                }
+                j += 4*workers;
+            }
+            for (; j<length; j+=workers) {
                 auto base_k = cache + ulong(physical)*2*kv + lane*4;
                 float4 keys = float4(*reinterpret_cast<device const vec<kv_t,4> *>(base_k));
                 float4 values = float4(*reinterpret_cast<device const vec<kv_t,4> *>(base_k+kv));
@@ -515,8 +540,22 @@ kernel void muse(device const uchar *w [[buffer(0)]],
                 for (uint i=32*(tid.y%4)+lane; i<size; i+=128) dst[i] = src[i];
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 auto cached = reinterpret_cast<threadgroup const uchar4 *>(tile);
-                #pragma unroll 2
-                for (uint j=lane*8; j<n; j+=256) {
+                // Issue the four independent grid lookups before either
+                // row depends on the dot products. Only a complete second
+                // superblock can be read ahead.
+                uint j=lane*8;
+                while (j+256<n) {
+                    Eight a0 = group_weights(weights,j,format,table,cached);
+                    Eight b0 = group_weights(weights+stride,j,format,table,cached);
+                    Eight a1 = group_weights(weights,j+256,format,table,cached);
+                    Eight b1 = group_weights(weights+stride,j+256,format,table,cached);
+                    acc.x += dot8(a0,x+j);
+                    acc.y += dot8(b0,x+j);
+                    acc.x += dot8(a1,x+j+256);
+                    acc.y += dot8(b1,x+j+256);
+                    j += 512;
+                }
+                if (j<n) {
                     acc.x += dot8(group_weights(weights,j,format,table,cached),x+j);
                     acc.y += dot8(group_weights(weights+stride,j,format,table,cached),x+j);
                 }
@@ -941,6 +980,9 @@ class MetalMuse:
         if timeout <= 0:
             raise ValueError("expected a positive device timeout")
         self.timeout = timeout
+        # Opt-in per submission. GPU timestamps use Metal's own epoch.
+        self.profile_metal = False
+        self.last_gpu_intervals = ()
         self.position = 0
         self._history = []
         self._choice = None
@@ -1016,14 +1058,20 @@ class MetalMuse:
     def _submit(self, tokens, mode, cancel):
         n = self.plan.layout.vocab
         count = len(tokens)
-        command = struct.pack(f"<{count+3}q", count, self.position, mode, *tokens)
-        reply = self._exchange(command, 4 * (n+1 if mode == 2 else 1), cancel)
+        ops = self.plan.op_count if mode else self.plan.body_count
+        buffers = (ops + self.plan.group_limit - 1) // self.plan.group_limit
+        prefix = 16*buffers if self.profile_metal else 0
+        command = struct.pack(f"<{count+3}q", count, self.position, mode + (4 if prefix else 0), *tokens)
+        reply = self._exchange(command, prefix + 4 * (n+1 if mode == 2 else 1), cancel)
+        self.last_gpu_intervals = ()
+        if prefix:
+            self.last_gpu_intervals = tuple(struct.iter_unpack("<dd", reply[:prefix]))
+            reply = reply[prefix:]
         self.position += count
         self.positions += count
         self.batches += 1
-        ops = self.plan.op_count if mode else self.plan.body_count
         self.launches += ops
-        self.command_buffers += (ops + self.plan.group_limit - 1) // self.plan.group_limit
+        self.command_buffers += buffers
         self._history.extend(tokens)
         if not mode:
             self._choice = None

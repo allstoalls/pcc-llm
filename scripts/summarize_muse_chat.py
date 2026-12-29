@@ -8,6 +8,26 @@ from pathlib import Path
 from scripts.measure_muse_chat import intervals
 
 
+def profile_totals(row):
+    """Separate prefill and decode using positions, including single-token tails."""
+    timing = row["timing"]
+    split = timing["prefill_positions"]
+    totals = {"prefill": [0, 0, 0], "decode": [0, 0, 0]}
+    pos = 0
+    for sample in row["metal_samples"]:
+        count = sample["count"]
+        if (sample["position"] != pos or count <= 0 or pos < split < pos + count
+                or (pos >= split and count != 1)):
+            raise ValueError("inconsistent Metal profile positions")
+        values = totals["prefill" if pos < split else "decode"]
+        for i, key in enumerate(("elapsed_ns", "gpu_ns", "between_buffers_ns")):
+            values[i] += sample[key]
+        pos += count
+    if pos != split + timing["decode_positions"]:
+        raise ValueError("incomplete Metal profile")
+    return totals
+
+
 def summarize(rows, width=20, target=10.0):
     """Weight rates by time and count only complete, within-turn intervals."""
     if not rows or width < 1 or not math.isfinite(target) or target <= 0:
@@ -16,7 +36,7 @@ def summarize(rows, width=20, target=10.0):
     def identity(row):
         build = row.get("build", {})
         return (row.get("engine"), row.get("plan"), build.get("compiler"), build.get("sha256"),
-                "step_ns" in row,
+                "step_ns" in row, "metal_samples" in row,
                 row["timing"]["prefill_positions"], row["timing"]["decode_positions"],
                 row["trajectory_sha256"], row["message"])
 
@@ -46,7 +66,17 @@ def summarize(rows, width=20, target=10.0):
         values = [row.get("memory", {}).get(name) for row in rows]
         return max(values) if None not in values else None
 
+    profile = {}
+    if "metal_samples" in first:
+        totals = [profile_totals(row) for row in rows]
+        for stage in ("prefill", "decode"):
+            elapsed, gpu, gap = map(sum, zip(*(r[stage] for r in totals), strict=True))
+            if elapsed:
+                profile[stage + "_gpu_fraction"] = gpu/elapsed
+                profile[stage + "_between_buffers_fraction"] = gap/elapsed
+
     return {
+        **profile,
         "trials": len(rows),
         "prefill_positions": first["timing"]["prefill_positions"],
         "decode_positions": first["timing"]["decode_positions"],

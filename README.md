@@ -432,9 +432,12 @@ Embedding lookup, RMS norms, Q/K rotation on local layers, global attention
 without rotation, grouped-query attention, gating, residuals, SwiGLU, logit
 softcap and greedy selection all execute in Metal. Prefill skips the output
 head except at the last prompt position. The host can request logits for
-tests. Multiple dispatches share a command buffer and one completion wait.
-Each command contains up to 128 dispatches. A failed command closes the
-session before any output from that chunk can be reused.
+tests. Each command buffer holds up to 128 dispatches. The driver
+commits up to eight buffers in order on one Metal queue before waiting
+for completion. Encoding can proceed while earlier GPU work runs. The
+driver drains every committed buffer, including on a later encoding
+failure. A failed command closes the session without returning the
+chunk's result.
 
 #### Prompt batches and session memory
 
@@ -454,7 +457,9 @@ one row per SIMD group. Other supported formats use the scalar decoder.
 
 For paired single-position IQ2 and IQ3 projections, 128 threads load a
 1 to 8 KiB codebook in aligned 16-byte vectors. All eight output rows
-in the threadgroup use the same copy. This reuses the matrix scratch
+in the threadgroup use the same copy. Each lane looks up two adjacent
+256-value blocks for both rows before consuming their dot products.
+An odd last block is decoded alone. This reuses the matrix scratch
 without growing the session arena. FP32 KV retains the original reduction
 order, including scalar IQ1 and 4-bit projections.
 
@@ -477,7 +482,10 @@ comparing against the original reduction order.
 For FP16 KV decode on 128-channel heads with at least 512 visible keys
 and an aligned destination, 16 SIMD groups split a head's history.
 Each group walks every sixteenth position in the ring. Each lane reads
-four contiguous key and value components. The groups keep separate
+four contiguous key and value components. The kernel prepares four
+positions at a time, wrapping each address independently. It then
+updates the running softmax in the original stripe order. A scalar loop
+handles the last one to three positions. The groups keep separate
 float32 running maxima, softmax masses and weighted sums. After one
 threadgroup barrier, the first group rescales the partial results to the
 same maximum, adds them and normalizes once. This uses one dispatch per
@@ -735,7 +743,75 @@ toward total throughput. Missing memory counters remain unavailable.
 python -m scripts.summarize_muse_chat first.jsonl second.jsonl --interval 20 --target 10
 ```
 
-#### Single-token weight loads and long-context decode
+#### Diagnosing sustained inference
+
+Run the same prompt repeatedly in one process without reusing prefixes.
+Collect extra GPU timings in a separate diagnostic pass.
+
+```sh
+python -m scripts.measure_muse_chat "$model" --compiler "$pcc1" --context 4608 --batch-size 64 --kv-dtype f16 --repeats 3 --profile-metal < request.json > trace.jsonl
+python -m scripts.summarize_muse_chat trace.jsonl --interval 20
+```
+
+For PCC, `--profile-metal` requests the GPU start and end timestamps of
+each completed command buffer. The optional `metal_samples` array has
+one record per prefill chunk or decode step. Its position and count are
+in tokens. Only `start_ns` is a Unix timestamp for alignment with
+external samples. Elapsed time uses a steady host clock. GPU duration
+and gaps between buffers use differences on the Metal clock. These
+timings cover command execution, including any GPU scheduling stalls.
+They do not measure dedicated shader occupancy. The summary reports
+execution and gap fractions of measured submission time separately for
+each phase. It rejects mixed profiled and unprofiled trials.
+
+On an M2 Max with 96 GiB of unified memory, a diagnostic run on the
+52-layer Muse IQ2_S model repeated the 4096-token turn three times.
+Each request reset the prefix. Decode measured 11.28, 9.15 and 6.99
+tokens/s. The five complete 20-step intervals in each turn averaged
+1222, 1051 and 799 MHz on the GPU respectively, with near-full device
+utilization. GPU command execution accounted for 99.13% of decode
+submission time, with 0.0022% between buffers. These observations
+associate slower decode with lower device frequency. They do not identify
+what caused the frequency changes.
+
+The following independent runs disabled profiling and machine sampling.
+Both PCC frontends used c8bfcece5 and produced identical IR and arm64
+drivers. The reference was the unmodified Strata Glimmer 0.1.94 Metal
+binary selected by v0.2.44. The OS was macOS 27.2.1. All runs used the
+same rendered IDs, greedy sampling, one sequence, FP16 KV, 64-token
+chunks, no speculation and no prefix reuse. Each engine warmed up once
+per process and ran two short or three long turns in that process.
+The context limits were 512 and 4608. Rates divide total positions by
+total phase time. The Metal column shows PCC observed peak allocation
+and Strata startup allocation. The footprint excludes most of PCC's
+read-only GGUF mapping and includes in-flight command buffer overhead.
+
+| Prompt | Engine | Prefill tokens/s | Decode tokens/s | Process peak MiB | Metal GiB |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 203 | pcc0 | 61.78 | 7.53 | 157.22 | 11.03 |
+| 203 | pcc1 | 68.69 | 7.66 | 157.11 | 11.03 |
+| 203 | Strata | 61.38 | 5.72 | 14416.90 | 13.88 |
+| 4096 | pcc0 | 61.38 | 8.10 | 270.53 | 11.14 |
+| 4096 | pcc1 | 63.10 | 8.23 | 270.56 | 11.14 |
+| 4096 | Strata | 63.39 | 6.42 | 14422.80 | 13.93 |
+
+The pcc1 long-turn rates were 8.03, 8.22 and 8.45 tokens/s. Neither
+PCC build exceeded 10 tokens/s over a complete 20-step interval in
+these long-turn measurements. The reference CLI supplied whole-turn
+timings only. Performance differences between separate processes
+include changing system conditions.
+
+A separate run alternated the previous and new pcc1 drivers in chunks
+of 64 prompt tokens and 20 decode steps, reversing the order each time.
+At 4096 tokens prefill went from 61.45 to 62.25 tokens/s and decode
+from 8.12 to 8.37 tokens/s. Across 100 teacher-forced steps after the
+same long input, the two drivers returned identical float32 vocabulary
+rows. Both PCC builds generated the same IDs as the baseline on both
+chat turns. This checks these specific inputs. The long-turn process
+footprint was about 90 MiB higher than in the previous comparison while
+observed Metal allocation stayed at 11.14 GiB.
+
+#### Single-token weight loads and long-context decode at 2ee126f
 
 The full 52-layer Muse IQ2_S model ran on a 96 GiB M2 Max with macOS
 27.2.1. The pcc0 and native pcc1 frontends at c8bfcece5 produced

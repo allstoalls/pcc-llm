@@ -8,6 +8,7 @@ token IDs so equal answers cannot conceal different amounts of work.
 import argparse
 import hashlib
 import json
+import math
 import struct
 import subprocess
 import sys
@@ -36,8 +37,32 @@ def trajectory(ids):
     return hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids)).hexdigest()
 
 
+def gpu_sample(intervals, position, count, start_ns, elapsed_ns):
+    """Attribute elapsed time without mixing host and Metal clock epochs."""
+    if not intervals or any(not (math.isfinite(a) and math.isfinite(b) and 0 < a < b)
+                            for a, b in intervals):
+        raise RuntimeError("invalid Metal GPU timestamps")
+    busy = sum(b-a for a, b in intervals)
+    span = intervals[-1][1]-intervals[0][0]
+    return {"position": position, "count": count, "start_ns": start_ns,
+            "elapsed_ns": elapsed_ns, "gpu_ns": round(busy*1e9),
+            "between_buffers_ns": round((span-busy)*1e9), "buffers": len(intervals)}
+
+
 class TimedMuse(MetalMuse):
+    def _submit(self, tokens, mode, cancel):
+        if not self.profile_metal:
+            return super()._submit(tokens, mode, cancel)
+        pos = self.position
+        stamp = time.time_ns()
+        start = time.perf_counter_ns()
+        result = super()._submit(tokens, mode, cancel)
+        elapsed = time.perf_counter_ns()-start
+        self.metal_samples.append(gpu_sample(self.last_gpu_intervals, pos, len(tokens), stamp, elapsed))
+        return result
+
     def generate(self, tokens, count, *, cancel=None):
+        self.metal_samples = []
         self.step_ns = []
         ids = super().generate(tokens, count, cancel=cancel)
         self.trajectory = trajectory(ids)
@@ -139,7 +164,10 @@ def benchmark(pack, work, args, request, prefix):
         return
     runner, receipt = build(work, args.compiler)
     with TimedMuse(pack, [*prefix, runner], args.context, batch_size=args.batch_size, kv_dtype=args.kv_dtype) as model:
+        model.profile_metal = args.profile_metal
         for result in measure(chat, model, prompt, args.count, args.repeats, args.interval):
+            if args.profile_metal:
+                result["metal_samples"] = model.metal_samples
             yield {**result, "plan": model.plan.describe(), "build": receipt}
 
 
@@ -157,7 +185,11 @@ def main():
     parser.add_argument("--interval", type=int, default=20)
     parser.add_argument("--peak-memory", action="store_true",
                         help="include macOS engine peak footprint over startup, warmup and all turns")
+    parser.add_argument("--profile-metal", action="store_true",
+                        help="collect GPU time per PCC submission in a separate diagnostic run")
     args = parser.parse_args()
+    if args.profile_metal and args.strata:
+        parser.error("--profile-metal requires the native PCC runner")
     if args.peak_memory and sys.platform != "darwin":
         parser.error("--peak-memory requires macOS /usr/bin/time")
     request = json.load(sys.stdin)

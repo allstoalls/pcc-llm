@@ -2,6 +2,7 @@
 
 import pytest
 
+from scripts.measure_muse_chat import gpu_sample
 from scripts.summarize_muse_chat import summarize
 
 
@@ -38,3 +39,31 @@ def test_external_totals_without_step_samples():
 def test_refuse_unmatched_trials(change):
     with pytest.raises(ValueError):
         summarize([trial(50), {**trial(50), **change}])
+
+
+def test_profile_groups_by_position_and_keeps_clock_epochs_separate():
+    row = trial(50)
+    row["metal_samples"] = [
+        gpu_sample([(1, 1.25), (1.5, 1.75)], 0, 9, 10**18, 10**9),
+        gpu_sample([(2, 2.5)], 9, 1, 10**18, 10**9),
+        *(gpu_sample([(3, 3.75)], p, 1, 10**18, 10**9) for p in (10, 11, 12)),
+    ]
+    summary = summarize([row, row])
+    assert summary["prefill_gpu_fraction"] == 0.5
+    assert summary["prefill_between_buffers_fraction"] == 0.125
+    assert summary["decode_gpu_fraction"] == 0.75
+    assert summary["decode_between_buffers_fraction"] == 0
+    with pytest.raises(ValueError, match="inconsistent"):
+        summarize([row, trial(50)])
+    row["metal_samples"].pop()
+    with pytest.raises(ValueError, match="incomplete"):
+        summarize([row])
+    row["metal_samples"][0]["count"] = 11
+    with pytest.raises(ValueError, match="positions"):
+        summarize([row])
+
+
+@pytest.mark.parametrize("times", [[], [(0, 1)], [(1.1, 1)], [(1, float("nan"))]])
+def test_invalid_gpu_timestamps(times):
+    with pytest.raises(RuntimeError, match="timestamps"):
+        gpu_sample(times, 0, 1, 0, 1)

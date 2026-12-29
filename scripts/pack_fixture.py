@@ -80,8 +80,9 @@ def packed_block(rng, code):
     raise ValueError(code)
 
 
-def muse_image(layers=2, head_size=64, *, paired_kv=False, context=8, window=2):
-    width = 256
+def muse_image(layers=2, head_size=64, *, paired_kv=False, context=8, window=2, width=256):
+    if width <= 0 or width % 256:
+        raise ValueError("fixture width must contain whole 256-value blocks")
     meta = {
         "general.architecture": "muse-glimmer",
         "muse-glimmer.block_count": layers, "muse-glimmer.context_length": context,
@@ -98,7 +99,7 @@ def muse_image(layers=2, head_size=64, *, paired_kv=False, context=8, window=2):
     tensors = []
 
     def weight(name, rows, code):
-        data = b"".join(packed_block(rng, code) for _ in range(rows))
+        data = b"".join(packed_block(rng, code) for _ in range(rows * (width // 256)))
         tensors.append((name + ".weight", (rows, width), code, data))
 
     def norm(name, n):

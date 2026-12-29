@@ -146,6 +146,37 @@ def test_muse_resident(tmp_path):
         assert actual_id == expected_id
         assert actual == pytest.approx(expected, abs=0.002)
 
+    # Three 256-value blocks cover a pair and a tail. Force multiple
+    # queue drains and exercise all three response modes with timestamps.
+    path.write_bytes(muse_image(layers=3, width=768, head_size=128))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(muse_metal.MusePlan, "group_limit", 3)
+        with open_pack(path) as pack, MetalMuse(pack, runner, 8, batch_size=4) as traced:
+            expected = traced.prefill(tokens, logits=True)
+            assert not traced.last_gpu_intervals
+            traced.reset()
+            traced.profile_metal = True
+            for mode in (0, 1, 2):
+                previous = traced.command_buffers
+                if mode == 0:
+                    traced.prefill(tokens[:6], project_last=False)
+                elif mode == 1:
+                    traced.step(tokens[6])
+                else:
+                    assert traced.step(tokens[7], logits=True) == expected
+                intervals = traced.last_gpu_intervals
+                # The six-token prefill submits chunks of four and two.
+                # The driver exposes the intervals for the last chunk.
+                submissions = 2 if mode == 0 else 1
+                assert len(intervals) > 8
+                assert submissions*len(intervals) == traced.command_buffers-previous
+                assert all(0 < a < b for a, b in intervals)
+                assert traced.memory()["metal_allocated_bytes"] > 0
+            traced.profile_metal = False
+            traced.reset()
+            assert traced.prefill(tokens, logits=True) == expected
+            assert not traced.last_gpu_intervals
+
     # Exercise both halves of each panel, an odd tail, the first decode
     # and a wrap with a nonzero starting position. Keep the KV dtype fixed.
     path.write_bytes(muse_image(layers=3, head_size=128, context=140, window=37))
