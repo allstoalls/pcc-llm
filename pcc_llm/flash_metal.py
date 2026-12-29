@@ -122,8 +122,9 @@ class FlashSession:
         n, pos = len(ids), len(self.tokens)
         end = pos+n
         wide = n >= 2048
-        pipeline = wide and self.cache.capacity >= 2*384
-        dev.begin_tile(n, prefetch=pipeline)
+        # Intermediate tiles can reuse filesystem pages across layers
+        # and batches. Direct reads keep long and sparse requests bounded.
+        dev.set_direct(wide or n <= 64)
         op("embed", (20, n, 1), 256, a.tokens, a.h, a.ffn)
         # Only the requested 10 KiB rows of the 1.23 GiB table are needed.
         dev.run(sorted((self.layout.embedding+t*10240, 2, a.tokens*4+i*10240, 10240)
@@ -166,24 +167,14 @@ class FlashSession:
         # with the first half of i+1. Only router IDs cross the device boundary.
         pending, slot_ids, early = [], b"", 0
         owner = 0
-        slots = ()
         next_rows = None
         for layer, ratio in enumerate(RATIOS):
             prefix = f"blk.{layer}."
-            # Large tiles usually select most experts. Reserve the next
-            # bank before submitting the previous FFN and current router.
-            # Their slots cannot be recycled until this submission retires.
-            # Leave the final two four-layer index groups demand-loaded
-            # so decode starts with the hot experts rather than guesses.
-            # Use the preceding layer's coverage as a bandwidth guard.
-            # A sparse tile remains on the selected-expert path.
-            ahead = (pipeline and not pending and layer < INDEX_SOURCES[-2]
-                     and (not layer or len(set(slots)) >= 192))
-            reads = self.cache.prefetch(layer, slots) if ahead else list(pending)
+            reads = list(pending)
             # Engram layer 1 releases the row buffer before layer 2.
             # Spread the 24 rows per token for layer 14 across layers
             # 2..13 instead of stalling on one large random read burst.
-            if pipeline:
+            if wide:
                 if layer == 0:
                     reads += sorted(self.layout.engram_reads(1, self.tokens, ids, a.rows*4))
                 elif 2 <= layer < 14:
@@ -231,7 +222,7 @@ class FlashSession:
                 rotate(a.index_q, a.index_q, 32, 2, dim=128)
                 op("index_score", ((end//ratio+3)//4, n, 1), 128, a.index[owner],
                    a.index_q, a.index_w, a.scores, pos, ratio, self.context)
-                op("index_top", (1, n, 1), 32, a.scores, a.indices, pos, ratio, self.context)
+                op("index_top", (1, n, 1), 256, a.scores, a.indices, pos, ratio, self.context)
             kind, heads = ("attention_tile", 16) if n >= 8 else ("attention", 64)
             op(kind, (heads, n, 1), 256, a.query, raw, a.latent.get(owner, 0),
                a.heads, w("attn_sinks"), pos, ratio, a.ring, a.indices)
@@ -242,7 +233,7 @@ class FlashSession:
             hc("ffn", a.att, a.ffn)
             dense("ffn_gate_inp", a.x, a.routing, 5120, 384, f32=True)
             op("routes", (1, n, 1), 32, a.routing, weights[prefix+"exp_probs_b.bias"], a.chosen, a.gain)
-            if pipeline and reads and not pending:
+            if wide and reads and not pending:
                 early = len(dev.ops)//128
             chosen = dev.run(reads, slot_ids, a.chosen, out=a.chosen, count=n*6, early=early)
             experts = [int(x) for x in struct.unpack(f"<{n*6}f", chosen)]
@@ -264,11 +255,19 @@ class FlashSession:
             order, waves = route_waves(slots, loads, width)
             slot_ids = struct.pack(f"<{len(slots)+len(order)}f", *slots, *order)
             early, pending = 0, []
-            for first, length, incoming in waves:
+            for wave, (first, length, incoming) in enumerate(waves):
                 if incoming:
                     early = len(dev.ops)//128
                     if len(waves) > 2:
+                        # Let the filesystem retain the second batch.
+                        # The hottest experts usually stay in our slots
+                        # and the cold tail sees little reuse in decode.
+                        warm = wide and wave == 2
+                        if warm:
+                            dev.set_direct(False)
                         dev.run(incoming, slot_ids, a.chosen, early=early)
+                        if warm:
+                            dev.set_direct(True)
                         early, slot_ids = 0, b""
                     else:
                         pending = incoming

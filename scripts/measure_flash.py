@@ -8,6 +8,7 @@ import statistics
 import time
 from pathlib import Path
 
+from pcc_llm.flash_layout import EXPERT_BYTES
 from pcc_llm.flash_metal import FlashSession
 from pcc_llm.flash_tokenizer import FlashTokenizer
 from pcc_llm.muse_driver import flash_runner
@@ -24,11 +25,16 @@ def measure(session, ids, count, steps, reference=None, *, trace=None):
             trace.append({"first": max(range(len(scores)), key=scores.__getitem__),
                           "sha256": hashlib.sha256(scores.tobytes()).hexdigest()})
 
+    device = session.device
+    transferred, concurrent = device.expert_bytes, device.overlapped_bytes
+    initial_misses = session.cache.misses
     start = time.perf_counter()
     logits = session.append(ids[:count])
     prefill = time.perf_counter()-start
     record(logits)
-    cold = session.cache.misses
+    cold = session.cache.misses-initial_misses
+    loaded = device.expert_bytes-transferred
+    overlapping = device.overlapped_bytes-concurrent
     prefetched = getattr(session.cache, "prefetched", 0)
     useful = getattr(session.cache, "useful", 0)
     times = []
@@ -44,8 +50,10 @@ def measure(session, ids, count, steps, reference=None, *, trace=None):
         "gen_tokens": steps, "gen_tps": steps/sum(times), "gen_first_ms": times[0]*1000,
         "gen_steady_tps": (steps-1)/sum(times[1:]) if steps > 1 else None,
         "prefill_prefetched": prefetched, "prefill_prefetch_used": useful,
-        "prefill_loads": cold + prefetched - useful,
-        "prefill_misses": cold, "gen_misses": session.cache.misses-cold,
+        "prefill_loads": loaded//EXPERT_BYTES,
+        "prefill_expert_bytes": loaded, "prefill_overlapped_bytes": overlapping,
+        "gen_expert_bytes": device.expert_bytes-transferred-loaded,
+        "prefill_misses": cold, "gen_misses": session.cache.misses-initial_misses-cold,
         "argmax_id": max(range(len(logits)), key=logits.__getitem__),
     }
     if reference is not None:

@@ -1,4 +1,4 @@
-"""Flash 1214 storage, routing, text and benchmark contracts without a GPU."""
+"""Flash 1214 storage, routing, text, benchmarks and Metal contracts."""
 
 import random
 import struct
@@ -101,13 +101,21 @@ def test_teacher_forcing_and_greedy_stop():
 
     def append(ids):
         seen.append(ids)
+        session.cache.misses += 2
+        session.device.expert_bytes += 2*EXPERT_BYTES
+        session.device.overlapped_bytes += EXPERT_BYTES
         return [0., 1., 2.] if len(seen) == 1 else [0., 2., 1.]
 
-    session = SimpleNamespace(append=append, cache=SimpleNamespace(hits=8, misses=2), context=4)
+    device = SimpleNamespace(expert_bytes=2*EXPERT_BYTES, overlapped_bytes=EXPERT_BYTES)
+    session = SimpleNamespace(append=append, cache=SimpleNamespace(hits=8, misses=2),
+                              device=device, context=4)
     stats = measure(session, [1, 2, 3, 4], 2, 2,
                     {"frontier_tokens": 2, "logits": [0., 1., 2.], "argmax_id": 2})
     assert seen == [[1, 2], [3], [4]]
     assert stats["logit_correlation"] == 1 and stats["gen_tokens"] == 2
+    assert stats["prefill_loads"] == stats["prefill_misses"] == 2
+    assert stats["prefill_overlapped_bytes"] == EXPERT_BYTES
+    assert stats["gen_expert_bytes"] == 4*EXPERT_BYTES and stats["gen_misses"] == 4
     session.tokens = []
     seen.clear()
     ids, stats = FlashSession.generate(session, [1, 2], 2)
@@ -122,7 +130,8 @@ def test_measure_records_the_frontier_and_every_continuation():
 
     outputs = [array("f", values) for values in ([2., 0.], [0., 1.], [0., 3.])]
     session = SimpleNamespace(append=lambda ids: outputs[ids[0]],
-                              context=3, cache=SimpleNamespace(misses=0))
+                              context=3, cache=SimpleNamespace(misses=0),
+                              device=SimpleNamespace(expert_bytes=0, overlapped_bytes=0))
     trace = []
     measure(session, [0, 1, 2], 1, 2, trace=trace)
     assert [x["first"] for x in trace] == [0, 1, 1]
@@ -191,9 +200,12 @@ def test_stream_mixed_blocks_and_short_read(tmp_path):
                 if reference is None:
                     reference = out
                 assert out == reference
+            assert device.expert_bytes == 3*EXPERT_BYTES
+            assert device.overlapped_bytes == 0
             path.write_bytes(b"short")
             with pytest.raises(RuntimeError, match="status 15"):
                 device.run([(0, 1, 0, 512)])
+            assert device.expert_bytes == 3*EXPERT_BYTES
         finally:
             device.close()
 
@@ -325,8 +337,8 @@ def test_engram_prefetch_schedule_and_sparse_fallback():
     batch = 2048
     arena = Arena(batch, batch)
     received = Counter()
-    expert_layers = set()
-    cache = SlotCache(None, 768*EXPERT_BYTES, batch)
+    requested = Counter()
+    cache = SlotCache(None, 384*EXPERT_BYTES, batch)
     cache.table = SimpleNamespace(spans=lambda layer, i: [
         SimpleNamespace(offset=(layer*384+i)*EXPERT_BYTES, size=EXPERT_BYTES)])
 
@@ -335,16 +347,22 @@ def test_engram_prefetch_schedule_and_sparse_fallback():
             self.ops = bytearray()
             self.layer = 0
 
-        def begin_tile(self, n, prefetch):
-            assert prefetch and n == batch
+        def set_direct(self, direct):
+            self.direct = direct
 
         def add(self, name, grid, threads, *args):
             self.ops.extend(bytes(128))
 
         def run(self, reads=(), upload=b"", at=0, out=0, count=0, early=0):
             for offset, buf, dst, length in reads:
-                if buf == 1 and early and count:
-                    expert_layers.add(offset//(384*EXPERT_BYTES))
+                if buf == 1:
+                    layer, expert = divmod(offset//EXPERT_BYTES, 384)
+                    assert layer == self.layer-1 and early
+                    assert 0 <= dst < 384*EXPERT_BYTES
+                    requested[layer, expert] += 1
+                    if not self.direct:
+                        assert early == 2 and count == 0
+                        assert layer != 20
                 if buf == 2 and length == 264:
                     received[self.layer] += 1
                     assert early == len(self.ops)//128
@@ -352,8 +370,9 @@ def test_engram_prefetch_schedule_and_sparse_fallback():
                     assert dst == arena.rows*4+(start+received[self.layer]-1)*264
             self.ops.clear()
             if count == 6*batch:
-                # Dense throughout, except for one sparse router. Its
-                # successor must be demand-loaded even with ample slots.
+                # A sparse router must never trigger a bank load, even
+                # when the previous and following routers are dense.
+                assert self.direct
                 limit = 6 if self.layer == 20 else 384
                 self.layer += 1
                 return struct.pack(f"<{count}f", *(i % limit for i in range(count)))
@@ -368,35 +387,34 @@ def test_engram_prefetch_schedule_and_sparse_fallback():
     model.layout = SimpleNamespace(embedding=0, dense=defaultdict(int), engram_reads=rows)
     model._tile([0]*batch, False)
     assert received == {0: 24*batch, **dict.fromkeys(range(2, 14), 2*batch)}
-    assert expert_layers == set(range(32)) - {21}
+    assert requested == {(layer, i): 1 for layer in range(40)
+                         for i in range(6 if layer == 20 else 384)}
+    assert cache.misses == len(requested)
 
 
-def test_next_layer_reads_keep_pending_slots_live_and_count_unused_predictions():
-    cache = SlotCache(None, 768*EXPERT_BYTES, 4096)
-    cache.table = SimpleNamespace(spans=lambda layer, i: [
-        SimpleNamespace(offset=(layer*384+i)*EXPERT_BYTES, size=EXPERT_BYTES)])
-    assert len(cache.prefetch(0, [])) == 384
-    active, reads = cache.plan(0, list(range(300))*8, 0)
-    assert not reads and cache.misses == cache.useful == 300
-    assert cache.hits == 2100 and cache.prefetched == 384
-    assert len(cache.prefetch(1, active)) == 384
-    next_ids, reads = cache.plan(1, list(range(384)), 0)
-    assert not reads and not set(active).intersection(next_ids)
-    # Every slot has data. The bank still in use must survive the next
-    # replacement even when the other bank must be entirely recycled.
-    jobs = cache.prefetch(2, next_ids)
-    assert len(jobs) == 384
-    assert {j[2]//EXPERT_BYTES for j in jobs}.isdisjoint(next_ids)
-    assert all(cache.live[1, i] == slot for i, slot in enumerate(next_ids))
-    assert cache.prefetch(2, next_ids) == []
-    assert cache.prefetched == 1152
-    cache.restart(4096)
-    assert cache.scores[2, 0] == 0
-    assert cache.scores[1, 0] > 0
-    assert cache.prefetched-cache.useful == 468
-    small = SlotCache(None, 400*EXPERT_BYTES, 4096)
-    assert small.prefetch(1, range(17)) == []
-    assert not small.live
+@pytest.mark.parametrize("missing", [0, 1, 16, 17, 32, 96, 97, 224, 225, 384])
+def test_wide_reads_are_disjoint_and_follow_confirmed_routes(missing):
+    # Repeat a few experts heavily and interleave resident routes.
+    slots = list(range(384))+list(range(8))*53+list(range(128))*3
+    rng = random.Random(missing)
+    rng.shuffle(slots)
+    absent = set(rng.sample(range(384), missing))
+    reads = [(j+slot*EXPERT_BYTES, 1, j+slot*EXPERT_BYTES, 16)
+             for slot in absent for j in (0, 16, 32)]
+    order, waves = route_waves(slots, reads, 16)
+    assert sorted(i for i in order if i >= 0) == list(range(len(slots)))
+    assert sorted(read for _, _, jobs in waves for read in jobs) == sorted(reads)
+    seen = set()
+    for index, (first, n, jobs) in enumerate(waves):
+        destinations = {j[2]//EXPERT_BYTES for j in jobs}
+        used = {slots[i] for i in order[first:first+n] if i >= 0}
+        assert used == (destinations if index else set(slots)-absent)
+        assert not used.intersection(seen)
+        seen.update(used)
+        assert n % 16 == 0 and (index == 0 or n > 0)
+    assert seen == set(slots)
+    if missing == 384:
+        assert [len(jobs)//3 for _, _, jobs in waves] == [0, 16, 80, 128, 160]
 
 
 def test_wide_strips_never_mix_experts_and_fit_in_arena():
@@ -445,5 +463,33 @@ def test_grouped_attention_reuses_kv_without_changing_the_reduction(tmp_path):
             result = device.run(upload=queries*2, count=n*2)
             assert result[:4*n] == result[4*n:]
             assert result[:4*n] != queries
+        finally:
+            device.close()
+
+
+@pytest.mark.metal
+def test_parallel_index_cutoff_keeps_order_and_ties(tmp_path):
+    from pcc_llm import flash_kernels
+    from pcc_llm.flash_stream import FlashDevice
+
+    path = tmp_path/"scores"
+    path.write_bytes(bytes(4096))
+    rng = random.Random(512)
+    with path.open("rb") as stream:
+        file = SimpleNamespace(stream=stream, size=4096)
+        device = FlashDevice(file, (4096, 4096, 32768), flash_kernels.source(), ["index_top"])
+        try:
+            for n, ratio in ((513, 1), (1025, 2), (2304, 2), (4097, 1), (4608, 1)):
+                # Include positive, negative and repeated scores across
+                # SIMD group boundaries and in the last partial group.
+                values = [rng.randrange(-8, 9) for _ in range(n)]
+                if n == 513:
+                    values = [-1]*n
+                cutoff = sorted(values, reverse=True)[511]
+                expected = [i for i, v in enumerate(values) if v > cutoff]
+                expected.extend(i for i, v in enumerate(values) if v == cutoff)
+                device.add("index_top", (1, 1, 1), 256, 0, 4608, n*ratio-1, ratio, 4608)
+                out = device.run(upload=struct.pack(f"<{n}f", *values), out=4608, count=512)
+                assert list(struct.unpack("<512f", out)) == expected[:512]
         finally:
             device.close()

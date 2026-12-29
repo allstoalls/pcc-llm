@@ -17,6 +17,7 @@ class FlashDevice:
         self.timeout = timeout
         self.keys = {name: i for i, name in enumerate(names)}
         self.ops = bytearray()
+        self.expert_bytes = self.overlapped_bytes = 0
         self.stack = ExitStack()
         with ExitStack() as guard:
             guard.callback(self.stack.close)
@@ -41,11 +42,8 @@ class FlashDevice:
             fcntl.fcntl(fd, fcntl.F_RDAHEAD, 0)
             guard.pop_all()
 
-    def begin_tile(self, count, *, prefetch=False):
-        # The inherited descriptor shares these flags. Bypass the extra
-        # filesystem working set for full bank transfers and sparse reads.
-        # Intermediate prompt sizes can reuse pages across demand waves.
-        direct = prefetch or count <= 64
+    def set_direct(self, direct):
+        """Switch the private shared descriptor only between commands."""
         if direct != self.direct:
             import fcntl
             fcntl.fcntl(self.fd, fcntl.F_NOCACHE, int(direct))
@@ -102,10 +100,19 @@ class FlashDevice:
             raise ValueError("oversized Flash command")
         data = bytearray(struct.pack("<7q", len(reads), len(self.ops) // 128,
                                      at * 4, len(upload), out * 4, count * 4, early))
+        expert_bytes = 0
         for item in reads:
             data.extend(struct.pack("<4q", *item))
+            if item[1] == 1:
+                expert_bytes += item[3]
         data.extend(self.ops)
         data.extend(upload)
         self.ops.clear()
         self._write(data)
-        return self._read(count * 4)
+        result = self._read(count * 4)
+        # Count completed commands only. An independent prefix permits
+        # overlap but does not imply that all I/O latency was hidden.
+        self.expert_bytes += expert_bytes
+        if early:
+            self.overlapped_bytes += expert_bytes
+        return result

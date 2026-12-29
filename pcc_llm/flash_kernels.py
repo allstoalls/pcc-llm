@@ -523,15 +523,30 @@ kernel void index_top(ARGS) {
     if(n<=512) return;
     auto x=a+p[0]+g.y*p[4];
     auto y=a+p[1]+g.y*512;
+    // At most 4,608 positions. Load each key once and split the 32
+    // threshold votes across eight SIMD groups. Zero sorts below every
+    // finite score and cannot contribute to any nonzero candidate.
+    uint keys[18];
+    #pragma unroll
+    for(uint j=0;j<18;j++) {
+        uint i=tid+256*j;
+        uint u=i<n ? as_type<uint>(x[i]) : 0;
+        keys[j]=i<n ? u ^ ((u>>31) ? 0xffffffffu : 0x80000000u) : 0;
+    }
+    threadgroup uint votes[8];
     uint threshold=0;
     for(uint bit=0x80000000u;bit;bit>>=1) {
         uint candidate=threshold|bit, hits=0;
-        for(uint i=lane;i<n;i+=32) {
-            uint u=as_type<uint>(x[i]);
-            hits+=((u ^ ((u>>31) ? 0xffffffffu : 0x80000000u))>=candidate);
-        }
-        if(simd_sum(hits)>=512) threshold=candidate;
+        #pragma unroll
+        for(uint j=0;j<18;j++) hits+=keys[j]>=candidate;
+        hits=simd_sum(hits);
+        if(!lane) votes[sg]=hits;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if(simd_sum(lane<8 ? votes[lane] : 0u)>=512) threshold=candidate;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    // Retain the exact order of earlier positions within each pass.
+    if(sg) return;
     uint offset=0;
     for(uint pass=0;pass<2;pass++) {
         for(uint i=0;i<n;i+=32) {

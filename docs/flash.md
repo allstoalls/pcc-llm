@@ -84,24 +84,31 @@ to float32 and retain the original accumulation and routing order.
 
 ### SSD scheduling
 
-For tiles of at least 2,048 positions and a budget of at least 768 slots,
-the driver can load an expert bank while Metal runs the preceding FFN
-and current attention and router. The host reserves disjoint slots before
-dispatch. It waits for both reads and GPU work before reusing any of them.
-There is no extra layer buffer outside the expert budget.
+Each layer returns six expert IDs per token before the host requests
+any expert weights. The cache pins every selected slot until the GPU
+finishes that layer. For large tiles, the host groups routes by slot
+and ranks missing slots by the number of 16-route strips they serve.
 
-The first layer starts the pipeline. Later layers skip speculative reads
-if the previous layer used fewer than half its experts or demand reads
-are pending. The final eight layers use only selected experts to leave
-hot weights in the cache for decode. Engram layer 1 rows are read during
-layer 0. Layers 2 through 13 share the work of reading the second
-Engram table into the same buffer for layer 14. Smaller prompts keep
-their router-driven schedule.
+At 2,048 positions or more, the shared FFN and resident experts can run
+while the first group loads. The first two groups split the busiest 32
+slots between them. The second also includes the next 64. Subsequent
+groups cover the next 128 and the remainder. Each group reads into slots
+disjoint from the work already submitted. A barrier protects each first
+use. The GPU reduces contributions in the original top-six order.
 
-The host bypasses filesystem caching during this pipeline and for tiles
-of at most 64 tokens.
-During single-token decode it splits each missing matrix into reads of
-at most 2 MiB. In a large prompt, expert popularity combines the last
+The host bypasses the filesystem cache for these long tiles except for
+the second group. Frequently reused weights can stay in the expert
+cache. The second group includes weights that may be evicted before
+decode but can still benefit from filesystem reuse. The OS controls how
+long these pages stay cached. Tiles of at most 64 positions use direct
+reads. Single-token decode splits each missing matrix into requests of
+at most 2 MiB.
+
+Engram rows are known from the input IDs alone. For long tiles, layer 0
+reads the rows for layer 1. Layers 2 through 13 share the work of reading
+rows for layer 14. Both tables use the same destination buffer.
+
+In a large prompt, expert popularity combines the last
 192 tokens with the full history of that tile. The prompt vote is capped
 at the equivalent of 64 recent tokens. This lets the continuation change
 which experts remain resident.
@@ -109,6 +116,8 @@ which experts remain resident.
 The four residual streams use the previous sublayer's pre-mix. Attention
 combines a causal 128-position window with shared compressed KV. An index
 selects 512 compressed positions once the visible prefix exceeds that size.
+Eight SIMD groups share the radix search for the cutoff. A single group
+then writes the selected positions in the original order, including ties.
 The window includes extra rows for in-flight prefill queries. The first
 member of an incomplete compression pair survives a batch boundary.
 KV values are already BF16-rounded. Storing their high words halves
@@ -154,12 +163,14 @@ records the prompt frontier and all 100 continuation positions. Compare
 traces only for identical inputs. Digest calculation is outside the timed
 intervals and can affect the pauses between steps.
 
-Read `prefill_loads` for the number of expert transfers, including
-speculation. `prefill_prefetched` counts slots read ahead and
-`prefill_prefetch_used` counts those used before the prompt finished.
-The first request for a prefetched expert still counts as a logical
-`prefill_misses` entry, so summing misses and prefetches would double
-count useful reads.
+The benchmark counts expert bytes in completed device commands. Divide
+`prefill_expert_bytes` or `gen_expert_bytes` by 9,953,280 for complete slot
+transfers. `prefill_loads` already reports this count for the prompt.
+`prefill_overlapped_bytes` counts bytes submitted with independent GPU
+work. It cannot tell how much read latency was hidden. The older speculative
+counters `prefill_prefetched` and `prefill_prefetch_used` stay at zero when
+every read follows the actual route. Filesystem caching affects physical
+disk traffic.
 
 ## Local measurements
 
@@ -176,21 +187,24 @@ differently to footprint and RSS.
 
 | Engine | Prefill tokens/s | Decode tokens/s | Peak footprint | Maximum RSS | Both runs, prefill / decode |
 | --- | ---: | ---: | ---: | ---: | --- |
-| pcc-llm 7e8eefd | 33.60 | 4.76 | 21.51 GiB | 28.22 GiB | 36.36 / 4.68 and 31.23 / 4.84 |
-| pcc-llm with prefetch | 44.13 | 4.42 | 21.52 GiB | 28.22 GiB | 44.96 / 4.32 and 43.33 / 4.52 |
-| ds4 f2593ef | 55.95 | 3.54 | 22.09 GiB | 29.92 GiB | 53.28 / 3.38 and 58.91 / 3.71 |
+| pcc-llm 416eede | 44.44 | 4.38 | 21.52 GiB | 28.22 GiB | 43.82 / 4.25 and 45.07 / 4.52 |
+| pcc-llm routed reads | 40.31 | 4.68 | 21.52 GiB | 28.22 GiB | 42.31 / 4.64 and 38.50 / 4.72 |
+| ds4 f2593ef | 59.43 | 3.72 | 22.09 GiB | 29.91 GiB | 62.66 / 3.70 and 56.51 / 3.74 |
 
-Compared with 7e8eefd, prefill improved 31.4% and decode declined 7.1%.
-Combined phase time fell from 142.9 to 115.5 seconds. The original ds4
-engine still led on prompt processing, while pcc-llm decoded faster than
-ds4. These measurements cover one machine and one input sequence.
+Decode improved 6.8% over 416eede and ran 25.8% faster than ds4. Prefill
+slowed by 9.3% versus 416eede and trailed ds4 by 32.2%. For this prompt
+and 100 steps, the two phases together took 123.0 seconds on average,
+up from 115.0 seconds. The previous version could start reading entire
+expert banks before the router finished. Waiting for confirmed routes
+reduces unnecessary reads at the cost of that head start.
 
-Prefetch costs SSD bandwidth. In this case 9,548 of 12,288 prefetched
-experts were used in prefill. Demand loads brought the total to 14,792
-expert transfers versus 12,052 previously. The additional 2,740 reads
-amount to 25.40 GiB of requested expert data. Physical disk traffic
-depends on filesystem caching. Both pcc-llm versions missed the expert
-cache 3,178 times during the 100 decode steps.
+The new schedule transferred 12,052 experts during prefill, exactly the
+number of distinct layer and expert pairs selected. The previous version
+transferred 14,792, including 2,740 unused predictions. Requested expert
+data fell from 137.12 to 111.72 GiB. Decode needed 3,178 loads in both
+versions. A replay of the same routes with 100 variations of recent
+access bonuses and history weights found no improvement in miss count
+over the existing retention rule.
 
 The pcc-llm versions produced identical float32 logit digests over
 129,280 entries at all 101 positions. At the prompt frontier both
@@ -198,7 +212,13 @@ pcc-llm and ds4 ranked token 80846 first, with a logit correlation
 of 0.99802. Only the pcc-llm versions were compared for bitwise
 identity across the continuation.
 
-Three short greedy chat answers also matched the saved ds4 outputs.
+A separate 4,096-token chat prompt asked for the remaining inventory
+after selling 99 items from 43 boxes of 17 items each. Both pcc-llm versions
+returned 632 and included the calculation despite a digits-only request.
+All 15 logit digests matched. Greedy decode took 14 steps at 2.33 and
+2.37 tokens/s respectively. Generation rates vary with the routed workload.
+
+Three short greedy chat answers also matched ds4.
 The questions covered multiplication and geography in Chinese, a Python
 list comprehension and a division word problem. These regression checks
 do not establish general quality. For the prior release's separate

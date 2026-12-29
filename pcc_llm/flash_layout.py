@@ -156,8 +156,7 @@ class SlotCache:
         self.live = {}
         self.scores = Counter()
         self.heap = []
-        self.hits = self.misses = self.prefetched = self.useful = 0
-        self.speculative = set()
+        self.hits = self.misses = 0
 
     def restart(self, length):
         """Rebase resident popularity before position numbers restart at zero."""
@@ -166,20 +165,17 @@ class SlotCache:
         # prompt, but let two new uses displace a low-frequency incumbent.
         # Bound prior popularity so the new sequence can change the mix.
         self.scores = Counter({k: min(4.0, max(1.5, self.scores[k]*factor))
-                               for k in self.live if k not in self.speculative})
-        self.speculative.clear()
+                               for k in self.live})
         self.heap = [(self.scores[k], -1, k) for k in self.live]
         heapq.heapify(self.heap)
 
-    def _stage(self, requested, protected=()):
+    def _stage(self, requested):
         """Install missing slots. Submitted reads must finish before use.
 
-        Retain the current GPU wave and all requested slots, even those
-        already resident. Restore temporarily excluded heap entries after
-        the last eviction, before assigning the next layer.
+        The previous wave has retired. Keep every requested slot pinned
+        until the last eviction, including hits later in the iteration.
         """
         reads = []
-        held = []
         for key in requested:
             if key in self.live:
                 continue
@@ -191,10 +187,8 @@ class SlotCache:
                     score, _, victim = entry
                     if victim not in self.live or score != self.scores[victim]:
                         continue
-                    if victim in requested or self.live[victim] in protected:
-                        held.append(entry)
+                    if victim in requested:
                         continue
-                    self.speculative.discard(victim)
                     slot = self.live.pop(victim)
                     break
             self.live[key] = slot
@@ -202,41 +196,15 @@ class SlotCache:
             for span in self.table.spans(*key):
                 reads.append((span.offset, 1, dst, span.size))
                 dst += span.size
-            # Demand loads are inserted by plan with their updated score.
-            # Admit predictions only after all victims have been chosen.
-            if key in self.speculative:
-                held.append((self.scores[key], -1, key))
-        for entry in held:
-            heapq.heappush(self.heap, entry)
         return reads
-
-    def prefetch(self, layer, protected):
-        """Use free or cold slots for the next layer inside the same budget."""
-        pins = set(protected)
-        if self.capacity < 384+len(pins):
-            return []
-        requested = dict.fromkeys((layer, i) for i in range(384))
-        new = requested.keys() - self.live.keys()
-        self.speculative.update(new)
-        reads = self._stage(requested, pins)
-        self.prefetched += len(new)
-        return sorted(reads)
 
     def plan(self, layer, ids, position):
         if any(not 0 <= i < 384 for i in ids):
             raise ValueError("invalid routed expert")
         counts = Counter((layer, i) for i in ids)
-        # A transfer made early is still a physical load. Count the first
-        # use as a logical miss, and report wasted reads separately.
-        used = 0
-        if self.speculative:
-            useful = self.speculative.intersection(counts)
-            self.speculative.difference_update(useful)
-            used = len(useful)
-            self.useful += used
         missed = sum(key not in self.live for key in counts)
-        self.hits += len(ids)-missed-used
-        self.misses += missed+used
+        self.hits += len(ids)-missed
+        self.misses += missed
         reads = self._stage(counts) if missed else []
         # A large prompt should not drown out the continuation. Mix
         # global frequency with the last 192 positions and cap the total
@@ -285,10 +253,19 @@ def route_waves(slots, loads, width=1):
     waves = [(0, len(order), [])]
     count = min(8, (len(cold)+15)//16)
     ranked = sorted(cold, key=lambda slot: -len(groups[slot]))
-    for j in range(count):
+    if width == 16 and count > 1:
+        # Split the busiest slots between the first two waves so
+        # neither exhausts the work that hides the following reads.
+        batches = [ranked[:32:2], ranked[1:32:2]+ranked[32:96],
+                   ranked[96:224], ranked[224:]]
+    else:
+        batches = [ranked[j::count] for j in range(count)]
+    for group in batches:
+        if not group:
+            continue
         first = len(order)
         reads = []
-        for slot in ranked[j::count]:
+        for slot in group:
             order.extend(groups[slot])
             reads.extend(cold[slot])
         waves.append((first, len(order)-first, sorted(reads)))
