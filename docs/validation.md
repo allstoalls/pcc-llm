@@ -12,6 +12,14 @@ Choose the revision and prerequisites for the path under test.
 - [Dense checkpoint and tokenizer fixtures](coder-reference.md)
 - [External Strata protocol](strata.md#model-coverage)
 
+## Source overrides for compiler development
+
+The [installed wheel](../README.md#install) supplies the compiler and its
+Python modules. To work on PCC itself, set `PYTHONPATH` to the repository
+root that contains `pcc/__init__.py`. The `--compiler` argument of the
+Muse benchmark accepts the path to the executable file, or `pcc1` when
+the matching executable is on `PATH`. Keep both at the same revision.
+
 ## Host and device checks
 
 Set `PYTHONPATH` to a compatible PCC source checkout. The default host checks install the source

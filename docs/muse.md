@@ -25,22 +25,33 @@ vocabulary, merges and [Meta's 1.5 chat template](https://huggingface.co/meta-mo
 
 ## Build the driver
 
-The generation commands use PCC to build a native driver. The following
-setup checks out the revision used for the [published measurements](muse-validation.md#muse-metal-results).
-If you already have a compatible PCC tree, use its path instead.
+Use the [installation steps](../README.md#install) to install PCC in the
+same Python environment as pcc-llm. If you have a local macOS arm64
+candidate wheel, replace the final install command with the following,
+using the actual path to the wheel.
 
 ```sh
-git clone https://github.com/allstoalls/pcc.git ../pcc
-git -C ../pcc switch --detach c8bfcece5601b0d908747e6e6917b439f39ce545
-export PYTHONPATH="$(cd ../pcc && pwd)"
+python -m pip install /path/to/python_cc-0.1.8-py3-none-macosx_12_0_arm64.whl '.[compiler]'
+python -c 'import pcc; print(pcc.__file__)'
+command -v pcc1
 ```
 
-Each invocation of the command-line example builds its own driver.
-You can also [save a driver](#reuse-a-muse-driver-from-python) for use from Python.
+The installed wheel at [d15db3988](https://github.com/allstoalls/pcc/commit/d15db3988)
+was tested with both frontends on macOS arm64. The
+[performance comparison](muse-validation.md#muse-metal-results) used a
+later compiler revision, c8bfcece5.
 
 ## Send a prompt
 
+From the pcc-llm checkout, `python -m examples.packed_model` runs
+[examples/packed_model.py](../examples/packed_model.py). Without a prompt
+it inspects the file. With `--encode-only` it tokenizes without a GPU.
+For generation it builds a driver with the host PCC API. Use the
+[pcc1 example](../README.md#run-muse-with-pcc1) to select a native
+compiler explicitly.
+
 ```sh
+python -m examples.packed_model "$model"
 python -m examples.packed_model "$model" --prompt "What is the capital of Japan?" --count 256 --stats
 python -m scripts.check_muse_answers "$model"
 ```
@@ -69,13 +80,13 @@ Decoding is greedy. EOM separates messages, while EOT and EOS end a turn.
 
 ## Reuse a Muse driver from Python
 
-Build once on the Mac with the PCC source tree on `PYTHONPATH`.
-The default host API needs no native `pcc1`. Rebuild after changing
+Build once on the Mac with `pcc1` from the active environment. Omit the
+`compiler` argument to use the host API. Rebuild after changing
 the driver or its protocol. The build directory contains intermediate
 sources and IR alongside the executable.
 
 ```sh
-python -c 'from pcc_llm.muse_metal import build_muse_runner; print(build_muse_runner("build/muse"))'
+python -c 'from pcc_llm.muse_metal import build_muse_runner; print(build_muse_runner("build/muse", compiler=["pcc1"]))'
 ```
 
 The example below uses the default download path. Adjust it for a different file.

@@ -83,9 +83,11 @@ durations and contiguous intervals. A short trailing interval is labeled
 by its actual step count. Model setup, compilation and tokenization are
 outside the inference times.
 
-Use a PCC source tree matching the native compiler on PYTHONPATH. The
-default build uses the host API. Selecting pcc0 invokes the current Python
-interpreter with the PCC module. An explicit pcc1 path uses that binary.
+Use [the installed compiler](muse.md#build-the-driver) and run the commands
+from the repository root. Set `pcc1="$(command -v pcc1)"` and, for the
+optional comparison, set `glimmer` to the Strata executable. The default
+build uses the host API. Selecting pcc0 invokes CPython with the PCC
+module. An explicit pcc1 path uses that binary.
 Both CLI paths emit freestanding library IR with the self backend and
 caching disabled. The same PCC object emitter and Mach-O linker then
 build the driver. The chat host and compilation harness run on CPython.
