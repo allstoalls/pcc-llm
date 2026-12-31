@@ -834,7 +834,7 @@ def test_cpu_jobs_share_only_retired_single_use_slots():
     ready, cold = waves
     assert not ready.incoming and ready.cpu == 0
     assert cold.incoming == loads and cold.cpu == 1
-    assert cold.groups == ((16, 528), (4, 4), (1, 2))
+    assert cold.groups == ((16, 528), (8, 0), (4, 4), (1, 2))
     assert slots[order[-1]] in (4, 5)
     assert sorted(i for i in order if i >= 0) == list(range(len(slots)))
     assert expert_waves(slots, loads, 1, hybrid=True) == expert_waves(slots, loads, 1)
@@ -919,3 +919,136 @@ def test_neon_and_metal_write_disjoint_mixed_experts(tmp_path):
                 dev.run()
         finally:
             dev.close()
+
+
+@pytest.mark.parametrize("available, expected", [(36, 20), (39, 24), (43, 28), (47, 32), (75, 32)])
+def test_flash_cache_reserves_dense_and_arena(available, expected):
+    from pcc_llm.flash_metal import _cache_budget
+
+    gib = 1 << 30
+    pages = ("Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+             "Pages free: 32768.\nPages speculative: 32768.\n"
+             f"Pages inactive: {(available-1)*65536}.\nPages active: 9999999.\n")
+    assert _cache_budget(96*gib, 1, pages, 2*gib) == expected
+    assert _cache_budget(64*gib, 1, pages, 2*gib) == 20
+    assert _cache_budget(96*gib, 2, pages, 2*gib) == 20
+    assert _cache_budget(96*gib, 1, pages.split("inactive")[0], 2*gib) == 20
+
+
+def test_decode_plan_matches_all_hit_masks():
+    from pcc_llm.flash_layout import decode_reads, expert_waves
+
+    slots = [41, 2, 0, 77, 5, 3201]
+    for mask in range(64):
+        jobs = decode_reads([(i << 30, 1, slot*EXPERT_BYTES, 3041280)
+                             for i, slot in reversed(list(enumerate(slots))) if mask & (1 << i)])
+        order, waves = expert_waves(slots, jobs, 1)
+        expected, original = route_waves(slots, jobs, 1)
+        assert order == expected
+        assert [wave[:3] for wave in waves] == original
+        assert all(not wave.cpu and wave.groups == ((1, wave.length),) for wave in waves)
+
+
+def test_mixed_strip_plan_uses_eight_routes_without_a_second_down_grid():
+    from pcc_llm.flash_layout import expert_waves
+
+    slots = [0]*17+[1]*8+[2]*5+[3]*9+[4]*4
+    order, (wave,) = expert_waves(slots, [], 16, hybrid=True)
+    assert wave.groups == ((16, 32), (8, 16), (4, 4), (1, 1))
+    assert sorted(i for i in order if i >= 0) == list(range(len(slots)))
+    for start in range(0, 48, 8):
+        assert len({slots[i] for i in order[start:start+8] if i >= 0}) <= 1
+
+
+@pytest.mark.metal
+def test_packed_tail_matches_full_strip(tmp_path):
+    from array import array
+    from pcc_llm import flash_kernels
+    from pcc_llm.flash_stream import FlashDevice
+
+    rng = random.Random(1214)
+    path = tmp_path / "strips"
+    with path.open("wb") as f:
+        block = bytearray(rng.randbytes(1320))
+        for i in range(20):
+            struct.pack_into("<e", block, i*66, (-1)**i * 0.001)
+        f.write(block*4608)
+        down = bytearray(rng.randbytes(756))
+        for i in range(9):
+            struct.pack_into("<ee", down, 84*i+80, -0.005, -0.003)
+        f.write(down*5120)
+    names = ["wide_up", "half_strip_up", "wide_down"]
+    # Two adjacent strips, with the second starting in the next token.
+    count = 16
+    mid = 64+3*2560
+    out = mid+count*2304
+    x = array("f", [rng.uniform(-1, 1) for _ in range(3*5120)])
+    high = array("H", (w >> 16 for w in memoryview(x).cast("B").cast("I")))
+    with path.open("rb") as f:
+        src = SimpleNamespace(stream=f, size=EXPERT_BYTES)
+        dev = FlashDevice(src, (4096, EXPERT_BYTES, (out+count*5120)*4),
+                          flash_kernels.source(), names)
+        try:
+            dev.run([(0, 1, 0, EXPERT_BYTES)], high.tobytes(), at=64)
+            for n in range(5, 9):
+                data = struct.pack("<48f", *([0]*16), *([0.1]*16),
+                                   *range(8+n), *([-1]*(8-n)))
+                outputs = []
+                for kernel, strips in (("wide_up", 1), ("half_strip_up", 2)):
+                    dev.run(upload=bytes(count*(2304+5120)*4), at=mid)
+                    dev.add(kernel, (576, strips, 1), 128, 0, 64, mid, 16, 32)
+                    dev.add("wide_down", (640, 2, 1), 128, 0, mid, out, 32)
+                    outputs.append(dev.run(upload=data, out=mid, count=count*(2304+5120)))
+                assert outputs[0] == outputs[1]
+                assert any(outputs[0][4*(count*2304+8*5120):])
+        finally:
+            dev.close()
+
+
+def test_decode_prepares_only_shared_weights_while_routing():
+    import re
+    from collections import defaultdict
+
+    from pcc_llm import flash_kernels
+    from pcc_llm.flash_stream import FlashDevice
+
+    engine = FlashEngine.__new__(FlashEngine)
+    engine.context, engine.hybrid, engine._clock = 32, True, 0
+    engine.a = Arena(1, 32, 2)
+    engine._decode_shared = [None]*40
+    engine.layout = SimpleNamespace(embedding=0, dense=defaultdict(int), engram_reads=lambda *args: [])
+    engine.cache = SlotCache(None, 384*EXPERT_BYTES, 1)
+    engine.cache.table = SimpleNamespace(spans=lambda l, i: [
+        SimpleNamespace(offset=(l*384+i)*EXPERT_BYTES, size=EXPERT_BYTES)])
+    dev = engine.device = FlashDevice.__new__(FlashDevice)
+    dev.ops = bytearray()
+    dev.expert_bytes = dev.overlapped_bytes = 0
+    names = re.findall(r"kernel void (\w+)\(", flash_kernels.KERNELS)
+    dev.keys = {name: i for i, name in enumerate(names)}
+    dev.set_direct = lambda direct: None
+    dev._write = lambda data: None
+    prepared = []
+
+    def read(size):
+        if not size:
+            return b""
+        # This is before the router response reaches the caller. No slot
+        # or session-specific dispatch should have been scheduled yet.
+        assert size == 24 and len(dev.ops) == 4*128
+        assert [names[struct.unpack_from("<q", dev.ops, offset)[0]] for offset in range(0, 512, 128)] == [
+            "q8_mv", "q8_mv", "shared_gate", "q8_mv"]
+        prepared.append(bytes(dev.ops))
+        base = 6 if len(prepared) > 40 else 0
+        return struct.pack("<6f", *range(base, base+6))
+
+    dev._read = read
+    for i, state in enumerate(engine.a.states):
+        session = SimpleNamespace(tokens=[], _kv=state, stats=SessionStats())
+        engine._tile(session, [10+i], False)
+        assert not dev.ops
+        if i == 0:
+            assert engine._decode_shared == prepared
+            initial = tuple(engine._decode_shared)
+    assert prepared[:40] == prepared[40:] and len(prepared) == 80
+    assert all(a is b for a, b in zip(initial, engine._decode_shared))
+    assert engine.cache.misses == 40*12 and engine.cache.prefetched == 0

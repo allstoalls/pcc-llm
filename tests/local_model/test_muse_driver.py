@@ -115,3 +115,56 @@ def test_flash_cache_is_separate(installed, monkeypatch):
             assert path.read_bytes() == b"flash"
     assert builds == [("flash", ["pcc1"])]
     invoke("hit")
+
+
+def test_unactivated_checkout_delegates_only_build(tmp_path, monkeypatch):
+    checkout = tmp_path / "project"
+    bindir = checkout / ".venv" / "bin"
+    bindir.mkdir(parents=True)
+    (checkout / "pyproject.toml").touch()
+    for name in ("python", "pcc1"):
+        (bindir / name).touch(mode=0o755)
+    monkeypatch.setattr(driver, "__file__", str(checkout / "pcc_llm" / "muse_driver.py"))
+    monkeypatch.setattr(driver.util, "find_spec", lambda name: None)
+    monkeypatch.chdir(tmp_path)
+    for key in driver._OVERRIDES:
+        monkeypatch.delenv(key, raising=False)
+    old = dict(os.environ)
+
+    def build(command, *, cwd, env, check, timeout):
+        assert command[:6] == [str(bindir / "python"), "-Es", "-m", "pcc_llm.muse_driver", "flash", "0"]
+        assert cwd == checkout and check and timeout > 0
+        assert env["PATH"].split(os.pathsep)[0] == str(bindir)
+        assert env["VIRTUAL_ENV"] == str(bindir.parent)
+        out = Path(command[-1])
+        (out / "flash-runner").write_bytes(b"flash")
+        (out / "cache-status").write_text("bypass")
+
+    monkeypatch.setattr(driver.subprocess, "run", build)
+    with driver.flash_runner(cache=False) as (runner, stats):
+        assert runner.read_bytes() == b"flash"
+        assert stats["compiler_env"] == ".venv" and stats["cache"] == "bypass"
+    assert not runner.exists() and dict(os.environ) == old
+    with pytest.raises(RuntimeError, match="python-cc"), driver.muse_runner("pcc0"):
+        pytest.fail("unexpected compiler substitution")
+    monkeypatch.setenv("PCC_SOURCE_ROOT", str(tmp_path))
+    with pytest.raises(RuntimeError, match="python-cc"), driver.flash_runner():
+        pytest.fail("ignored an explicit toolchain")
+
+
+def test_missing_python_cc_has_actionable_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(driver, "__file__", str(tmp_path / "pcc_llm" / "muse_driver.py"))
+    monkeypatch.setattr(driver.util, "find_spec", lambda name: None)
+    with pytest.raises(RuntimeError, match=r"python-cc.*pip install"), driver.flash_runner():
+        pytest.fail("unexpected driver")
+
+
+def test_direct_venv_python_prefers_its_installed_pcc1(installed, tmp_path, monkeypatch):
+    _, _, native = installed
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    monkeypatch.setenv("PATH", str(tmp_path / "elsewhere"))
+    assert driver._native_name("pcc1") == str(native)
+    assert driver._native_name("pcc0") == "pcc0"
+    assert driver._native_name("/custom/pcc1") == "/custom/pcc1"
+    monkeypatch.setenv("PCC_SOURCE_ROOT", "explicit")
+    assert driver._native_name("pcc1") == "pcc1"

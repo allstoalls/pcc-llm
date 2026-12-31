@@ -4,6 +4,7 @@ import hashlib
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -15,12 +16,27 @@ from . import metal_driver, muse_metal
 from .muse_options import DEFAULT_COMPILER, compiler_command
 
 
+_OVERRIDES = ("PCC_SOURCE_ROOT", "PCC_REPO_ROOT", "PCC_RUNTIME_ARCHIVE", "PCC_PACKAGE_SITE")
+
+
+def _native_name(compiler):
+    # Calling .venv/bin/python directly does not put its bin on PATH.
+    # Never pair an active wheel with a different shell's default pcc1.
+    if compiler == "pcc1" and sys.prefix != sys.base_prefix and not any(os.getenv(k) for k in _OVERRIDES):
+        local = Path(sys.prefix) / "bin" / "pcc1"
+        module = util.find_spec("pcc")
+        if (module and module.origin and Path(module.origin).is_relative_to(sys.prefix)
+                and os.access(local, os.X_OK) and shutil.which("pcc1") != str(local)):
+            return str(local)
+    return compiler
+
+
 def _wheel_key(compiler, model="muse"):
     # A checkout, editable install or external compiler may have additional
     # untracked inputs. In that case keep the original, uncached build path.
     if os.name != "posix":
         return None
-    if any(os.getenv(k) for k in ("PCC_SOURCE_ROOT", "PCC_REPO_ROOT", "PCC_RUNTIME_ARCHIVE", "PCC_PACKAGE_SITE")):
+    if any(os.getenv(k) for k in _OVERRIDES):
         return None
     try:
         dist = metadata.distribution("python-cc")
@@ -106,25 +122,60 @@ def _publish(path, runner):
     return True
 
 
+_INSTALL = (
+    "The Metal driver needs the python-cc package and its pcc1 compiler. "
+    "From the pcc-llm checkout run python -m venv .venv and "
+    ".venv/bin/python -m pip install '.[compiler]'."
+)
+
+
+def _prepare(directory, model, compiler, cache):
+    runner = Path(directory) / f"{model}-runner"
+    path = _cache_file(compiler, model) if cache else None
+    if path and _restore(path, runner):
+        return "hit"
+    command = compiler_command(compiler)
+    if model == "muse":
+        runner = muse_metal.build_muse_runner(directory, compiler=command)
+    else:
+        runner = metal_driver.build_driver(directory, model, command)
+    if path and _wheel_key(compiler, model) == path.stem.removeprefix(f"{model}-") and _publish(path, runner):
+        return "miss"
+    return "bypass"
+
+
+def _project_build(directory, model, cache):
+    # Only the checkout owning this module may provide the compiler.
+    # Keep its Python dependencies out of the model host and never search
+    # an arbitrary working directory or install anything at run time.
+    root = Path(__file__).resolve().parent.parent
+    bin_dir = root / ".venv" / "bin"
+    python = bin_dir / "python"
+    if (not (root / "pyproject.toml").is_file() or not os.access(python, os.X_OK)
+            or not os.access(bin_dir / "pcc1", os.X_OK)):
+        raise RuntimeError(_INSTALL)
+    env = dict(os.environ, VIRTUAL_ENV=str(bin_dir.parent),
+               PATH=str(bin_dir)+os.pathsep+os.environ.get("PATH", ""))
+    subprocess.run([str(python), "-Es", "-m", "pcc_llm.muse_driver", model,
+                    str(int(cache)), str(directory)], cwd=root, env=env, check=True, timeout=180)
+    return (Path(directory) / "cache-status").read_text()
+
+
 @contextmanager
 def _runner(model, compiler, cache):
     """Yield a temporary executable and preparation stats for one session."""
     start = time.perf_counter_ns()
     with tempfile.TemporaryDirectory() as directory:
-        runner = Path(directory) / f"{model}-runner"
-        path = _cache_file(compiler, model) if cache else None
-        if path and _restore(path, runner):
-            status = "hit"
+        stats = {"compiler": compiler}
+        if util.find_spec("pcc") is not None:
+            status = _prepare(directory, model, _native_name(compiler), cache)
+        elif compiler == "pcc1" and not any(os.getenv(k) for k in _OVERRIDES):
+            status = _project_build(directory, model, cache)
+            stats["compiler_env"] = ".venv"
         else:
-            command = compiler_command(compiler)
-            if model == "muse":
-                runner = muse_metal.build_muse_runner(directory, compiler=command)
-            else:
-                runner = metal_driver.build_driver(directory, model, command)
-            status = "bypass"
-            if path and _wheel_key(compiler, model) == path.stem.removeprefix(f"{model}-") and _publish(path, runner):
-                status = "miss"
-        yield runner, {"compiler": compiler, "cache": status, "prepare_ms": (time.perf_counter_ns()-start)/1e6}
+            raise RuntimeError(_INSTALL)
+        stats.update(cache=status, prepare_ms=(time.perf_counter_ns()-start)/1e6)
+        yield Path(directory) / f"{model}-runner", stats
 
 
 def muse_runner(compiler=DEFAULT_COMPILER, *, cache=True):
@@ -142,3 +193,14 @@ def flash_runner(*, cache=True, hybrid=False):
             stats["prepare_ms"] += (time.perf_counter_ns()-start)/1e6
             stats["cpu"] = "neon"
         yield runner, stats
+
+
+if __name__ == "__main__":
+    # Private subprocess entry. Never recurse into environment discovery.
+    if len(sys.argv) != 4 or sys.argv[1] not in ("flash", "muse") or sys.argv[2] not in ("0", "1"):
+        raise SystemExit("Expected model, cache flag and output directory")
+    if util.find_spec("pcc") is None:
+        raise SystemExit(_INSTALL)
+    folder = Path(sys.argv[3])
+    result = _prepare(folder, sys.argv[1], "pcc1", sys.argv[2] == "1")
+    (folder / "cache-status").write_text(result)

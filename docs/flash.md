@@ -11,8 +11,8 @@ a different model. Other V4.1 quantizations need their own kernels.
 
 Follow the [installation instructions](../README.md#install) on an Apple
 silicon Mac. The tested machine has 96 GiB of unified memory. Leave space for
-the OS, applications, model buffers and filesystem cache. The 20 GiB expert
-budget covers staging and resident expert slots. The dense weights alone use
+the OS, applications, model buffers and filesystem cache. The expert budget
+covers staging and resident expert slots. The dense weights alone use
 about 8.14 GiB of file-backed mappings plus the input embedding rows
 read for the current batch.
 
@@ -35,7 +35,7 @@ a ds4 or Strata installation for inference.
 | `--context` | Maximum 4,608 tokens including output, also the default. |
 | `--stream` | Write the answer to stdout as tokens arrive. With `--stats`, write the timings to stderr. |
 | `--batch-size` | Prefill up to 4,096 positions at a time. The default is capped at the prompt length. |
-| `--cache-gib` | Integer GiB for expert slots, from 1 to 48. The budget must fit every distinct expert in one layer of a batch. At the default batch limit this requires at least 4 GiB. |
+| `--cache-gib` | Override automatic sizing with 1 to 48 GiB for expert slots. The budget must fit every distinct expert in one layer of a batch. At the default batch limit this requires at least 4 GiB. |
 | `--hybrid` | Try NEON down projections alongside Metal on long prompts. Requires the Apple command line tools. |
 | `--stats` | Report driver preparation, inference timings and expert hits and misses. Decode time excludes the first token's forward pass, which belongs to prefill. |
 
@@ -128,6 +128,7 @@ in the shared gate and up workspace after the shared down projection.
 | Embedding | Prepare the first Engram addresses while the worker processes the embedding command. | Expand the selected input embeddings. |
 | Layers 1 through 12 | Hash and sort the next batch of Engram rows while the current command is in flight. | Finish routing the current batch. |
 | Split prefill | Read only experts selected by the prefix. | Compute attention and routing for the remaining positions. |
+| Single-token routing | Prepare or reuse four shared-expert dispatch records for this layer. | Finish the router before submitting the shared and selected projections. |
 | Expert evaluation | Fill missing slots while the ready slots are in use. | Compute shared and routed projections and reduce in the original route order. |
 
 The host prepares addresses without writing into buffers that Metal can
@@ -147,7 +148,9 @@ same TQ2_5 centroids as Metal. The library is removed with the runner.
 This mode and `fused_ffn` use different route formats and cannot be combined.
 
 For tiles of at least 2,048 tokens, split each wave into strips of 16,
-four and one. The short strips consume the normalized float32 values,
+eight, four and one. Gate and up use eight positions for tails of five
+to eight routes. Both packed widths feed one down projection dispatch.
+The four- and one-route strips consume the normalized float32 values,
 which already contain the same BF16 rounding as the packed input.
 Only the final wave can assign work to the CPU. An expert used once
 can send its entire 2,304 by 5,120 down projection to NEON. Metal still
@@ -190,6 +193,21 @@ before the routed experts reuse its space. Short requests and decode keep
 the separate gate and up projections with their original store boundaries.
 At the default 4,096-token batch size, reusing these buffers saves 18 MiB
 of reserved arena space.
+
+### Unified memory budget
+
+The automatic budget starts at 20 GiB. On a Mac with at least 96 GiB
+of physical memory and normal memory pressure, the engine counts free,
+inactive and speculative pages at startup. It reserves the session arena
+and another 13 GiB for mapped weights, the host and system activity.
+It can spend remaining space on the expert pool in 4 GiB increments,
+up to 32 GiB. If the OS counters are unavailable, the default stays at
+20 GiB. These counters are estimates. Check available memory before
+launching multiple engines. Sessions within one engine share this pool.
+
+Use `--stats` to see the selected `cache_gib`. Set `--cache-gib` to keep
+the same budget across benchmark runs or to reserve more memory for other
+programs. The pool size stays fixed for the lifetime of the engine.
 
 ### SSD scheduling
 
@@ -242,7 +260,9 @@ decode step keeps separate groups per head for greater parallelism.
 
 Implementation references include [Apple's CPU and GPU synchronization example](https://developer.apple.com/documentation/metal/synchronizing-cpu-and-gpu-work),
 [Strata's grouped expert kernels](https://github.com/niko1221/strata/blob/03bfd7fa6b43cb5cde8f060b01ffb526eda0d7b3/engine/metal/kernels/moe_mm.metal),
-[AmaFloat's SSD cache and scheduling experiments](https://github.com/AmaLS367/AmaFloat/blob/ad6324f32aac407c636982240b42fb7e19333e56/docs/qwen4-laptop.md),
+[AmaFloat's memory checks](https://github.com/AmaLS367/AmaFloat/blob/ad6324f32aac407c636982240b42fb7e19333e56/scripts/run_qwen4.py),
+[ds4's cache planner](https://github.com/antirez/ds4/blob/18495dccf94a1f15c5e3442437dcfc01f1649859/ds4_ssd.c),
+[vLLM Ascend's shared-expert scheduling](https://github.com/vllm-project/vllm-ascend/blob/89f84c60a38c940337f97bfd5e710e923476e3df/vllm_ascend/ops/fused_moe/fused_moe.py#L836-L857),
 [ds4's trellis codebooks](https://github.com/antirez/ds4/blob/18495dccf94a1f15c5e3442437dcfc01f1649859/metal/trellis.h),
 [ds4's Metal streaming implementation](https://github.com/antirez/ds4/blob/18495dccf94a1f15c5e3442437dcfc01f1649859/ds4_metal.m),
 [Strata's prefetch scheduler](https://github.com/niko1221/strata/blob/03bfd7fa6b43cb5cde8f060b01ffb526eda0d7b3/engine/src/core/expert_source.cpp)
@@ -265,7 +285,7 @@ results="$(mktemp -d)"
   --ctx-start 4096 --ctx-max 4096 --ctx-alloc 4608 --gen-tokens 100 \
   --teacher-forced-decode --dump-frontier-logits-dir "$results" --show-output
 python -m scripts.measure_flash "$model" "$text" \
-  --prefill 4096 --steps 100 --context 4608 --reference "$results/frontier_004096.logits.json"
+  --prefill 4096 --steps 100 --context 4608 --cache-gib 20 --reference "$results/frontier_004096.logits.json"
 ```
 
 Repeat the Python command with `--hybrid` for CPU and Metal scheduling.
@@ -298,9 +318,9 @@ counts those verified against the full tile. Both are included in
 
 ## Local measurements
 
-### Hybrid validation on M2 Max
+### Earlier hybrid validation on M2 Max
 
-The 96 GiB M2 Max run used the installed python-cc 0.1.8 pcc1 on macOS
+The 1462091 run on a 96 GiB M2 Max used the installed python-cc 0.1.8 pcc1 on macOS
 27.2.1. The reference driver came from pcc-llm 12f913d. The hybrid
 driver used the same GPU kernels and slot budget. The inputs were
 4,096 prompt tokens and 100 teacher-forced steps, with 4,608 positions

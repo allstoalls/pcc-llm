@@ -334,25 +334,40 @@ def expert_waves(slots, loads, width, *, hybrid=False, cpu_limit=24):
     CPU projections use entire single-use experts in the last wave. Only
     lend one for every 512 wide positions left to cover it on Metal.
     """
+    if width == 1 and len(slots) == 6 and len(set(slots)) == 6:
+        # Top-six decode has no repeated experts or padding. Keep the
+        # resident prefix in route order, then follow the SSD read plan.
+        if not loads:
+            return list(range(6)), [ExpertWave(0, 6, [], ((1, 6),))]
+        missing = dict.fromkeys(dst//EXPERT_BYTES for _, _, dst, _ in loads)
+        order = [i for i, slot in enumerate(slots) if slot not in missing]
+        ready = len(order)
+        order.extend(slots.index(slot) for slot in missing)
+        return order, [ExpertWave(0, ready, [], ((1, ready),)),
+                       ExpertWave(ready, 6-ready, sorted(loads), ((1, 6-ready),))]
     order, waves = route_waves(slots, loads, width)
     if width != 16 or not hybrid:
         return order, [ExpertWave(i, n, reads, ((width, n),)) for i, n, reads in waves]
     jobs, result = [], []
     for wave, (first, length, reads) in enumerate(waves):
-        full, small, tail, single = [], [], [], []
+        full, half, small, tail, single = [], [], [], [], []
         for start in range(first, first+length, 16):
-            if order[start+4] >= 0:
+            if order[start+8] >= 0:
                 full.extend(order[start:start+16])
+            elif order[start+4] >= 0:
+                half.extend(order[start:start+8])
             elif order[start+1] >= 0:
                 small.extend(order[start:start+4])
             elif start > first and slots[order[start-16]] == slots[order[start]]:
                 tail.append(order[start])
             else:
                 single.append(order[start])
-        cpu = min(len(single), len(full)//512, cpu_limit, 24) if wave == len(waves)-1 else 0
-        groups = ((16, len(full)), (4, len(small)), (1, len(tail)+len(single)-cpu))
+        packed = len(full)+len(half)
+        cpu = min(len(single), packed//512, cpu_limit, 24) if wave == len(waves)-1 else 0
+        groups = ((16, len(full)), (8, len(half)), (4, len(small)), (1, len(tail)+len(single)-cpu))
         begin = len(jobs)
         jobs.extend(full)
+        jobs.extend(half)
         jobs.extend(small)
         jobs.extend(tail)
         jobs.extend(single)

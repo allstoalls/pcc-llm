@@ -32,7 +32,11 @@ source .venv/bin/activate
 python -m pip install '.[compiler]'
 ```
 
-Keep this environment active and run the commands from the pcc-llm checkout.
+Run the commands from the pcc-llm checkout. If your shell's `python`
+cannot import `pcc`, the default `pcc1` path can also build the driver
+using the checkout's `.venv` without activation. A `pcc1` executable on
+`PATH` alone does not supply the Python backend used for linking.
+With `--stats`, `driver.compiler_env` shows `.venv` when this happens.
 
 ## Run Muse with pcc1
 
@@ -71,9 +75,9 @@ The inference host then needs only Python, pcc-llm, the driver and the model.
 ## Run DeepSeek V4.1 Flash 1214 with pcc1
 
 Use the [single-file TQ2 checkpoint](docs/flash.md#checkpoint) on a
-local SSD. The 40-layer text path defaults to a 20 GiB expert cache
-and a 4,608-token context, enough for 4,096 input tokens and 512 new
-tokens. Set `model` to your downloaded file.
+local SSD. The 40-layer text path sizes its expert cache at startup.
+The 4,608-token context fits 4,096 input tokens and 512 new tokens.
+Set `model` to your downloaded file.
 
 ```sh
 model="$HOME/Models/DeepSeek-V4.1-Flash-1214/DeepSeek-V4.1-Flash-1214-TQ2-TQ2_5-layer.gguf"

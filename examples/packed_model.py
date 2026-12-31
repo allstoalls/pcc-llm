@@ -64,8 +64,8 @@ def _flash(parser, args, pack):
     if count < 1 or len(tokens)+count > context or not 1 <= context <= 4608:
         parser.error("Flash needs room for input and output in at most 4608 tokens")
     batch = min(len(tokens), 4096) if args.batch_size is None else args.batch_size
-    budget = 20 if args.cache_gib is None else args.cache_gib
-    if not 1 <= batch <= 4096 or not 1 <= budget <= 48:
+    budget = args.cache_gib
+    if not 1 <= batch <= 4096 or (budget is not None and not 1 <= budget <= 48):
         parser.error("Flash needs --batch-size 1..4096 and --cache-gib 1..48")
     if any(not 0 <= t < VOCAB for t in tokens):
         parser.error("invalid Flash token ID")
@@ -83,7 +83,7 @@ def _flash(parser, args, pack):
         if args.prompt is not None:
             result["message"] = {"role": "assistant", "content": tok.decode(ids)}
         if args.stats:
-            result.update(driver=driver, timing=stats, cache_gib=budget)
+            result.update(driver=driver, timing=stats, cache_gib=session.engine.cache_gib)
         return result
 
 
@@ -102,7 +102,7 @@ def main():
     parser.set_defaults(batch_size=None, kv_dtype=None)
     parser.add_argument("--stream", action="store_true", help="stream Flash text on stdout, stats on stderr")
     parser.add_argument("--hybrid", action="store_true", help="enable experimental NEON and Metal Flash prefill")
-    parser.add_argument("--cache-gib", type=int, help="Flash expert slots including staging (default 20 GiB)")
+    parser.add_argument("--cache-gib", type=int, help="Flash expert slots including staging (default automatic)")
     parser.add_argument("--no-driver-cache", action="store_true", help="rebuild the driver for this invocation")
     parser.add_argument("--context", type=int, help="context size in tokens (Muse also accepts it for planning)")
     parser.add_argument("--buffer-mib", type=int, help="limit the Metal arena and codebook buffers")
@@ -120,7 +120,8 @@ def main():
             if args.stream:
                 print()
                 if args.stats:
-                    print(json.dumps({"driver": result["driver"], "timing": result["timing"]}), file=sys.stderr)
+                    print(json.dumps({"driver": result["driver"], "timing": result["timing"],
+                                      "cache_gib": result["cache_gib"]}), file=sys.stderr)
             else:
                 print(json.dumps(result, sort_keys=True, ensure_ascii=False))
             return

@@ -147,19 +147,21 @@ kernel void pack_input(ARGS) {
     uint i=g.y*5120+256*g.x+tid;
     reinterpret_cast<device ushort *>(a+p[1])[i]=ushort(as_type<uint>(a[p[0]+i])>>16);
 }
-kernel void wide_up(ARGS) {
+template <uint N>
+inline void packed_gate_up(device const uchar *E, device float *a, constant uint *p,
+                           uint3 g, uint sg, uint lane) {
     uint row=4*g.x+sg;
-    auto jobs=a+p[4]+16*g.y;
+    auto jobs=a+p[4]+N*g.y;
     auto w=E+ulong(a[p[0]+uint(jobs[0])])*9953280ul+row*1320;
     auto src=reinterpret_cast<device const ushort4 *>(a+p[1]);
-    uint offsets[16];
+    uint offsets[N];
     #pragma unroll
-    for(uint t=0;t<16;t++) offsets[t]=(uint(max(jobs[t],0.f))/6)*1280+2*lane;
-    float2 pair[16]={};
+    for(uint t=0;t<N;t++) offsets[t]=(uint(max(jobs[t],0.f))/6)*1280+2*lane;
+    float2 pair[N]={};
     for(uint i=0;i<20;i++) {
         Eight l=up_block(w+66*i,lane),r=up_block(w+3041280+66*i,lane);
         #pragma unroll
-        for(uint t=0;t<16;t++) {
+        for(uint t=0;t<N;t++) {
             uint at=offsets[t]+64*i;
             float4 x=as_type<float4>(uint4(src[at])<<16);
             float4 y=as_type<float4>(uint4(src[at+1])<<16);
@@ -167,7 +169,7 @@ kernel void wide_up(ARGS) {
         }
     }
     #pragma unroll
-    for(uint t=0;t<16;t++) {
+    for(uint t=0;t<N;t++) {
         float2 both=simd_sum(pair[t]);
         if(!lane && jobs[t]>=0) {
             uint slot=uint(jobs[t]);
@@ -175,6 +177,8 @@ kernel void wide_up(ARGS) {
         }
     }
 }
+kernel void wide_up(ARGS) { packed_gate_up<16>(E,a,p,g,sg,lane); }
+kernel void half_strip_up(ARGS) { packed_gate_up<8>(E,a,p,g,sg,lane); }
 // The second half of a padded input strip may have no destinations.
 kernel void wide_down(ARGS) {
     uint row=8*g.x+2*sg;

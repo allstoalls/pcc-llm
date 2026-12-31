@@ -3,6 +3,8 @@
 import math
 import re
 import struct
+import subprocess
+import sys
 import threading
 from array import array
 from contextlib import contextmanager
@@ -15,6 +17,37 @@ from .flash_layout import (
     decode_reads, expert_waves, wide_jobs,
 )
 from .flash_stream import FlashDevice
+
+
+def _cache_budget(physical, pressure, pages, arena_bytes):
+    """Grow the standard 20 GiB pool only with measured unified-memory headroom."""
+    gib = 1 << 30
+    if physical < 96*gib or pressure != 1:
+        return 20
+    header, _, body = pages.partition("\n")
+    size = re.search(r"page size of (\d+) bytes", header)
+    counters = dict(re.findall(r"^Pages (free|inactive|speculative):\s+(\d+)\.", body, re.M))
+    if not size or len(counters) != 3:
+        return 20
+    available = int(size[1])*sum(map(int, counters.values()))
+    # Keep room for 8.14 GiB dense mappings, the actual session arena,
+    # and another 4 GiB for driver, host and unrelated activity.
+    remaining = (available-arena_bytes)//gib-13
+    return max(20, min(32, remaining//4*4))
+
+
+def default_cache_gib(arena_bytes):
+    if sys.platform != "darwin":
+        return 20
+    try:
+        info = subprocess.check_output(
+            ["/usr/sbin/sysctl", "-n", "hw.memsize", "kern.memorystatus_vm_pressure_level"],
+            text=True, stderr=subprocess.DEVNULL, timeout=2)
+        physical, pressure = map(int, info.split())
+        pages = subprocess.check_output(["/usr/bin/vm_stat"], text=True, stderr=subprocess.DEVNULL, timeout=2)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 20
+    return _cache_budget(physical, pressure, pages, arena_bytes)
 
 
 def _frequencies(base):
@@ -107,11 +140,12 @@ class SessionStats:
 class FlashEngine:
     """Own one shared Metal worker. The caller keeps the GGUF open."""
 
-    def __init__(self, pack, *, context=4608, batch=4096, cache_gib=20, max_sessions=1,
+    def __init__(self, pack, *, context=4608, batch=4096, cache_gib=None, max_sessions=1,
                  runner=None, fused_ffn=False, hybrid=False):
         if type(max_sessions) is not int or max_sessions < 1:
             raise ValueError("invalid Flash session capacity")
-        if not (1 <= context <= 4608 and 1 <= batch <= 4096 and 1 <= cache_gib <= 48):
+        if not (1 <= context <= 4608 and 1 <= batch <= 4096
+                and (cache_gib is None or 1 <= cache_gib <= 48)):
             raise ValueError("invalid Flash context, batch or cache")
         if hybrid and fused_ffn:
             raise ValueError("hybrid and fused FFN require different route layouts")
@@ -120,9 +154,11 @@ class FlashEngine:
         self.hybrid = hybrid
         self._lock = threading.RLock()
         self._clock = 0
+        self._decode_shared = [None]*LAYERS
         self.layout = FlashLayout(pack)
-        self.cache = SlotCache(pack, cache_gib << 30, self.batch)
         self.a = Arena(self.batch, context, max_sessions, fused_ffn=fused_ffn)
+        self.cache_gib = default_cache_gib(self.a.size*4) if cache_gib is None else cache_gib
+        self.cache = SlotCache(pack, self.cache_gib << 30, self.batch)
         self._free = list(reversed(self.a.states))
         sizes = 4096, self.cache.capacity * EXPERT_BYTES, self.a.size * 4
         shader = flash_kernels.source(fused_ffn=fused_ffn)
@@ -231,6 +267,33 @@ class FlashEngine:
             op(kernel, (rows//lanes, (count+chunk-1)//chunk, 1), 128,
                w(name), x, y, cols, rows, count, chunk, groups, rounded)
 
+        def shared_expert():
+            # The fused arena reuses the routed intermediate buffer for
+            # the shared expert. The down projection consumes it first.
+            if fused:
+                gate = a.mid
+                op("q8_swiglu", (288, (n+3)//4, 1), 128, w("ffn_gate_shexp"),
+                   w("ffn_up_shexp"), a.packed, gate, 5120, 2304, n)
+            else:
+                # Preserve the original decode reductions and the store
+                # boundary between the two projections and SwiGLU.
+                gate, up = (a.mid, a.mid+2304*n) if a.fused_ffn else (a.gate, a.up)
+                q8("ffn_gate_shexp", a.x, gate, 5120, 2304)
+                q8("ffn_up_shexp", a.x, up, 5120, 2304)
+                op("shared_gate", (9, n, 1), 256, gate, up)
+            q8("ffn_down_shexp", gate, a.out, 2304, 5120)
+
+        def prepare_shared():
+            # The router command is in flight and dev.ops now belongs to
+            # the following submission. Only static arena offsets and
+            # shared weight mappings go into these four dispatch records.
+            cached = self._decode_shared[layer]
+            if cached is None:
+                shared_expert()
+                self._decode_shared[layer] = bytes(dev.ops)
+            else:
+                dev.ops.extend(cached)
+
         def norm(name, x, cols, count=n, packed=0):
             op("norm", (1, count, 1), 256, x, x, w(name), cols, packed)
 
@@ -328,7 +391,9 @@ class FlashEngine:
                     early = len(dev.ops)//128
                 if start and reads:
                     dev.set_direct(False)
-                prepare = plan_next if wide and 1 <= layer < 13 and start+count == n else None
+                prepare = prepare_shared if n == 1 else None
+                if wide and 1 <= layer < 13 and start+count == n:
+                    prepare = plan_next
                 chosen = dev.run(reads, slot_ids, a.chosen, out=a.chosen, count=count*6,
                                  early=early, prepare=prepare)
                 if start and reads:
@@ -340,20 +405,8 @@ class FlashEngine:
             slots, loads = self.cache.plan(layer, experts, self._clock)
             if n == 1 and loads:
                 loads = decode_reads(loads)
-            # The fused arena reuses the routed intermediate buffer for
-            # the shared expert. The down projection consumes it first.
-            if fused:
-                gate = a.mid
-                op("q8_swiglu", (288, (n+3)//4, 1), 128, w("ffn_gate_shexp"),
-                   w("ffn_up_shexp"), a.packed, gate, 5120, 2304, n)
-            else:
-                # Preserve the original decode reductions and the store
-                # boundary between the two projections and SwiGLU.
-                gate, up = (a.mid, a.mid+2304*n) if a.fused_ffn else (a.gate, a.up)
-                q8("ffn_gate_shexp", a.x, gate, 5120, 2304)
-                q8("ffn_up_shexp", a.x, up, 5120, 2304)
-                op("shared_gate", (9, n, 1), 256, gate, up)
-            q8("ffn_down_shexp", gate, a.out, 2304, 5120)
+            if n != 1:
+                shared_expert()
             if wide and not fused:
                 op("pack_input", (20, n, 1), 256, a.x, a.packed)
             width = 16 if wide else 4 if n >= 32 else 1
@@ -397,14 +450,28 @@ class FlashEngine:
                     dev.run(pending, slot_ids, a.chosen, early=early)
                     early, pending, slot_ids = 0, [], b""
                     dev.cpu_down(jobs, a.mid, a.down)
+                if wide:
+                    # Both packed widths feed the same eight-route down
+                    # kernel. Keep them adjacent and issue it only once.
+                    packed = 0
+                    for width_up, count_up in groups:
+                        if width_up < 8:
+                            break
+                        if count_up:
+                            op("wide_up" if width_up == 16 else "half_strip_up",
+                               (576, count_up//width_up, 1), 128, a.chosen, a.packed,
+                               a.mid, a.gain, offset+packed)
+                            packed += count_up
+                    if packed:
+                        op("wide_down", (640, packed//8, 1), 128, a.chosen, a.mid, a.down, offset)
+                        offset += packed
                 for group, size in groups:
-                    if size:
-                        kernel = "wide" if group == 16 else "tile" if group == 4 else "routed"
-                        source = a.packed if group == 16 else a.x
+                    if size and group < 8:
+                        kernel = "tile" if group == 4 else "routed"
                         op(kernel+"_up", (576, size//group, 1), 128, a.chosen,
-                           source, a.mid, a.gain, offset)
-                        grid = (640, size//8, 1) if group == 16 else (1280, size//group, 1)
-                        op(kernel+"_down", grid, 128, a.chosen, a.mid, a.down, offset)
+                           a.x, a.mid, a.gain, offset)
+                        op(kernel+"_down", (1280, size//group, 1), 128, a.chosen,
+                           a.mid, a.down, offset)
                         offset += size
                 if cpu:
                     # Join both sets of writers before the ordered reduction.
@@ -430,7 +497,7 @@ class FlashEngine:
 class FlashSession:
     """One conversation. Direct construction creates a private engine."""
 
-    def __init__(self, pack, *, context=4608, batch=4096, cache_gib=20, runner=None, fused_ffn=False, hybrid=False):
+    def __init__(self, pack, *, context=4608, batch=4096, cache_gib=None, runner=None, fused_ffn=False, hybrid=False):
         engine = FlashEngine(pack, context=context, batch=batch, cache_gib=cache_gib,
                              runner=runner, fused_ffn=fused_ffn, hybrid=hybrid)
         try:

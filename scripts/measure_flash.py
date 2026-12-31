@@ -77,7 +77,7 @@ def main():
     parser.add_argument("--prefill", type=int, default=256)
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--context", type=int, default=4608)
-    parser.add_argument("--cache-gib", type=int, default=20)
+    parser.add_argument("--cache-gib", type=int, help="pin expert pool size in GiB (default automatic)")
     parser.add_argument("--batch-size", type=int)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--hybrid", action="store_true", help="split sparse Flash projections between NEON and Metal")
@@ -100,7 +100,7 @@ def main():
             if trace is not None:
                 args.trace.write_text(json.dumps({"prefill": args.prefill, "steps": args.steps,
                                                  "positions": trace}, indent=2) + "\n")
-            data.update(driver=driver, cache_gib=args.cache_gib, context=args.context,
+            data.update(driver=driver, cache_gib=session.engine.cache_gib, context=args.context,
                         fused_ffn=args.fused_ffn)
             print(json.dumps(data, indent=2))
 
