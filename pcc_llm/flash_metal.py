@@ -12,7 +12,7 @@ from itertools import islice
 from . import flash_kernels
 from .flash_layout import (
     ENGRAM, EXPERT_BYTES, INDEX_SOURCES, KV_SOURCES, LAYERS, RATIOS, VOCAB, FlashLayout, SlotCache,
-    decode_reads, route_waves, wide_jobs,
+    decode_reads, expert_waves, wide_jobs,
 )
 from .flash_stream import FlashDevice
 
@@ -100,19 +100,24 @@ class SessionStats:
     overlapped_bytes: int = 0
     prefetched: int = 0
     useful: int = 0
+    cpu_down: int = 0
+    cpu_late: int = 0
 
 
 class FlashEngine:
     """Own one shared Metal worker. The caller keeps the GGUF open."""
 
     def __init__(self, pack, *, context=4608, batch=4096, cache_gib=20, max_sessions=1,
-                 runner=None, fused_ffn=False):
+                 runner=None, fused_ffn=False, hybrid=False):
         if type(max_sessions) is not int or max_sessions < 1:
             raise ValueError("invalid Flash session capacity")
         if not (1 <= context <= 4608 and 1 <= batch <= 4096 and 1 <= cache_gib <= 48):
             raise ValueError("invalid Flash context, batch or cache")
+        if hybrid and fused_ffn:
+            raise ValueError("hybrid and fused FFN require different route layouts")
         self.context = context
         self.batch = min(context, batch)
+        self.hybrid = hybrid
         self._lock = threading.RLock()
         self._clock = 0
         self.layout = FlashLayout(pack)
@@ -123,7 +128,7 @@ class FlashEngine:
         shader = flash_kernels.source(fused_ffn=fused_ffn)
         names = re.findall(r"kernel void (\w+)\(", shader)
         self.device = FlashDevice(pack.sources[0], sizes, shader, names,
-                                  regions=self.layout.regions, runner=runner)
+                                  regions=self.layout.regions, runner=runner, hybrid=hybrid)
         self.closed = False
         try:
             rotary = struct.pack("<64f", *_frequencies(10000), *_frequencies(160000))
@@ -248,6 +253,7 @@ class FlashEngine:
         # with the first half of i+1. Only router IDs cross the device boundary.
         pending, slot_ids, early = [], b"", 0
         owner = 0
+        cpu_limit = 24
         for layer, ratio in enumerate(RATIOS):
             prefix = f"blk.{layer}."
             # Layer 0 loads the first table. Layers 2..13 stream the
@@ -351,13 +357,13 @@ class FlashEngine:
             if wide and not fused:
                 op("pack_input", (20, n, 1), 256, a.x, a.packed)
             width = 16 if wide else 4 if n >= 32 else 1
-            order, waves = route_waves(slots, loads, width)
+            order, waves = expert_waves(slots, loads, width, hybrid=self.hybrid, cpu_limit=cpu_limit)
             if fused:
                 slot_ids = struct.pack(f"<{len(order)}I", *wide_jobs(slots, order))
             else:
                 slot_ids = struct.pack(f"<{len(slots)+len(order)}f", *slots, *order)
             early, pending = 0, []
-            for wave, (first, length, incoming) in enumerate(waves):
+            for wave, (first, length, incoming, groups, cpu) in enumerate(waves):
                 if incoming:
                     early = len(dev.ops)//128
                     if len(waves) > 2:
@@ -373,18 +379,41 @@ class FlashEngine:
                         early, slot_ids = 0, b""
                     else:
                         pending = incoming
-                if length:
-                    if fused:
-                        jobs = a.chosen+first
-                        op("wide_up", (576, length//16, 1), 128, jobs, a.packed, a.mid, a.gain)
-                        op("wide_down", (640, length//8, 1), 128, jobs, a.mid, a.down)
-                    else:
-                        kernel = "wide" if wide else "tile" if width == 4 else "routed"
-                        order_at = a.chosen+n*6+first
-                        source = a.packed if wide else a.x
-                        op(kernel+"_up", (576, length//width, 1), 128, a.chosen, source, a.mid, a.gain, order_at)
-                        grid = (640, length//8, 1) if wide else (1280, length//width, 1)
-                        op(kernel+"_down", grid, 128, a.chosen, a.mid, a.down, order_at)
+                if not length:
+                    continue
+                if fused:
+                    jobs = a.chosen+first
+                    op("wide_up", (576, length//16, 1), 128, jobs, a.packed, a.mid, a.gain)
+                    op("wide_down", (640, length//8, 1), 128, jobs, a.mid, a.down)
+                    continue
+                offset = a.chosen+n*6+first
+                if cpu:
+                    # Retire both slot reads and the CPU inputs before
+                    # handing any of the shared buffers to row workers.
+                    start = first+length-cpu
+                    jobs = wide_jobs(slots, order[start:start+cpu])
+                    op("routed_up", (576, cpu, 1), 128, a.chosen, a.x,
+                       a.mid, a.gain, offset+length-cpu)
+                    dev.run(pending, slot_ids, a.chosen, early=early)
+                    early, pending, slot_ids = 0, [], b""
+                    dev.cpu_down(jobs, a.mid, a.down)
+                for group, size in groups:
+                    if size:
+                        kernel = "wide" if group == 16 else "tile" if group == 4 else "routed"
+                        source = a.packed if group == 16 else a.x
+                        op(kernel+"_up", (576, size//group, 1), 128, a.chosen,
+                           source, a.mid, a.gain, offset)
+                        grid = (640, size//8, 1) if group == 16 else (1280, size//group, 1)
+                        op(kernel+"_down", grid, 128, a.chosen, a.mid, a.down, offset)
+                        offset += size
+                if cpu:
+                    # Join both sets of writers before the ordered reduction.
+                    late, = struct.unpack("<q", dev.run(out=a.mid, count=2))
+                    session.stats.cpu_down += cpu
+                    session.stats.cpu_late += late
+                    # Back off on a CPU overrun and probe one additional
+                    # job on success. Feedback never crosses a tile boundary.
+                    cpu_limit = max(1, cpu//2) if late else min(24, cpu_limit+1)
             op("expand", (20, n, 1), 256, a.h, a.ffn, a.out, a.down)
         session.tokens.extend(ids)
         if final:
@@ -401,9 +430,9 @@ class FlashEngine:
 class FlashSession:
     """One conversation. Direct construction creates a private engine."""
 
-    def __init__(self, pack, *, context=4608, batch=4096, cache_gib=20, runner=None, fused_ffn=False):
+    def __init__(self, pack, *, context=4608, batch=4096, cache_gib=20, runner=None, fused_ffn=False, hybrid=False):
         engine = FlashEngine(pack, context=context, batch=batch, cache_gib=cache_gib,
-                             runner=runner, fused_ffn=fused_ffn)
+                             runner=runner, fused_ffn=fused_ffn, hybrid=hybrid)
         try:
             self._bind(engine, True)
         except BaseException:
@@ -495,6 +524,7 @@ class FlashSession:
         if count < 1 or len(self.tokens)+len(tokens)+count > self.context:
             raise ValueError("invalid Flash generation budget")
         hits, misses = self.stats.hits, self.stats.misses
+        cpu_down = self.stats.cpu_down
         prefetched, useful = self.stats.prefetched, self.stats.useful
         start = time.perf_counter()
         scores = self._append(tokens)
@@ -518,6 +548,7 @@ class FlashSession:
             "prompt_tokens": len(tokens), "prefill_seconds": first-start,
             "prefill_tps": len(tokens)/(first-start), "decode_steps": steps,
             "decode_seconds": stop-first, "decode_tps": steps/(stop-first) if steps else None,
+            "cpu_down": self.stats.cpu_down-cpu_down,
             "expert_hits": self.stats.hits-hits, "expert_misses": self.stats.misses-misses,
             "expert_prefetched": self.stats.prefetched-prefetched,
             "expert_prefetch_used": self.stats.useful-useful,

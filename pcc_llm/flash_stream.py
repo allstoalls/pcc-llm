@@ -11,7 +11,7 @@ from .muse_driver import flash_runner
 
 
 class FlashDevice:
-    def __init__(self, source, sizes, shader, names, *, regions=(), runner=None, timeout=180):
+    def __init__(self, source, sizes, shader, names, *, regions=(), runner=None, timeout=180, hybrid=False):
         import fcntl
 
         self.timeout = timeout
@@ -23,7 +23,7 @@ class FlashDevice:
         with ExitStack() as guard:
             guard.callback(self.stack.close)
             if runner is None:
-                runner, _ = self.stack.enter_context(flash_runner())
+                runner, _ = self.stack.enter_context(flash_runner(hybrid=hybrid))
             # Use a private descriptor so the caller keeps its cache policy.
             model = self.stack.enter_context(open(source.stream.name, "rb"))
             fd = model.fileno()
@@ -83,6 +83,12 @@ class FlashDevice:
         if result[length:] != self.ack:
             raise RuntimeError("Flash device protocol mismatch")
         return result[:length]
+
+    def cpu_down(self, jobs, mid, down):
+        """Begin a region whose Metal commands touch other routes only."""
+        if self.ops or not 1 <= len(jobs) <= 24:
+            raise ValueError("invalid Flash CPU projection region")
+        self.ops.extend(struct.pack("<4q24I", -1, len(jobs), mid, down, *jobs, *([0]*(24-len(jobs)))))
 
     def add(self, name, grid, threads, *params):
         values = list(params)

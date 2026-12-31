@@ -131,5 +131,14 @@ def muse_runner(compiler=DEFAULT_COMPILER, *, cache=True):
     return _runner("muse", compiler, cache)
 
 
-def flash_runner(*, cache=True):
-    return _runner("flash", "pcc1", cache)
+@contextmanager
+def flash_runner(*, cache=True, hybrid=False):
+    with _runner("flash", "pcc1", cache) as (runner, stats):
+        if hybrid:
+            from .flash_cpu import build_neon
+
+            start = time.perf_counter_ns()
+            build_neon(runner.parent)
+            stats["prepare_ms"] += (time.perf_counter_ns()-start)/1e6
+            stats["cpu"] = "neon"
+        yield runner, stats

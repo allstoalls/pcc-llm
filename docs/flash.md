@@ -2,7 +2,7 @@
 
 ## Checkpoint
 
-Use the complete single-file [ds41f-tq2 release](https://github.com/antirez/ds4/blob/f2593ef876c0bdbd4456b4fcf98004f261edec6b/docs/MODELS.md#deepseek-v41-flash)
+Use the complete single-file [ds41f-tq2 release](https://github.com/antirez/ds4/blob/18495dccf94a1f15c5e3442437dcfc01f1649859/docs/MODELS.md#deepseek-v41-flash)
 on a local SSD. The tested file is `DeepSeek-V4.1-Flash-1214-TQ2-TQ2_5-layer.gguf`
 (365,713,686,528 bytes, SHA-256
 `a8ce7e7d6ab056009e96484cee428f2c68c8d871e47a31b7bbba447aff1947b4`).
@@ -36,6 +36,7 @@ a ds4 or Strata installation for inference.
 | `--stream` | Write the answer to stdout as tokens arrive. With `--stats`, write the timings to stderr. |
 | `--batch-size` | Prefill up to 4,096 positions at a time. The default is capped at the prompt length. |
 | `--cache-gib` | Integer GiB for expert slots, from 1 to 48. The budget must fit every distinct expert in one layer of a batch. At the default batch limit this requires at least 4 GiB. |
+| `--hybrid` | Try NEON down projections alongside Metal on long prompts. Requires the Apple command line tools. |
 | `--stats` | Report driver preparation, inference timings and expert hits and misses. Decode time excludes the first token's forward pass, which belongs to prefill. |
 
 Support is experimental and limited to the 40-layer text model. Multimodal
@@ -135,6 +136,34 @@ consumer finishes. A failed host plan drains the submitted command before
 releasing its resources. The overlap windows depend on the route and tile
 size. Short requests keep demand reads.
 
+### Experimental hybrid prefill
+
+Use `--hybrid` with `examples.packed_model` or `scripts.measure_flash`, or
+pass `hybrid=True` to `FlashEngine` or `FlashSession`. If you supply a
+runner, create it with `flash_runner(hybrid=True)`. The installed pcc1
+builds the same freestanding driver. Apple Clang builds a small arm64
+NEON library in the private runner directory for this mode. It uses the
+same TQ2_5 centroids as Metal. The library is removed with the runner.
+This mode and `fused_ffn` use different route formats and cannot be combined.
+
+For tiles of at least 2,048 tokens, split each wave into strips of 16,
+four and one. The short strips consume the normalized float32 values,
+which already contain the same BF16 rounding as the packed input.
+Only the final wave can assign work to the CPU. An expert used once
+can send its entire 2,304 by 5,120 down projection to NEON. Metal still
+computes gate, up and SwiGLU. It also handles every other expert.
+Both devices use the same slots and write disjoint route outputs.
+The original top-six reduction waits for both devices.
+
+The scheduler initially allows one CPU job per 512 wide positions,
+up to 24 per layer. It halves the assigned count for the next layer
+if Metal was already done when the CPU returned, then increases the
+limit one at a time. That hint is local to the current tile. The
+benchmark reports completed CPU projections in `prefill_cpu_down` and
+the number of late completion observations in `prefill_cpu_late`.
+The latter includes scheduling overhead and does not measure GPU idle
+time. Short tiles and single-token decode use the existing Metal graph.
+
 ### Experimental fused FFN
 
 Set `fused_ffn=True` on `FlashEngine` or `FlashSession` to try the fused
@@ -212,16 +241,17 @@ At eight or more positions, four heads share each KV row. A single
 decode step keeps separate groups per head for greater parallelism.
 
 Implementation references include [Apple's CPU and GPU synchronization example](https://developer.apple.com/documentation/metal/synchronizing-cpu-and-gpu-work),
-[Strata's grouped expert kernels](https://github.com/niko1221/strata/blob/233fe3b3d56092434d36943ce7128b102cda3534/engine/metal/kernels/moe_mm.metal),
-[ds4's trellis codebooks](https://github.com/antirez/ds4/blob/f2593ef876c0bdbd4456b4fcf98004f261edec6b/metal/trellis.h),
-[ds4's Metal streaming implementation](https://github.com/antirez/ds4/blob/f2593ef876c0bdbd4456b4fcf98004f261edec6b/ds4_metal.m),
-[Strata's prefetch scheduler](https://github.com/niko1221/strata/blob/233fe3b3d56092434d36943ce7128b102cda3534/engine/src/core/expert_source.cpp)
+[Strata's grouped expert kernels](https://github.com/niko1221/strata/blob/03bfd7fa6b43cb5cde8f060b01ffb526eda0d7b3/engine/metal/kernels/moe_mm.metal),
+[AmaFloat's SSD cache and scheduling experiments](https://github.com/AmaLS367/AmaFloat/blob/ad6324f32aac407c636982240b42fb7e19333e56/docs/qwen4-laptop.md),
+[ds4's trellis codebooks](https://github.com/antirez/ds4/blob/18495dccf94a1f15c5e3442437dcfc01f1649859/metal/trellis.h),
+[ds4's Metal streaming implementation](https://github.com/antirez/ds4/blob/18495dccf94a1f15c5e3442437dcfc01f1649859/ds4_metal.m),
+[Strata's prefetch scheduler](https://github.com/niko1221/strata/blob/03bfd7fa6b43cb5cde8f060b01ffb526eda0d7b3/engine/src/core/expert_source.cpp)
 and the [DeepSeek model definition](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/8108c1f477ea07125394e8be834696f6f9b13cfe/inference/model.py).
 The trellis tables include the upstream notice in `pcc_llm/trellis.py`.
 
 ## Reproduce the comparison
 
-Use an unmodified [ds4 checkout](https://github.com/antirez/ds4/tree/f2593ef876c0bdbd4456b4fcf98004f261edec6b)
+Use an unmodified [ds4 checkout](https://github.com/antirez/ds4/tree/18495dccf94a1f15c5e3442437dcfc01f1649859)
 with its own `ds4-bench` built for Metal. Run both commands from pcc-llm.
 Use the same local checkpoint and text file. Each process starts with
 an empty logical expert cache. Filesystem cache state can vary.
@@ -238,10 +268,11 @@ python -m scripts.measure_flash "$model" "$text" \
   --prefill 4096 --steps 100 --context 4608 --reference "$results/frontier_004096.logits.json"
 ```
 
-Run the Python command again with `--fused-ffn` to compare the experimental
-path on the same checkpoint and sequence. The JSON field `fused_ffn`
-reports the requested mode. Tiles below 2,048 tokens use separate projections
-in both modes.
+Repeat the Python command with `--hybrid` for CPU and Metal scheduling.
+Use a separate run with `--fused-ffn` for fused projections. The JSON
+field `fused_ffn` reports the fusion setting and `driver.cpu` identifies
+the optional NEON library. Tiles below 2,048 tokens use the original
+Metal projections in all three modes.
 
 The benchmark consumes the first 4,096 raw IDs and feeds the next 100 IDs one
 at a time. It times forward passes, including routing and SSD waits, separately
@@ -266,6 +297,36 @@ counts those verified against the full tile. Both are included in
 `prefill_loads`. Filesystem caching affects physical disk traffic.
 
 ## Local measurements
+
+### Hybrid validation on M2 Max
+
+The 96 GiB M2 Max run used the installed python-cc 0.1.8 pcc1 on macOS
+27.2.1. The reference driver came from pcc-llm 12f913d. The hybrid
+driver used the same GPU kernels and slot budget. The inputs were
+4,096 prompt tokens and 100 teacher-forced steps, with 4,608 positions
+allocated. Each run started a fresh process.
+
+On this input the scheduler reduced the padded route count from
+1,095,264 to 1,030,173. It assigned 830 down projections to NEON.
+The GPU still computed the projections for every other route.
+All 3,192 prefix reads were used. Both versions loaded 12,052 expert
+slots in prefill and 3,178 in decode. CPU and GPU arithmetic matched
+on 100 pairs of real experts sampled across the 40 layers.
+
+All 101 full-vocabulary float32 digests matched the previous revision.
+The ds4 18495dc prompt frontier ranked the same token first (80846),
+with a logit correlation of 0.99802. Two interleaved 4,096-token
+sessions matched isolated references for 15 and 16 positions, including
+a step after resetting the other session. Short chat checks included
+arithmetic, a capital city and a Python list comprehension. These checks
+cover this checkpoint and device. Floating-point contraction and SIMD
+reduction order can vary by GPU and compiler.
+
+Concurrent CPU jobs interrupted the performance comparison. Hybrid mode
+remains opt-in pending repeatable speed measurements. The earlier table
+below covers a separate experiment.
+
+### Earlier fused FFN measurements
 
 Apple M2 Max, 96 GiB, macOS 27.2.1 arm64, installed `python-cc` 0.1.8
 candidate wheel and its `pcc1`. Each engine consumed the same 4,096 input

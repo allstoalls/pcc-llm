@@ -28,12 +28,15 @@ def measure(session, ids, count, steps, reference=None, *, trace=None):
     stats = session.stats
     transferred, concurrent = stats.expert_bytes, stats.overlapped_bytes
     initial_misses = stats.misses
+    cpu_down, cpu_late = stats.cpu_down, stats.cpu_late
     prefetched, useful = stats.prefetched, stats.useful
     start = time.perf_counter()
     logits = session.append(ids[:count])
     prefill = time.perf_counter()-start
     record(logits)
     cold = stats.misses-initial_misses
+    cpu_down = stats.cpu_down-cpu_down
+    cpu_late = stats.cpu_late-cpu_late
     loaded = stats.expert_bytes-transferred
     overlapping = stats.overlapped_bytes-concurrent
     early_loads = stats.prefetched-prefetched
@@ -47,6 +50,7 @@ def measure(session, ids, count, steps, reference=None, *, trace=None):
     if not all(map(math.isfinite, logits)):
         raise ArithmeticError("nonfinite Flash frontier")
     data = {
+        "prefill_cpu_down": cpu_down, "prefill_cpu_late": cpu_late,
         "prefill_tokens": count, "prefill_tps": count/prefill,
         "gen_tokens": steps, "gen_tps": steps/sum(times), "gen_first_ms": times[0]*1000,
         "gen_steady_tps": (steps-1)/sum(times[1:]) if steps > 1 else None,
@@ -75,7 +79,9 @@ def main():
     parser.add_argument("--context", type=int, default=4608)
     parser.add_argument("--cache-gib", type=int, default=20)
     parser.add_argument("--batch-size", type=int)
-    parser.add_argument("--fused-ffn", action="store_true",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--hybrid", action="store_true", help="split sparse Flash projections between NEON and Metal")
+    mode.add_argument("--fused-ffn", action="store_true",
                         help="measure experimental fused Q8 and compact routes on long tiles")
     parser.add_argument("--trace", type=Path, help="save a top ID and full logit digest per position")
     parser.add_argument("--reference", type=Path, help="ds4-bench frontier logits JSON")
@@ -85,9 +91,9 @@ def main():
         ids = FlashTokenizer(pack.metadata).encode(args.prompt.read_bytes().decode())
         batch = min(4096, args.prefill) if args.batch_size is None else args.batch_size
         with (
-            flash_runner() as (runner, driver),
+            flash_runner(hybrid=args.hybrid) as (runner, driver),
             FlashSession(pack, context=args.context, batch=batch,
-                         cache_gib=args.cache_gib, runner=runner, fused_ffn=args.fused_ffn) as session,
+                         cache_gib=args.cache_gib, runner=runner, fused_ffn=args.fused_ffn, hybrid=args.hybrid) as session,
         ):
             trace = [] if args.trace else None
             data = measure(session, ids, args.prefill, args.steps, reference, trace=trace)

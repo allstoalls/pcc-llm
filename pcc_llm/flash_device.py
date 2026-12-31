@@ -16,7 +16,8 @@ from pcc.gpu_runtime.metal_device import (
     pcc_metal_device_pipeline_create, pcc_metal_device_pipeline_release, pcc_metal_device_set_math_mode,
 )
 from pcc.unsafe import (
-    call_c_abi, calloc, cstr, darwin_libsystem_symbol, free, function_addr, load_i64,
+    call_c_abi, calloc, cstr, darwin_libsystem_symbol, dynamic_library_close, dynamic_library_open,
+    dynamic_library_symbol, free, function_addr, load_i64,
     load_ptr, memset, null, page_free, ptr_add, ptr_is_null, read, stack_alloc, store_i64, store_ptr, write,
 )
 
@@ -107,8 +108,42 @@ def flash_join(record) -> i64:
     return 0
 
 
+@c_abi_export("flash_cpu_down")
+def flash_cpu_down(state, job) -> i64:
+    # The optional NEON image lives beside this private driver. Its entry
+    # joins all row workers before returning, including on validation errors.
+    h = load_ptr(state, 48)
+    # Two words following the mapping table belong to this worker.
+    # Resolve the optional library once, on the first CPU assignment.
+    slot = ptr_add(state, 584 + load_i64(h, 56) * 32)
+    project = load_ptr(slot, 8)
+    if ptr_is_null(project):
+        lib = dynamic_library_open(cstr("@executable_path/flash-neon.dylib"))
+        if ptr_is_null(lib):
+            return 25
+        store_ptr(slot, 0, lib)
+        project = dynamic_library_symbol(lib, cstr("flash_neon_down"))
+        if ptr_is_null(project):
+            return 26
+        store_ptr(slot, 8, project)
+    result = stack_alloc(8)
+    call_c_abi(project, "i64", ("ptr", "ptr", "i64", "ptr", "i64"),
+               (job, load_ptr(state, 32), load_i64(h, 24), load_ptr(state, 40), load_i64(h, 32)), result)
+    return load_i64(result, 0)
+
+
 @c_abi_export("flash_launch")
 def flash_launch(ctx, state, ops, count: i64, reads: i64) -> i64:
+    # An independent CPU projection may accompany a Metal-only region.
+    # The host has retired its input producer and all slot replacements.
+    cpu = ops
+    hybrid: i64 = 0
+    if load_i64(ops, 0) == -1:
+        if count < 2 or reads != 0:
+            return 27
+        hybrid = 1
+        ops = ptr_add(ops, 128)
+        count = count - 1
     buffer = _send(ctx, load_ptr(ctx, CONTEXT_QUEUE), cstr("commandBuffer"))
     if ptr_is_null(buffer):
         return 20
@@ -161,9 +196,18 @@ def flash_launch(ctx, state, ops, count: i64, reads: i64) -> i64:
     # Only the independent prefix may run during DMA. Even a failed
     # pread must retire this command buffer before we release its storage.
     result: i64 = flash_fetch(state, reads)
+    late: i64 = 0
+    if hybrid != 0:
+        result = flash_cpu_down(state, cpu)
+        if _send_word(ctx, buffer, cstr("status")) == COMMAND_BUFFER_COMPLETED:
+            late = 1
     _send_void(ctx, buffer, cstr("waitUntilCompleted"))
     if _send_word(ctx, buffer, cstr("status")) != COMMAND_BUFFER_COMPLETED:
         return 23
+    if hybrid != 0 and result == 0:
+        # The first activation is dead after both sets of projections.
+        # Return one timing hint without inserting another round trip.
+        store_i64(load_ptr(state, 40), load_i64(cpu, 16) * 4, late)
     return result
 
 
@@ -307,7 +351,7 @@ def flash_main() -> i64:
     if pcc_metal_device_open(slot) != 0:
         return 3
     ctx = load_ptr(slot, 0)
-    state = calloc(1, 584 + regions * 32)
+    state = calloc(1, 584 + regions * 32 + 16)
     # One tile can request 4096 * 24 Engram rows and 384 * 3
     # expert matrices in the same independent transfer phase.
     plan = calloc(1, 100000 * 32 + 512 * 128)
@@ -315,6 +359,9 @@ def flash_main() -> i64:
     status: i64 = 4
     if ptr_is_null(state) == 0 and ptr_is_null(plan) == 0 and ptr_is_null(src) == 0:
         status = flash_process(ctx, state, h, plan, src)
+        lib = load_ptr(state, 584 + regions * 32)
+        if ptr_is_null(lib) == 0:
+            dynamic_library_close(lib)
         i: i64 = 0
         while i < count:
             pipeline = load_ptr(state, 72 + 8 * i)

@@ -330,9 +330,11 @@ def test_mapped_projections_match_the_original_reduction(tmp_path):
             device.close()
 
 
-@pytest.mark.parametrize("batch", [2048, 2049])
-@pytest.mark.parametrize("fused", [False, True])
-def test_engram_prefetch_schedule_and_sparse_fallback(batch, fused):
+@pytest.mark.parametrize("batch, fused, hybrid", [
+    (2048, False, False), (2049, False, False), (2048, True, False), (2049, True, False),
+    (4096, False, True),
+])
+def test_engram_prefetch_schedule_and_sparse_fallback(batch, fused, hybrid):
     from collections import Counter, defaultdict
 
     arena = Arena(batch, batch, fused_ffn=fused)
@@ -349,6 +351,15 @@ def test_engram_prefetch_schedule_and_sparse_fallback(batch, fused):
             self.routed = 0
             self.confirmed = set()
             self.kernels = Counter()
+            self.cpu = []
+
+        def cpu_down(self, jobs, mid, down):
+            assert not self.ops and self.layer != 21
+            assert (mid, down) == (arena.mid, arena.down)
+            assert len({job >> 16 for job in jobs}) == len(jobs)
+            assert all((job & 65535) >= 6*batch-64 for job in jobs)
+            self.cpu.append(len(jobs))
+            self.ops.extend(bytes(128))
 
         def set_direct(self, direct):
             self.direct = direct
@@ -376,11 +387,20 @@ def test_engram_prefetch_schedule_and_sparse_fallback(batch, fused):
                     start = 0 if self.layer == 0 else 2*batch*(self.layer-2)
                     assert dst == arena.rows*4+(start+received[self.layer]-1)*264
             self.ops.clear()
+            if out == arena.mid:
+                assert count == 2 and not reads and not upload and self.cpu
+                return struct.pack("<q", len(self.cpu) == 1)
             if count:
                 # Limit the first segment to a strict subset. No unseen
                 # expert may be fetched before the remaining routes arrive.
                 limit = 6 if self.layer == 20 else (384 if self.routed or count == 6*batch else 96)
                 ids = [i % limit for i in range(count)]
+                if hybrid and limit == 384:
+                    # Enough hot work for a single cold wave, with 64
+                    # experts used exactly once at the end of that wave.
+                    hot = count*2//3
+                    ids = ([i % 64 for i in range(hot)] +
+                           [96+i%224 for i in range(count-hot-64)] + list(range(320, 384)))
                 self.confirmed.update((self.layer, i) for i in ids)
                 self.routed += count
                 if self.routed == 6*batch:
@@ -394,11 +414,16 @@ def test_engram_prefetch_schedule_and_sparse_fallback(batch, fused):
 
     model = FlashEngine.__new__(FlashEngine)
     model.a, model.cache, model.device = arena, cache, Device()
-    model._clock, model.context = 0, batch
+    model._clock, model.context, model.hybrid = 0, batch, hybrid
     session = SimpleNamespace(tokens=[], _kv=arena.states[0], stats=SessionStats())
     model.layout = SimpleNamespace(embedding=0, dense=defaultdict(int), engram_reads=rows)
     model._tile(session, [0]*batch, False)
     assert model.device.layer == 40 and model.device.direct
+    if hybrid:
+        counts = model.device.cpu
+        assert len(counts) == 39 and counts[0] > 4
+        assert counts[1] == counts[0]//2 and counts[2] == counts[1]+1
+        assert session.stats.cpu_down == sum(counts) and session.stats.cpu_late == 1
     assert model.device.kernels["q8_swiglu"] == (40 if fused else 0)
     assert model.device.kernels["pack_input"] == (0 if fused else 40)
     assert model.device.kernels["shared_gate"] == (0 if fused else 40)
@@ -406,7 +431,7 @@ def test_engram_prefetch_schedule_and_sparse_fallback(batch, fused):
     assert requested == {(layer, i): 1 for layer in range(40)
                          for i in range(6 if layer == 20 else 384)}
     assert cache.misses == len(requested)
-    assert cache.prefetched == cache.useful == (39*80+6 if batch == 2048 else 0)
+    assert cache.prefetched == cache.useful == (39*80+6 if batch % 8 == 0 else 0)
 
 
 @pytest.mark.parametrize("missing", [0, 1, 16, 17, 32, 96, 97, 224, 225, 384])
@@ -794,5 +819,103 @@ kernel void reference_gate(ARGS) {
                     assert result[:length] != b"\xff"*length
                     assert result[:length] == result[start:start+length], (width, n)
                     assert result[start+length:] == b"\xff"*(len(result)-start-length)
+        finally:
+            dev.close()
+
+
+def test_cpu_jobs_share_only_retired_single_use_slots():
+    from collections import Counter
+    from pcc_llm.flash_layout import expert_waves
+
+    # A 17th route is the tail of a popular expert. It stays on Metal.
+    slots = [3]*12288+[0]*512+[1]*17+[2]*3+[4]+[5]
+    loads = [(i, 1, i*EXPERT_BYTES, EXPERT_BYTES) for i in [0, 1, 2, 4, 5]]
+    order, waves = expert_waves(slots, loads, 16, hybrid=True)
+    ready, cold = waves
+    assert not ready.incoming and ready.cpu == 0
+    assert cold.incoming == loads and cold.cpu == 1
+    assert cold.groups == ((16, 528), (4, 4), (1, 2))
+    assert slots[order[-1]] in (4, 5)
+    assert sorted(i for i in order if i >= 0) == list(range(len(slots)))
+    assert expert_waves(slots, loads, 1, hybrid=True) == expert_waves(slots, loads, 1)
+    for seed in range(100):
+        rng = random.Random(seed)
+        slots = [i for i in range(64) for _ in range(rng.choice((1, 1, 2, 4, 5, 15, 16, 17, 128)))]
+        rng.shuffle(slots)
+        freq = Counter(slots)
+        loads = [(i, 1, i*EXPERT_BYTES, EXPERT_BYTES) for i in rng.sample(range(64), seed % 65)]
+        order, waves = expert_waves(slots, loads, 16, hybrid=True)
+        assert sorted(i for i in order if i >= 0) == list(range(len(slots)))
+        assert sorted(r for w in waves for r in w.incoming) == sorted(loads)
+        for wave in waves:
+            owned = {r[2]//EXPERT_BYTES for r in wave.incoming}
+            if not owned:
+                owned = set(slots)-{r[2]//EXPERT_BYTES for r in loads}
+            at = wave.first
+            for width, count in wave.groups:
+                assert count % width == 0
+                for i in range(at, at+count, width):
+                    group = {slots[j] for j in order[i:i+width] if j >= 0}
+                    assert len(group) == 1 and group <= owned
+                at += count
+            if wave.cpu:
+                assert wave is waves[-1] and 0 < wave.cpu <= 24
+                assert all(freq[slots[i]] == 1 and slots[i] in owned for i in order[at:])
+            assert at+wave.cpu == wave.first+wave.length
+
+
+def test_cpu_command_is_bounded_and_must_start_a_region():
+    from pcc_llm.flash_stream import FlashDevice
+
+    dev = FlashDevice.__new__(FlashDevice)
+    dev.ops = bytearray()
+    for jobs in ([], list(range(25))):
+        with pytest.raises(ValueError, match="CPU projection"):
+            dev.cpu_down(jobs, 100, 400000)
+    dev.cpu_down([123, 456], 100, 400000)
+    assert struct.unpack("<4q24I", dev.ops) == (-1, 2, 100, 400000, 123, 456, *([0]*22))
+    with pytest.raises(ValueError, match="CPU projection"):
+        dev.cpu_down([1], 100, 400000)
+    with pytest.raises(ValueError, match="route layouts"):
+        FlashEngine(None, hybrid=True, fused_ffn=True)
+
+
+@pytest.mark.metal
+def test_neon_and_metal_write_disjoint_mixed_experts(tmp_path):
+    from pcc_llm import flash_kernels
+    from pcc_llm.flash_stream import FlashDevice
+
+    rng = random.Random(41214)
+    path = tmp_path/"experts"
+    with path.open("wb") as file:
+        for i in range(2):
+            file.seek(i*EXPERT_BYTES+6082560)
+            blocks = bytearray(rng.randbytes(5120*756))
+            for j in range(0, len(blocks), 84):
+                scale = rng.uniform(0.0001, 0.005)*rng.choice((-1, 1))
+                struct.pack_into("<ee", blocks, j+80, scale, scale*1.5)
+            file.write(blocks)
+    mid, down = 64, 64+2*2304
+    names = ["routed_down"]
+    with path.open("rb") as file:
+        source = SimpleNamespace(stream=file, size=2*EXPERT_BYTES)
+        dev = FlashDevice(source, (4096, source.size, 4*(down+10240)),
+                          flash_kernels.source(), names, hybrid=True)
+        try:
+            data = struct.pack("<4f", 1, 0, 0, 1)
+            dev.run([(0, 1, 0, source.size)], data)
+            for i in range(3):
+                x = [rng.uniform(-1, 1) for _ in range(4608)]
+                dev.add("routed_down", (1280, 2, 1), 128, 0, mid, down, 2)
+                expected = dev.run(upload=struct.pack("<4608f", *x), at=mid, out=down, count=10240)
+                dev.cpu_down([(1-i%2)<<16 | i%2], mid, down)
+                dev.add("routed_down", (1280, 1, 1), 128, 0, mid, down, 3-i%2)
+                result = dev.run(upload=bytes(4*10240), at=down, out=down, count=10240)
+                assert result == expected
+            assert dev.expert_bytes == source.size
+            dev.cpu_down([2<<16], mid, down)
+            dev.add("routed_down", (1280, 1, 1), 128, 0, mid, down, 3)
+            with pytest.raises(RuntimeError, match="status 28"):
+                dev.run()
         finally:
             dev.close()

@@ -318,3 +318,43 @@ def route_waves(slots, loads, width=1):
             reads.extend(cold[slot])
         waves.append((first, len(order)-first, sorted(reads)))
     return order, waves
+
+
+class ExpertWave(NamedTuple):
+    first: int
+    length: int
+    incoming: list
+    groups: tuple
+    cpu: int = 0
+
+
+def expert_waves(slots, loads, width, *, hybrid=False, cpu_limit=24):
+    """Keep the IO boundaries, grouping short tails by their actual size.
+
+    CPU projections use entire single-use experts in the last wave. Only
+    lend one for every 512 wide positions left to cover it on Metal.
+    """
+    order, waves = route_waves(slots, loads, width)
+    if width != 16 or not hybrid:
+        return order, [ExpertWave(i, n, reads, ((width, n),)) for i, n, reads in waves]
+    jobs, result = [], []
+    for wave, (first, length, reads) in enumerate(waves):
+        full, small, tail, single = [], [], [], []
+        for start in range(first, first+length, 16):
+            if order[start+4] >= 0:
+                full.extend(order[start:start+16])
+            elif order[start+1] >= 0:
+                small.extend(order[start:start+4])
+            elif start > first and slots[order[start-16]] == slots[order[start]]:
+                tail.append(order[start])
+            else:
+                single.append(order[start])
+        cpu = min(len(single), len(full)//512, cpu_limit, 24) if wave == len(waves)-1 else 0
+        groups = ((16, len(full)), (4, len(small)), (1, len(tail)+len(single)-cpu))
+        begin = len(jobs)
+        jobs.extend(full)
+        jobs.extend(small)
+        jobs.extend(tail)
+        jobs.extend(single)
+        result.append(ExpertWave(begin, len(jobs)-begin, reads, groups, cpu))
+    return jobs, result

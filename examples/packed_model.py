@@ -70,8 +70,9 @@ def _flash(parser, args, pack):
     if any(not 0 <= t < VOCAB for t in tokens):
         parser.error("invalid Flash token ID")
     with (
-        flash_runner(cache=not args.no_driver_cache) as (runner, driver),
-        FlashSession(pack, context=context, batch=batch, cache_gib=budget, runner=runner) as session,
+        flash_runner(cache=not args.no_driver_cache, hybrid=args.hybrid) as (runner, driver),
+        FlashSession(pack, context=context, batch=batch, cache_gib=budget,
+                     runner=runner, hybrid=args.hybrid) as session,
     ):
         def emit(token):
             sys.stdout.buffer.write(tok.pieces[token])
@@ -100,6 +101,7 @@ def main():
     add_inference_options(parser, flash=True)
     parser.set_defaults(batch_size=None, kv_dtype=None)
     parser.add_argument("--stream", action="store_true", help="stream Flash text on stdout, stats on stderr")
+    parser.add_argument("--hybrid", action="store_true", help="enable experimental NEON and Metal Flash prefill")
     parser.add_argument("--cache-gib", type=int, help="Flash expert slots including staging (default 20 GiB)")
     parser.add_argument("--no-driver-cache", action="store_true", help="rebuild the driver for this invocation")
     parser.add_argument("--context", type=int, help="context size in tokens (Muse also accepts it for planning)")
@@ -122,6 +124,8 @@ def main():
             else:
                 print(json.dumps(result, sort_keys=True, ensure_ascii=False))
             return
+        if args.hybrid:
+            parser.error("--hybrid requires Flash generation")
         if args.cache_gib is not None:
             parser.error("--cache-gib requires Flash generation")
         if args.batch_size is None:
