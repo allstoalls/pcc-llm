@@ -7,6 +7,9 @@ and reads weights from the SSD. No HTTP server is required.
 
 ## What runs here
 
+For controlled inference experiments see [attention bias](docs/llama2c.md#steering-attention)
+and [local edits on image and video latent buffers](docs/latent.md).
+
 | Model | Support in pcc-llm |
 | --- | --- |
 | [Muse Glimmer 1.5 30B](docs/muse.md) | Local text generation from a quantized GGUF, with batched prefill and a reusable KV cache |
