@@ -3,6 +3,8 @@
 This experimental path opens local files directly. Inference never fetches
 weights, starts a server or falls back to the CPU. Run the examples from
 a source checkout. Supply GGUF shards or raw Strata parts in order.
+The example also accepts the first numbered GGUF shard or a folder
+containing exactly one model. It skips separate `mmproj` files.
 
 ```sh
 python -m examples.packed_model model.gguf
@@ -30,10 +32,11 @@ while open.
 | Inkling 2 Mini | SQ-10 Strata | 646 | Individual S_K and SF4 experts with SITU activation |
 | Tencent Hy4-Flash | SQ-64 Strata | 1,433 | Trunk access and raw expert cache |
 | Ling 3.2 Air | Split Strata | 873 | Trunk access and raw expert cache |
+| [Atomic Chat Qwen4-35B-A3B](qwen4.md) | AD-Q6_K GGUF, two shards | 912 | Native text path on PCC and Metal |
 | Qwen4-35B-A3B | Compact and Compact-v3 Strata | 894 each | Trunk access and raw expert cache |
 | Mistral 5 NemoChonk Nano | Compact Strata | 805 | Trunk access and raw expert cache |
 
-Muse was checked with the complete text checkpoint. Other directory counts
+Muse, Flash 1214 TQ2 and Qwen4 AD-Q6_K used complete files. Other directory counts
 come from metadata ranges. Strata counts cover trunk tensors only.
 Expert keys use the MoE directory ordinal and expert ID. Model-specific
 transforms, routing and attention must be implemented separately for each

@@ -15,6 +15,7 @@ and [local edits on image and video latent buffers](docs/latent.md).
 | [Muse Glimmer 1.5 30B](docs/muse.md) | Local text generation from a quantized GGUF, with batched prefill and a reusable KV cache |
 | [llama2.c](docs/llama2c.md) | Local generation, constrained JSON, replay and a loopback server |
 | [DeepSeek V4.1 Flash 1214](docs/flash.md) | Local text generation from the TQ2 GGUF, with SSD streaming for experts and Engram embeddings |
+| [Qwen4-35B-A3B](docs/qwen4.md) | Text chat from the two AD-Q6_K GGUF shards with resident or SSD-backed experts |
 | [Other GGUF and Strata packs](docs/model-packs.md) | Support varies by model, from file inspection to individual operators. [Strata](docs/strata.md) can serve complete models separately. |
 
 ## Install
@@ -40,6 +41,18 @@ cannot import `pcc`, the default `pcc1` path can also build the driver
 using the checkout's `.venv` without activation. A `pcc1` executable on
 `PATH` alone does not supply the Python backend used for linking.
 With `--stats`, `driver.compiler_env` shows `.venv` when this happens.
+
+## Run Qwen4 with pcc1
+
+If you have one [Qwen4 AD-Q6_K download](docs/qwen4.md) in Atomic Chat's
+default macOS folder, quit the app to free memory and run
+
+```sh
+python -m examples.packed_model qwen4 --prompt "What is 17 times 23?" --stream
+```
+
+You can replace `qwen4` with the folder or first shard. PCC reads the
+files directly. The text path supports up to 2,048 tokens including output.
 
 ## Run Muse with pcc1
 
