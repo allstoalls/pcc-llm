@@ -10,14 +10,13 @@ pytestmark = [pytest.mark.metal, pytest.mark.xdist_group(name="metal")]
 
 def test_patch_on_metal(run_on_metal):
     program = """
-from pcc import gpu
-from pcc_llm.latent import Region, patch_tensor
+from pcc_llm.latent import Region, patch_tensor, upload
 from pcc_llm.latent_tune import launch_shape
 
 def apply(data, patch, region):
-    src = gpu.tensor(gpu.f32, patch)
+    src = upload(patch)
     for index in range(5):
-        dst = gpu.tensor(gpu.f32, data)
+        dst = upload(data)
         group, items = launch_shape(index)
         patch_tensor(dst, src, region, group, items)
         print(dst.read().hex())

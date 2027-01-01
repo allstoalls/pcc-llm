@@ -2,8 +2,7 @@
 
 import time
 
-from pcc import gpu
-from pcc_llm.latent import Region, patch_bytes, patch_tensor
+from pcc_llm.latent import Region, patch_bytes, patch_tensor, upload
 
 
 def _median(values: list[int]) -> int:
@@ -55,14 +54,14 @@ def tune_patch(data: bytes, patch: bytes, region: Region, repeats: int = 8):
     if expected == data:
         raise ValueError("a no-op cannot verify the launch")
     samples = []
-    src = gpu.tensor(gpu.f32, patch)
+    src = upload(patch)
     try:
         for pair in range(6):
             row = [0, 0, 0, 0, 0]
             for slot in range(5):
                 index = (pair + slot) % 5
                 group, items = launch_shape(index)
-                dst = gpu.tensor(gpu.f32, data)
+                dst = upload(data)
                 try:
                     start = time.perf_counter_ns()
                     for _ in range(repeats):

@@ -10,11 +10,10 @@ For example, change a 5 by 7 rectangle at the same location in three
 frames, starting at frame 2, row 9 and column 10.
 
 ```python
-from pcc import gpu
-from pcc_llm.latent import Region, patch_tensor
+from pcc_llm.latent import Region, patch_tensor, upload
 
 region = Region((8, 32, 48, 4), (2, 9, 10), (3, 5, 7))
-patch = gpu.tensor(gpu.f32, replacement)
+patch = upload(replacement)
 try:
     patch_tensor(latents, patch, region)
 finally:

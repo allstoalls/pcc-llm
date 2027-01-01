@@ -5,7 +5,7 @@ import struct
 import pytest
 
 from pcc.kernel_ir.entry import prepare_gpu_kernels_for_source
-from pcc_llm.latent import Region, patch_bytes, patch_tensor
+from pcc_llm.latent import Region, patch_bytes, patch_tensor, upload
 from pcc_llm.latent_tune import launch_shape, select_launch, tune_patch
 
 
@@ -39,6 +39,8 @@ def test_bad_region(origin, extent):
 
 
 def test_invalid_inputs_never_launch():
+    with pytest.raises(ValueError, match="binary32"):
+        upload(b"bad")
     r = Region((1, 2, 2, 1), (0, 0, 0), (1, 1, 1))
     data = bytearray(4)
     with pytest.raises(ValueError, match="separate"):

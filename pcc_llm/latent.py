@@ -9,6 +9,13 @@ from __future__ import annotations
 from pcc import gpu
 
 
+def upload(data: bytes):
+    """Create a caller-owned f32 tensor in the kernel module's device context."""
+    if not data or len(data) % 4:
+        raise ValueError("expected complete binary32 elements")
+    return gpu.tensor(gpu.f32, data)
+
+
 class Region:
     """All coordinates and extents are in latent cells."""
 
