@@ -94,9 +94,8 @@ def _qwen4(args, pack):
     from pcc_llm.qwen4_metal import generate
     from pcc_llm.qwen4 import Qwen4Tokenizer, describe_qwen4
 
-    if (args.compiler != "pcc1" or args.hybrid or args.kv_dtype or args.batch_size not in (None, 1)
-            or args.cache_gib is not None):
-        raise ValueError("Qwen4 requires pcc1 and batch size 1. Omit --hybrid, --kv-dtype and --cache-gib.")
+    if args.compiler != "pcc1" or args.hybrid or args.kv_dtype or args.cache_gib is not None:
+        raise ValueError("Qwen4 requires pcc1. Omit --hybrid, --kv-dtype and --cache-gib.")
     info = describe_qwen4(pack)
     tok = Qwen4Tokenizer(pack.metadata)
     effort = args.reasoning_effort or "off"
@@ -125,7 +124,8 @@ def _qwen4(args, pack):
     output, timing = generate(
         pack, ids, args.count if args.count is not None else default_count,
         context=2048 if args.context is None else args.context,
-        cache=not args.no_driver_cache, buffer_mib=args.buffer_mib, on_token=emit if args.stream else None,
+        cache=not args.no_driver_cache, buffer_mib=args.buffer_mib, batch_size=args.batch_size,
+        on_token=emit if args.stream else None,
     )
     result = {"tokens": output, "backend": "pcc1-metal"}
     if not args.tokens:

@@ -37,12 +37,17 @@ JSON
   or use `reasoning_effort` in the chat object. Unknown templates are rejected.
 - The limit is 2,048 tokens including the requested output. `--count`
   defaults to 256 for text or 1 for raw `--tokens`. Decoding is greedy.
-  Inputs are evaluated one token at a time. Images, tools, speculative
-  decoding and sparse selection beyond 2,048 positions are unsupported.
+  Prompt tiles cover up to 256 positions by default. Use `--batch-size`
+  to set a lower limit. Decoding advances one position per step.
+  Images, tools, speculative decoding and sparse selection beyond 2,048
+  positions are unsupported.
 - The command uses the installed `pcc1` driver. `--stats` reports
   `backend`, `driver`, separate load and execution times, `mapped_bytes`,
-  `streamed_experts` and `expert_bytes`. Mapped size measures file spans.
-  Process RSS also includes the working buffers and runtime.
+  `streamed_experts` and `expert_bytes`. Mapped size covers page-rounded
+  file spans. `expert_bytes` counts completed expert read requests, including
+  repeat reads satisfied by the OS cache. It excludes demand paging.
+  `prefill_hits` includes repeated uses in one tile. `decode_hits` measures
+  reuse between positions. A resident run bypasses the slot cache.
 
 ## Execution and memory
 
@@ -60,22 +65,57 @@ fit in the model's selection budget. The next-token predictor in the
 checkpoint is optional and unused. The second shard is a 20.27 GiB PLE
 table. Only 16 rows (2,176 bytes) are read per input position.
 
-At startup the planner estimates available unified memory from the macOS
-page counters and reserves 4 GiB for other activity. With enough space it
-maps about 29.27 GiB, including the expert matrices. With less space it
-maps about 2.85 GiB of dense weights and stages only the eight experts
-selected in each layer. The staging buffer is reused after each layer.
-A repeated expert is read again on the next token. Under active memory
-pressure the command asks
-you to free memory before starting. `--buffer-mib 4096` sets a cap on planned
-weight mappings and device buffers and selects the SSD path on this model.
-It does not cap the RSS of the Python process or the operating system cache.
+At startup the planner estimates available unified memory from macOS
+page counters and reserves 4 GiB for other activity. It measures the actual
+tensor spans, context state, per-position scratch and page alignment.
+It chooses the largest tile that keeps the trunk mapped. The example
+checkpoint maps 29.27 GiB even though the two files total 50.42 GiB.
+The driver lets Metal access file-backed pages without locking them all
+on the CPU. Resident here means that every expert has a persistent mapping.
+
+If even one position would exceed the budget, the planner maps only the
+dense weights (about 2.85 GiB) and uses the remaining space for expert
+slots. Each slot fits the largest gate, up and down triple in this checkpoint.
+The cache retains popular (layer, expert) pairs across tiles and decode
+steps. It pins the selected experts until their projections finish.
+Only misses issue reads. The planner reduces the tile size when necessary
+to fit all distinct routes. Under memory pressure it stops before launch.
+
+`--buffer-mib 4096` caps planned mappings and device buffers at 4 GiB.
+It does not cap the Python process, Metal overhead or OS file cache.
 Use `--stats` to check for `"streamed_experts": true`. The separate `--stream`
 option only controls when text is displayed.
 
 ```sh
 python -m examples.packed_model qwen4 --buffer-mib 4096 --prompt "What is 12 plus 5?" --stream --stats
 ```
+
+## Local comparison
+
+On a 96 GiB Apple silicon Mac, a fresh process per run used the same
+AD-Q6_K shards, 141 prompt tokens, context 2,048 and greedy decoding.
+The task extracted a warehouse record into JSON and calculated the stock.
+All five runs returned the same 54-token answer including a stock of 400.
+The original llama.cpp b13742 executable (52fa5cbd2) was a separate
+comparison process. Its verbose prompt IDs matched PCC's input.
+The installed python-cc 0.1.8 supplied pcc1. Token rates exclude driver
+compilation and model setup. First-use mapping costs can fall inside
+prefill. These are single runs under variable system load.
+
+| Path | Prefill tokens/s | Decode tokens/s | Sampled peak tree RSS | Expert read requests |
+| --- | ---: | ---: | ---: | ---: |
+| d634e1e resident | 14.32 | 27.32 | 29.49 GiB | None |
+| d634e1e SSD, 4 GiB limit | 8.33 | 7.12 | 3.09 GiB | 161.03 GiB |
+| PCC resident | 89.29 | 33.00 | 0.31 GiB | None |
+| PCC SSD, 4 GiB limit | 83.05 | 7.71 | 1.18 GiB | 48.65 GiB |
+| llama.cpp | 494.92 | 49.15 | 30.32 GiB | Unmeasured |
+
+**RSS misses Metal shared mappings.** With pageable mappings the resident
+process still planned 29.46 GiB. Peak system wired memory above the starting
+sample was 29.45 GiB for resident, 4.21 GiB for SSD and 30.03 GiB for
+llama.cpp. That includes unrelated system activity. The SSD run used
+310 slots and served 4,707 of 17,280 decode routes from cache.
+The answer check covers this prompt only.
 
 ## Checks
 

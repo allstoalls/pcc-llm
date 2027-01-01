@@ -1,4 +1,4 @@
-"""Metal kernels for one causal step of the Qwen4-35B-A3B text trunk."""
+"""Metal kernels for causal tiles of the Qwen4-35B-A3B text trunk."""
 
 import re
 
@@ -7,10 +7,14 @@ SOURCE = r"""
 #include <metal_stdlib>
 using namespace metal;
 #define ARGS device const uchar *d [[buffer(0)]], device const uchar *e [[buffer(1)]], \
-             device float *a [[buffer(2)]], \
+             device float *arena [[buffer(2)]], \
              constant uint *p [[buffer(3)]], uint3 g [[threadgroup_position_in_grid]], \
              uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], \
              uint3 tid [[thread_position_in_grid]]
+
+// Independent activations are strided by token. Persistent state,
+// upload records and selected expert IDs use absolute arena offsets.
+#define ROW device float *a = arena + p[18] + g.z*p[19]
 
 inline float sigmoid(float x) { return 1.f / (1.f + exp(-x)); }
 inline float fp16(device const uchar *b) { return float(*reinterpret_cast<device const half *>(b)); }
@@ -48,14 +52,40 @@ inline float q6_dot(device const uchar *b, device const float *x, uint n, uint l
     return simd_sum(v);
 }
 
+// Decode dense Q8 rows in pairs. Both dot products reuse each input
+// vector, with identical lane assignment and accumulation to project_tile.
+kernel void project_pair(ARGS) {
+    ROW;
+    uint row = (g.x*4+sg)*2, n = p[3];
+    if (row >= p[4]) return;
+    auto b = d+ulong(p[0])*4+row*(n/32*34);
+    auto x = reinterpret_cast<device const float4 *>(a+p[1]);
+    float2 sums = 0;
+    for (uint j=lane; j<n/4; j+=32) {
+        float4 v = x[j];
+        #pragma unroll
+        for (uint k=0; k<2; ++k) {
+            auto block = b+(k*(n/32)+j/8)*34;
+            auto w = reinterpret_cast<device const packed_char4 *>(block+2);
+            sums[k] += fp16(block)*dot(float4(w[j%8]),v);
+        }
+    }
+    sums = simd_sum(sums);
+    if (!lane) {
+        a[p[2]+row] = sums.x;
+        a[p[2]+row+1] = sums.y;
+    }
+}
+
 // One SIMD group per row. p[7] selects the quantization independently of
 // expert routing. Shared and routed projections have disjoint outputs.
 kernel void project(ARGS) {
+    ROW;
     uint r = g.x*4+sg, n = p[3], rows = p[4];
-    uint bank = p[5] ? uint(a[p[5]+g.y]) : 0;
+    uint bank = p[5] ? uint(arena[p[5]+g.z*8+g.y]) : 0;
     auto x = a+p[1]+g.y*p[6];
-    auto b = (p[8] ? e : d)+ulong(p[0])*4;
-    if (p[8]) bank = g.y;
+    auto b = (p[8] ? e+ulong(bank)*p[8] : d)+ulong(p[0])*4;
+    if (p[8]) bank = 0;
     uint row = r+bank*rows;
     float sum = 0;
     if (p[7] == 0) {
@@ -70,12 +100,51 @@ kernel void project(ARGS) {
     if (!lane) a[p[2]+g.y*rows+r] = sum;
 }
 
+// Four positions and two rows per SIMD group. Preserve the scalar
+// projection's lane assignment and accumulation order, including tails.
+kernel void project_tile(ARGS) {
+    uint row = (g.x*4+sg)*2, n = p[3], start = g.z*4;
+    if (row >= p[5]) return;
+    auto b = d+ulong(p[0])*4+row*(n/32*34);
+    float sums[4][2] = {};
+    for (uint j = lane*4; j < n; j += 128) {
+        float4 w[2];
+        float scale[2];
+        #pragma unroll
+        for (uint k=0; k<2; ++k) {
+            auto block = b+(k*(n/32)+j/32)*34;
+            w[k] = float4(*reinterpret_cast<device const packed_char4 *>(block+2+j%32));
+            scale[k] = fp16(block);
+        }
+        #pragma unroll
+        for (uint t=0; t<4; ++t) {
+            if (start+t >= p[4]) continue;
+            auto x = arena+(start+t)*p[19]+p[1]+j;
+            float4 v = *reinterpret_cast<device const float4 *>(x);
+            #pragma unroll
+            for (uint k=0; k<2; ++k) sums[t][k] += scale[k]*dot(w[k],v);
+        }
+    }
+    #pragma unroll
+    for (uint t=0; t<4; ++t) {
+        if (start+t >= p[4]) continue;
+        #pragma unroll
+        for (uint k=0; k<2; ++k) {
+            float v = simd_sum(sums[t][k]);
+            if (!lane) arena[(start+t)*p[19]+p[2]+row+k] = v;
+        }
+    }
+}
+
 kernel void embedding(ARGS) {
-    a[p[1]+tid.x] = q8(d+ulong(p[0])*4+p[2]*2176, tid.x%2048);
+    ROW;
+    uint token = as_type<uint>(arena[p[2]+g.z*545]);
+    a[p[1]+tid.x] = q8(d+ulong(p[0])*4+token*2176, tid.x%2048);
 }
 
 kernel void unpack_ple(ARGS) {
-    a[p[1]+tid.x] = q8(reinterpret_cast<device const uchar *>(a+p[0]), tid.x);
+    ROW;
+    a[p[1]+tid.x] = q8(reinterpret_cast<device const uchar *>(arena+p[0]+g.z*545+1), tid.x);
 }
 
 inline float norm_scale(device const float *x, uint n, uint lane, bool l2) {
@@ -86,6 +155,7 @@ inline float norm_scale(device const float *x, uint n, uint lane, bool l2) {
 }
 
 kernel void group_norm(ARGS) {
+    ROW;
     uint n = p[3];
     auto x = a+p[1]+g.x*n;
     auto w = reinterpret_cast<device const float *>(d)+p[0]+g.x*n;
@@ -94,21 +164,25 @@ kernel void group_norm(ARGS) {
 }
 
 kernel void hc_reduce(ARGS) {
+    ROW;
     float x = a[p[0]+tid.x]*0.25f;
     a[p[0]+tid.x] = x*sigmoid(x);
 }
 
 kernel void hc_mix(ARGS) {
+    ROW;
     float x = 0;
     for (uint j = tid.x; j < 8192; j += 2048) x += a[p[0]+j]*sigmoid(a[p[1]+j]);
     a[p[2]+tid.x] = x*0.25f;
 }
 
 kernel void hc_scatter(ARGS) {
+    ROW;
     a[p[0]+tid.x] += 2.f*sigmoid(a[p[1]+tid.x/2048]*0.25f)*a[p[2]+tid.x%2048];
 }
 
 kernel void ple_gate(ARGS) {
+    ROW;
     float s = 0;
     for (uint j = lane; j < 2048; j += 32) {
         uint t = g.x*2048+j;
@@ -122,22 +196,30 @@ kernel void ple_gate(ARGS) {
 // The ordinary causal convolution and the PLE convolution have separate
 // ring histories. Read all taps before overwriting the oldest sample.
 kernel void temporal(ARGS) {
-    uint pos = p[4], dilation = p[5], span = dilation*3;
-    float x = a[p[1]+tid.x], v = 0;
-    for (uint j = 0; j < 4; ++j) {
-        uint age = (3-j)*dilation;
+    uint dilation = p[5], span = dilation*3;
+    float weights[4];
+    for (uint j=0; j<4; ++j) {
         uint tap = tid.x*4+j;
-        float w = dilation==1 ? reinterpret_cast<device const float *>(d)[p[0]+tap]
-                               : bfloat(d+ulong(p[0])*4+tap*2);
-        if (pos >= age) v += w*(age ? a[p[3]+((pos-age)%span)*8192+tid.x] : x);
+        weights[j] = dilation==1 ? reinterpret_cast<device const float *>(d)[p[0]+tap]
+                                  : bfloat(d+ulong(p[0])*4+tap*2);
     }
-    a[p[3]+(pos%span)*8192+tid.x] = x;
-    float y = v*sigmoid(v);
-    if (dilation==1) a[p[2]+tid.x] = y;
-    else a[p[2]+tid.x] += y + a[p[6]+tid.x];
+    for (uint t=0; t<p[7]; ++t) {
+        auto a = arena+t*p[19];
+        uint pos = uint(arena[p[4]])+t;
+        float x = a[p[1]+tid.x], v = 0;
+        for (uint j=0; j<4; ++j) {
+            uint age = (3-j)*dilation;
+            if (pos >= age) v += weights[j]*(age ? arena[p[3]+((pos-age)%span)*8192+tid.x] : x);
+        }
+        arena[p[3]+(pos%span)*8192+tid.x] = x;
+        float y = v*sigmoid(v);
+        if (dilation==1) a[p[2]+tid.x] = y;
+        else a[p[2]+tid.x] += y + a[p[6]+tid.x];
+    }
 }
 
 kernel void delta_inputs(ARGS) {
+    ROW;
     auto w = reinterpret_cast<device const float *>(d);
     uint h = g.x;
     auto x = a+p[0]+h*128;
@@ -154,25 +236,32 @@ kernel void delta_inputs(ARGS) {
 // Each SIMD group owns one value channel and all its key coefficients.
 kernel void delta_step(ARGS) {
     uint row = g.x*4+sg, h = row/128;
-    auto q = a+p[0]+(h%16)*128;
-    auto k = q+2048;
-    auto state = a+p[1]+row*128;
-    auto ba = a+p[2]+h;
-    float4 old, key, query;
-    for (uint j = 0; j < 4; ++j) {
-        uint c = j*32+lane;
-        old[j] = p[4] ? state[c]*ba[32] : 0.f;
-        key[j] = k[c];
-        query[j] = q[c];
+    auto state = arena+p[1]+row*128;
+    float4 last = 0;
+    if (arena[p[4]] > 0.f) {
+        for (uint j=0; j<4; ++j) last[j] = state[j*32+lane];
     }
-    float correction = ba[0]*(a[p[0]+4096+row]-simd_sum(dot(old,key)));
-    float4 updated = old+correction*key;
-    for (uint j = 0; j < 4; ++j) state[j*32+lane] = updated[j];
-    float v = simd_sum(dot(updated,query))*rsqrt(128.f);
-    if (!lane) a[p[3]+row] = v;
+    for (uint t=0; t<p[5]; ++t) {
+        auto a = arena+t*p[19];
+        auto q = a+p[0]+(h%16)*128;
+        auto k = q+2048;
+        auto ba = a+p[2]+h;
+        float4 key, query;
+        for (uint j=0; j<4; ++j) {
+            key[j] = k[j*32+lane];
+            query[j] = q[j*32+lane];
+        }
+        float4 old = last*ba[32];
+        float correction = ba[0]*(a[p[0]+4096+row]-simd_sum(dot(old,key)));
+        last = old+correction*key;
+        float v = simd_sum(dot(last,query))*rsqrt(128.f);
+        if (!lane) a[p[3]+row] = v;
+    }
+    for (uint j=0; j<4; ++j) state[j*32+lane] = last[j];
 }
 
 kernel void delta_out(ARGS) {
+    ROW;
     auto x = a+p[0]+g.x*128;
     auto w = reinterpret_cast<device const float *>(d)+p[1];
     float s = norm_scale(x,128,lane,false);
@@ -180,11 +269,17 @@ kernel void delta_out(ARGS) {
 }
 
 kernel void rope(ARGS) {
+    ROW;
     auto x = a+p[0]+g.x*p[3];
     auto w = reinterpret_cast<device const float *>(d)+p[1];
-    auto y = a+p[2]+g.x*256;
+    uint pos = uint(arena[p[4]])+g.z;
+    bool key = p[3]==256;
+    auto y = (key ? arena+pos*1024 : a)+p[2]+g.x*256;
+    if (key) {
+        for (uint j = lane; j < 256; j += 32) y[512+j] = x[512+j];
+    }
     float s = norm_scale(x,256,lane,false);
-    float angle = float(p[4])*pow(1.e7f,-float(lane)/32.f);
+    float angle = float(pos)*pow(1.e7f,-float(lane)/32.f);
     float lo = x[lane]*w[lane]*s, hi = x[lane+32]*w[lane+32]*s;
     y[lane] = lo*cos(angle)-hi*sin(angle);
     y[lane+32] = hi*cos(angle)+lo*sin(angle);
@@ -194,11 +289,12 @@ kernel void rope(ARGS) {
 // Until the 2048-token selection limit every visible block is attended.
 // An online softmax needs no score matrix or staging buffer.
 kernel void attend(ARGS) {
+    ROW;
     auto q = a+p[0]+g.x*256;
-    auto kv = a+p[1]+(g.x/8)*256;
+    auto kv = arena+p[1]+(g.x/8)*256;
     float sum = 0.f, peak = -INFINITY;
     float acc[8] = {};
-    for (uint t = 0; t <= p[2]; ++t, kv += 1024) {
+    for (uint t = 0; t <= uint(arena[p[2]])+g.z; ++t, kv += 1024) {
         float score = 0;
         for (uint j = lane; j < 256; j += 32) score += q[j]*kv[j];
         score = simd_sum(score)/16.f;
@@ -215,6 +311,7 @@ kernel void attend(ARGS) {
 }
 
 kernel void choose(ARGS) {
+    ROW;
     auto shared = reinterpret_cast<device const float *>(d)+p[3];
     float gate = 0;
     for (uint j = lane; j < 2048; j += 32) gate += shared[j]*a[p[4]+j];
@@ -237,7 +334,7 @@ kernel void choose(ARGS) {
         float weight = exp(v-first);
         sum += weight;
         if (!lane) {
-            a[p[1]+k] = float(min(id,255u));
+            arena[p[1]+g.z*8+k] = float(min(id,255u));
             a[p[2]+k] = weight;
         }
     }
@@ -248,29 +345,50 @@ kernel void choose(ARGS) {
 }
 
 kernel void swiglu(ARGS) {
+    ROW;
     float x = a[p[0]+tid.x];
     a[p[0]+tid.x] = x*sigmoid(x)*a[p[1]+tid.x];
 }
 
 kernel void merge_experts(ARGS) {
+    ROW;
     float x = 0;
     for (uint j = 0; j < 9; ++j) x += a[p[0]+j]*a[p[1]+j*2048+tid.x];
     a[p[2]+tid.x] = x;
 }
 
+// Reduce 256 logits per group and then the resulting indices. A bad
+// value anywhere propagates to the host. Ties keep the lower token ID.
 kernel void greedy(ARGS) {
+    uint first = g.x*256;
     float best = -INFINITY;
     uint index = 0;
-    bool invalid = false;
-    for (uint j = lane; j < p[1]; j += 32) {
-        float x = a[p[0]+j];
-        invalid |= !isfinite(x);
+    bool bad = false;
+    for (uint j=first+lane; j<min(first+256,p[1]); j+=32) {
+        float x = arena[p[0]+j];
+        bad |= !isfinite(x);
         if (x > best) { best = x; index = j; }
     }
-    float v = simd_max(best);
-    uint id = simd_min(best == v ? index : p[1]);
-    bool bad = simd_any(invalid);
-    if (!lane) a[p[2]] = bad ? -1.f : float(id);
+    float peak = simd_max(best);
+    uint id = simd_min(best == peak ? index : p[1]);
+    bad = simd_any(bad);
+    if (!lane) arena[p[2]+g.x] = bad ? -1.f : float(id);
+}
+
+kernel void greedy_final(ARGS) {
+    float best = -INFINITY;
+    uint index = 0;
+    bool bad = false;
+    for (uint j=lane; j<p[1]; j+=32) {
+        float id = arena[p[2]+j];
+        if (id < 0) { bad = true; continue; }
+        float x = arena[p[0]+uint(id)];
+        if (x > best) { best = x; index = uint(id); }
+    }
+    float peak = simd_max(best);
+    uint id = simd_min(best == peak ? index : ~0u);
+    bad = simd_any(bad);
+    if (!lane) arena[p[3]] = bad ? -1.f : float(id);
 }
 """
 

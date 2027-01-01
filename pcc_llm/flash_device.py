@@ -235,7 +235,7 @@ def flash_prefault(record) -> i64:
 
 
 @c_abi_export("flash_process")
-def flash_process(ctx, state, h, plan, src) -> i64:
+def flash_process(ctx, state, h, plan, src, lazy: i64) -> i64:
     store_ptr(state, 48, h)
     store_ptr(state, 56, darwin_libsystem_symbol(cstr("pread")))
     store_ptr(state, 64, plan)
@@ -282,11 +282,12 @@ def flash_process(ctx, state, h, plan, src) -> i64:
         if pcc_metal_device_buffer_wrap(ctx, load_ptr(record, 0), load_i64(record, 8),
                                         ptr_add(record, 16)) != 0:
             return 19
-        call_c_abi(create, "ptr", (), (), ptr_add(record, 24))
-        if ptr_is_null(load_ptr(record, 24)):
-            return 5
-        call_c_abi(submit, "void", ("ptr", "ptr", "ptr", "ptr"),
-                   (load_ptr(record, 24), load_ptr(queue, 0), record, function_addr("flash_prefault")), None)
+        if lazy == 0:
+            call_c_abi(create, "ptr", (), (), ptr_add(record, 24))
+            if ptr_is_null(load_ptr(record, 24)):
+                return 5
+            call_c_abi(submit, "void", ("ptr", "ptr", "ptr", "ptr"),
+                       (load_ptr(record, 24), load_ptr(queue, 0), record, function_addr("flash_prefault")), None)
         i = i + 1
     name = stack_alloc(33)
     diag = stack_alloc(4096)
@@ -346,6 +347,10 @@ def flash_main() -> i64:
     if count < 1 or count > 64 or size <= 0 or size > 1048576:
         return 2
     regions: i64 = load_i64(h, 56)
+    lazy: i64 = regions & 65536
+    if lazy != 0:
+        regions = regions - lazy
+        store_i64(h, 56, regions)
     if regions < 0 or regions > 1024:
         return 2
     if pcc_metal_device_open(slot) != 0:
@@ -358,7 +363,7 @@ def flash_main() -> i64:
     src = calloc(1, size + 1)
     status: i64 = 4
     if ptr_is_null(state) == 0 and ptr_is_null(plan) == 0 and ptr_is_null(src) == 0:
-        status = flash_process(ctx, state, h, plan, src)
+        status = flash_process(ctx, state, h, plan, src, lazy)
         lib = load_ptr(state, 584 + regions * 32)
         if ptr_is_null(lib) == 0:
             dynamic_library_close(lib)

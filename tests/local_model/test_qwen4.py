@@ -137,7 +137,7 @@ def test_cli_prompt_and_chat(pack, monkeypatch, capsys):
 
     def generate(model, ids, count, **options):
         assert model is pack and ids == expected and count == 3
-        assert options == dict(context=2048, cache=True, buffer_mib=None, on_token=None)
+        assert options == dict(context=2048, cache=True, buffer_mib=None, batch_size=None, on_token=None)
         return [97], {}
 
     monkeypatch.setattr(qwen4_metal, "generate", generate)
@@ -199,21 +199,71 @@ def test_memory_pressure_and_reserve(monkeypatch):
 @pytest.mark.parametrize("encoding, size", [("Q6_K", 210*4096), ("Q8_0", 34*32768)])
 def test_expert_read_set_and_bounds(encoding, size):
     from pcc_llm.packs import Span, Weight
-    from pcc_llm.qwen4_metal import Layout, BANK_BYTES
+    from pcc_llm.flash_layout import ExpertSlots
+    slot_bytes = 3*34*32768
 
-    layout = object.__new__(Layout)
-    layout.refs = {}
-    layout.weights = {}
+    model = SimpleNamespace(weights={}, format="GGUF")
     for i, op in enumerate(("gate", "up", "down")):
         key = "blk.39.ffn_"+op+"_exps"
         shape = (256, 2048, 512) if op == "down" else (256, 512, 2048)
         span = Span(0, i*256*size, 256*size)
-        layout.weights[key+".weight"] = Weight(shape, encoding, span)
-        layout.refs[key] = i*BANK_BYTES//4
+        model.weights[key+".weight"] = Weight(shape, encoding, span)
     ids = [255, 128, 100, 13, 42, 20, 5, 0]
-    assert layout.reads("blk.39.", ids) == [
-        ((bank*256+expert)*size, 1, bank*BANK_BYTES+j*size, size)
-        for bank in range(3) for j, expert in enumerate(ids)]
-    for bad in (ids[:-1], [1]*8, ids[:-1]+[256], ids[:-1]+[-1]):
-        with pytest.raises(ValueError, match="selection"):
-            layout.reads("blk.39.", bad)
+    cache = ExpertSlots(model, 16*slot_bytes, 2, slot_bytes=slot_bytes, experts=256, top_k=8)
+    slots, jobs = cache.plan(39, ids+ids[::-1], 0)
+    assert slots == list(range(8))+list(reversed(range(8)))
+    assert jobs == [
+        ((bank*256+expert)*size, 1, j*slot_bytes+bank*size, size)
+        for j, expert in enumerate(ids) for bank in range(3)]
+    assert cache.plan(39, ids, 2) == (list(range(8)), [])
+    assert (cache.hits, cache.misses) == (16, 8)
+    with pytest.raises(ValueError, match="invalid routed"):
+        cache.plan(39, [256]*8, 3)
+    # A disjoint tile must evict existing slots without invalidating
+    # the hits referenced at its end.
+    next_ids = list(range(64, 72))+ids
+    mapped, loads = cache.plan(39, next_ids, 3)
+    assert len(loads) == 24 and mapped[8:] == list(range(8))
+    mapped, loads = cache.plan(39, list(range(80, 88))+ids, 5)
+    assert len(loads) == 24 and mapped[8:] == list(range(8))
+    assert len(set(mapped)) == 16
+
+
+def test_bad_batch_before_device(pack):
+    from pcc_llm.qwen4_metal import generate
+
+    for batch in (False, 0, 1.5, 257):
+        with pytest.raises(ValueError, match="batch size"):
+            generate(pack, [1], 1, batch_size=batch)
+
+
+def test_planner_accounts_for_model_context_scratch_and_pages(monkeypatch):
+    from pcc_llm import qwen4_metal as q
+
+    slot = 3*34*32768
+    dense = 3 << 30
+    full = 30 << 30
+
+    def layout(pack, *, stream=False):
+        return SimpleNamespace(vocab=248320, slot_bytes=slot, stream=stream,
+                               mapped_bytes=dense if stream else full)
+
+    def fixed(context, batch):
+        return q._pages(q.Arena(context, 248320, batch).words*4)+q._pages(4096)
+
+    monkeypatch.setattr(q, "Layout", layout)
+    # A smaller prefill tile fits without giving up resident weights.
+    limit = full+fixed(2048, 9)+q._pages(4096)
+    assert q._plan(None, 2048, 128, limit)[2:4] == (9, None)
+    assert q._plan(None, 128, 128, limit)[2] > 9
+    # A streamed tile pins distinct routes, not every use of those routes.
+    limit = dense+fixed(2048, 5)+q._pages(40*slot)
+    plan, _, batch, slots, size = q._plan(None, 2048, 128, limit)
+    assert plan.stream and batch == 5 and slots.capacity == 40 and size == 40*slot
+    limit = dense+fixed(2048, 128)+q._pages(256*slot)
+    assert q._plan(None, 2048, 128, limit)[2] == 128
+    with pytest.raises(ValueError, match="insufficient"):
+        q._plan(None, 2048, 1, dense+fixed(2048, 1)+q._pages(8*slot)-1)
+    # Same budget, smaller encoded model. It should now stay resident.
+    full = dense+128*slot
+    assert not q._plan(None, 2048, 128, limit)[0].stream

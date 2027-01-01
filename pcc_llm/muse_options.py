@@ -11,11 +11,11 @@ def add_inference_options(parser, *, engine=None, flash=False):
     """Allow the chat benchmark to make --compiler and --strata exclusive."""
     compiler_help = "pcc1, pcc0 or the path to a native compiler (default: %(default)s)"
     if flash:
-        compiler_help = "Muse accepts " + compiler_help + ". Flash requires pcc1."
+        compiler_help = "Muse accepts " + compiler_help + ". Flash and Qwen4 require pcc1."
     (parser if engine is None else engine).add_argument(
         "--compiler", default=DEFAULT_COMPILER, help=compiler_help,
     )
-    batch_help = ("prompt positions per chunk (Muse 1..64, Flash 1..4096, default maximum)"
+    batch_help = ("prompt positions per chunk (Muse 1..64, Flash 1..4096, Qwen4 1..256)"
                   if flash else "prompt positions per chunk, 1..64 (default: %(default)s)")
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE, help=batch_help)
     parser.add_argument("--kv-dtype", choices=("f32", "f16"), default=DEFAULT_KV_DTYPE,

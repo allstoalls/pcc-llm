@@ -1,12 +1,13 @@
 """Single-sequence Qwen4 text generation on the PCC streaming Metal driver."""
 
+import mmap
 import re
 import struct
 import subprocess
 import time
 from contextlib import closing
 
-from .flash_layout import DenseRef, map_ranges
+from .flash_layout import DenseRef, ExpertSlots, map_ranges
 from .flash_stream import FlashDevice
 from .muse_driver import flash_runner
 from .quant import row_bytes
@@ -14,9 +15,11 @@ from .qwen4 import describe_qwen4
 from .qwen4_kernels import NAMES, SOURCE
 
 
-# The widest selected tensors use Q8_0. Staging holds eight complete
-# experts in gate, up, down order. No unused expert is prefetched.
-BANK_BYTES = 8*512*row_bytes("Q8_0", 2048)
+DEFAULT_BATCH = 256
+
+
+def _pages(n):
+    return (n+mmap.PAGESIZE-1)//mmap.PAGESIZE*mmap.PAGESIZE
 
 
 def _memory_budget():
@@ -85,6 +88,7 @@ class Layout:
 
     def __init__(self, pack, *, stream=False):
         self.stream = stream
+        self.slot_bytes = 0
         self.vocab = describe_qwen4(pack)["vocab"]
         _check_meta(pack.metadata)
         self.regions, self.refs = [], {}
@@ -135,6 +139,7 @@ class Layout:
 
     def _map(self, shapes, prefix=""):
         spans = {}
+        expert_offset = 0
         for key, shape in shapes.items():
             suffix = {"ssm_a": "", "ssm_dt": ".bias"}.get(key, ".weight")
             name = prefix+key+suffix
@@ -146,11 +151,15 @@ class Layout:
             elif len(shape) == 3 and name in self.weights and self.weights[name].encoding == "Q6_K":
                 fmt = "Q6_K"
             span = self._tensor(name, shape, fmt)
-            if self.stream and len(shape) == 3:
-                index = ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps").index(key)
-                self.refs[prefix+key] = index*BANK_BYTES//4
-            else:
+            if len(shape) == 3:
+                # The on-disk quantization can differ by layer and by
+                # projection. Within a slot use ExpertCache.spans order.
+                if self.stream:
+                    self.refs[prefix+key] = expert_offset//4
+                expert_offset += span.size//shape[0]
+            if not self.stream or len(shape) != 3:
                 spans[prefix+key] = span
+        self.slot_bytes = max(self.slot_bytes, expert_offset)
         regions, refs = map_ranges(spans)
         if any(length > 2**31 for _, length in regions):
             raise ValueError("oversized Qwen4 layer mapping")
@@ -158,24 +167,15 @@ class Layout:
             self.refs[key] = DenseRef(len(self.regions)+region, word)
         self.regions.extend(regions)
 
-    def reads(self, prefix, ids):
-        if len(ids) != 8 or len(set(ids)) != 8 or any(not 0 <= i < 256 for i in ids):
-            raise ValueError("invalid Qwen4 expert selection")
-        reads = []
-        for op in ("gate", "up", "down"):
-            key = prefix+f"ffn_{op}_exps"
-            bank = self.weights[key+".weight"]
-            base = self.refs[key]*4
-            for i, expert in enumerate(ids):
-                span = bank.expert(expert).span
-                reads.append((span.offset, 1, base+i*span.size, span.size))
-        return reads
+    @property
+    def mapped_bytes(self):
+        return sum(_pages(n) for _, n in self.regions)
 
 
 class Arena:
     """Offsets in float words. Histories belong to this sequence alone."""
 
-    def __init__(self, context, vocab):
+    def __init__(self, context, vocab, batch):
         self.words = 0
 
         def alloc(n):
@@ -183,9 +183,14 @@ class Arena:
             self.words += (n+31)//32*32
             return start
 
-        self.raw = alloc(2176//4)
-        self.ple = alloc(2048)
+        # A token ID and 16 packed PLE rows. Route IDs are contiguous
+        # for one host round trip per SSD layer, independent of tile size.
+        self.position = alloc(1+batch*545)
+        self.raw = self.position+1
+        self.ids = alloc(batch*8)
         self.ple_ring = alloc(9*8192)
+        start = self.words
+        self.ple = alloc(2048)
         self.hidden = alloc(8192)
         self.normal = alloc(8192)
         self.low = alloc(260)
@@ -197,42 +202,55 @@ class Arena:
         self.ba = alloc(64)
         self.out = alloc(4096)
         self.scores = alloc(256)
-        self.ids = alloc(8)
         self.weights = alloc(9)
         self.left = alloc(9*512)
         self.right = alloc(9*512)
         self.down = alloc(9*2048)
+        self.pitch = self.words-start
+        alloc((batch-1)*self.pitch)
         self.logits = alloc(vocab)
+        self.top = alloc((vocab+255)//256)
         self.token = alloc(1)
         self.kv = [alloc(context*1024) for _ in range(10)]
         self.delta = [alloc(32*128*128) for _ in range(30)]
         self.ring = [alloc(3*8192) for _ in range(30)]
 
 
-class _Sequence:
-    def __init__(self, pack, layout, arena, device):
-        self.pack = pack
+class _Graph:
+    """Encode a tile once. Its position and routes are supplied at execution."""
+
+    def __init__(self, layout, arena, device):
         self.layout = layout
         self.a = arena
         self.dev = device
-        self.history = []
-        self.prefix = ""
+        self.packets = []
 
     def ref(self, name):
         return self.layout.refs[self.prefix+name]
+
+    def add(self, name, groups, threads, *params, routes=1, rows=None):
+        grid = groups, routes, self.batch if rows is None else rows
+        self.dev.add(name, grid, threads, *params, *([0]*(18-len(params))), self.offset, self.a.pitch)
 
     def project(self, key, src, dst, *, routed=False, stride=0):
         weight = self.layout.weights[self.prefix+key+".weight"]
         rows, width = weight.shape[-2:]
         fmt = {"Q8_0": 0, "Q6_K": 1, "F32": 2}[weight.encoding]
-        self.dev.add("project", (rows//4, 8 if routed else 1, 1), 128,
-                     self.ref(key), src, dst, width, rows, self.a.ids if routed else 0, stride, fmt, int(routed and self.layout.stream))
+        if not routed and fmt == 0 and self.batch >= 4:
+            self.add("project_tile", (rows+7)//8, 128, self.ref(key), src, dst, width, self.batch, rows,
+                     rows=(self.batch+3)//4)
+        elif not routed and fmt == 0:
+            self.add("project_pair", (rows+7)//8, 128, self.ref(key), src, dst, width, rows)
+        else:
+            self.add("project", rows//4, 128, self.ref(key), src, dst, width, rows,
+                     self.a.ids if routed else 0, stride, fmt,
+                     self.layout.slot_bytes if routed and self.layout.stream else 0, routes=8 if routed else 1)
 
     def pointwise(self, name, n, *params):
-        self.dev.add(name, (n//128, 1, 1), 128, *params)
+        self.add(name, n//128, 128, *params)
 
     def simd(self, name, groups, *params):
-        self.dev.add(name, (groups, 1, 1), 32, *params)
+        self.add(name, groups, 32, *params)
 
     def norm(self, name, src, dst):
         self.simd("group_norm", 4, self.ref(name), src, dst, 2048)
@@ -258,59 +276,58 @@ class _Sequence:
         self.norm("ple_norm_query", a.hidden, a.normal)
         self.simd("ple_gate", 4, a.gate, a.normal, a.y, a.conv)
         self.norm("ple_norm_conv", a.conv, a.normal)
-        self.pointwise("temporal", 8192, self.ref("ple_conv1d"), a.normal, a.hidden,
-                       a.ple_ring, pos, 3, a.conv)
+        self.add("temporal", 64, 128, self.ref("ple_conv1d"), a.normal, a.hidden,
+                 a.ple_ring, pos, 3, a.conv, self.batch, rows=1)
 
     def recurrent(self, layer, pos):
         a = self.a
         index = layer-layer//4
         self.project("attn_qkv_gate", a.x, a.qkv)
         self.project("ssm_beta_alpha", a.x, a.ba)
-        self.pointwise("temporal", 8192, self.ref("ssm_conv1d"), a.qkv, a.conv, a.ring[index], pos, 1)
+        self.add("temporal", 64, 128, self.ref("ssm_conv1d"), a.qkv, a.conv,
+                 a.ring[index], pos, 1, 0, self.batch, rows=1)
         self.simd("delta_inputs", 32, a.conv, a.ba, self.ref("ssm_dt"), self.ref("ssm_a"))
-        self.dev.add("delta_step", (1024, 1, 1), 128, a.conv, a.delta[index], a.ba, a.out, pos)
+        self.add("delta_step", 1024, 128, a.conv, a.delta[index], a.ba, a.out, pos, self.batch, rows=1)
         self.simd("delta_out", 32, a.out, self.ref("ssm_norm"), a.qkv+8192)
         self.project("ssm_out", a.out, a.y)
 
     def attention(self, layer, pos):
         a = self.a
         kv = a.kv[layer//4]
-        row = kv+pos*1024
         self.project("attn_q", a.x, a.qkv)
         self.project("attn_k", a.x, a.qkv+8192)
-        self.project("attn_v", a.x, row+512)
+        self.project("attn_v", a.x, a.qkv+8704)
         self.simd("rope", 16, a.qkv, self.ref("attn_q_norm"), a.conv, 512, pos)
-        self.simd("rope", 2, a.qkv+8192, self.ref("attn_k_norm"), row, 256, pos)
+        self.simd("rope", 2, a.qkv+8192, self.ref("attn_k_norm"), kv, 256, pos)
         self.simd("attend", 16, a.conv, kv, pos, a.out, a.qkv)
         self.project("attn_output", a.out, a.y)
+
+    def cut(self):
+        self.packets.append(bytes(self.dev.ops))
+        self.dev.ops.clear()
 
     def experts(self):
         a = self.a
         self.project("ffn_gate_inp", a.x, a.scores)
         self.simd("choose", 1, a.scores, a.ids, a.weights, self.ref("ffn_gate_inp_shexp"), a.x)
         if self.layout.stream:
-            raw = self.dev.run(out=a.ids, count=8)
-            ids = [int(x) for x in struct.unpack("<8f", raw)]
-            reads = self.layout.reads(self.prefix, ids)
+            self.cut()
+        for key, dst in (("gate", a.left), ("up", a.right)):
+            self.project(f"ffn_{key}_shexp", a.x, dst+4096)
         for key, dst in (("gate", a.left), ("up", a.right)):
             self.project(f"ffn_{key}_exps", a.x, dst, routed=True)
-            self.project(f"ffn_{key}_shexp", a.x, dst+4096)
         self.pointwise("swiglu", 9*512, a.left, a.right)
         self.project("ffn_down_exps", a.left, a.down, routed=True, stride=512)
         self.project("ffn_down_shexp", a.left+4096, a.down+8*2048)
         self.pointwise("merge_experts", 2048, a.weights, a.down, a.y)
-        if self.layout.stream:
-            self.dev.run(reads)
 
-    def step(self, token, predict):
-        pos = len(self.history)
+    def build(self, batch, predict):
         a = self.a
-        rows = ple_rows(self.pack.metadata, token, self.history)
-        data = b"".join(self.pack.read_row("per_layer_token_embd.weight", r) for r in rows)
+        pos = a.position
+        self.batch = batch
+        self.offset = 0
         self.prefix = ""
-        self.pointwise("embedding", 8192, self.ref("token_embd"), a.hidden, token)
-        if self.layout.stream:
-            self.dev.run(upload=data, at=a.raw)
+        self.pointwise("embedding", 8192, self.ref("token_embd"), a.hidden, a.raw)
         for i in range(40):
             self.prefix = f"blk.{i}."
             if i == 1:
@@ -324,16 +341,68 @@ class _Sequence:
             self.mix("hc_ffn")
             self.experts()
             self.scatter()
-            # The PCC command packet admits up to 512 dispatches.
             if not self.layout.stream and i in (9, 19, 29):
-                self.dev.run(upload=data if i == 9 else b"", at=a.raw)
+                self.cut()
         if predict:
             self.prefix = ""
+            self.offset = (self.batch-1)*a.pitch
+            self.batch = 1
             self.mix("output_hc")
-            self.project("output", a.x, a.logits)
-            self.simd("greedy", 1, a.logits, self.layout.vocab, a.token)
-        result = self.dev.run(out=a.token, count=int(predict))
-        self.history.append(token)
+            self.offset = 0
+            self.project("output", a.x+(batch-1)*a.pitch, a.logits)
+            groups = (self.layout.vocab+255)//256
+            self.simd("greedy", groups, a.logits, self.layout.vocab, a.top)
+            self.simd("greedy_final", 1, a.logits, groups, a.top, a.token)
+        self.cut()
+        return self.packets
+
+
+class _Sequence:
+    def __init__(self, pack, layout, arena, device, slots):
+        self.pack = pack
+        self.layout = layout
+        self.a = arena
+        self.dev = device
+        self.slots = slots
+        self.history = []
+        self.programs = {}
+
+    def tile(self, tokens, predict):
+        a = self.a
+        key = len(tokens), predict
+        if key not in self.programs:
+            self.programs[key] = _Graph(self.layout, a, self.dev).build(*key)
+        packets = self.programs[key]
+        pos = len(self.history)
+        upload = bytearray(struct.pack("<f", pos))
+        table = self.pack.weights["per_layer_token_embd.weight"].span
+        source = self.pack.sources[table.source]
+        for token in tokens:
+            upload.extend(struct.pack("<I", token))
+            for r in ple_rows(self.pack.metadata, token, self.history):
+                data = source.read_at(table.offset+136*r, 136)
+                if len(data) != 136:
+                    raise ValueError("short Qwen4 PLE row")
+                upload.extend(data)
+            self.history.append(token)
+        reads = ()
+        at = a.position
+        n = len(tokens)*8
+        for i, packet in enumerate(packets):
+            self.dev.ops.extend(packet)
+            # Each SSD packet retires all users of the previous slots.
+            # The next packet starts with two independent shared projections.
+            route = self.slots is not None and i < 40
+            last = i+1 == len(packets)
+            result = self.dev.run(reads, upload, at, a.ids if route else a.token,
+                                  n if route else int(last and predict), 2 if reads and len(tokens) > 1 else 0)
+            if route:
+                ids = [int(x) for x in struct.unpack(f"<{n}f", result)]
+                slots, reads = self.slots.plan(i, ids, pos)
+                upload = struct.pack(f"<{n}f", *slots)
+                at = a.ids
+            else:
+                upload = b""
         if predict:
             selected, = struct.unpack("<f", result)
             if not 0 <= selected < self.layout.vocab:
@@ -341,39 +410,66 @@ class _Sequence:
             return int(selected)
 
 
-def generate(pack, ids, count, *, context=2048, cache=True, buffer_mib=None, on_token=None):
-    """Run a fresh prompt with greedy decoding, without an external inference engine."""
+def _plan(pack, context, batch, budget):
+    """Prefer the largest resident tile that fits. Fall back to exact-route reads."""
+    for stream in (False, True):
+        layout = Layout(pack, stream=stream)
+        # Arena growth is monotone. An SSD tile needs at most 256 distinct
+        # experts, even when the number of routes in the tile is higher.
+        lower, upper = 0, batch+1
+        fixed = layout.mapped_bytes+_pages(4096)
+        while upper-lower > 1:
+            mid = (lower+upper)//2
+            space = fixed+_pages(Arena(context, layout.vocab, mid).words*4)
+            stage = min(256, 8*mid)*layout.slot_bytes if stream else 4096
+            if space+_pages(stage) <= budget:
+                lower = mid
+            else:
+                upper = mid
+        if not lower:
+            continue
+        arena = Arena(context, layout.vocab, lower)
+        if not stream:
+            return layout, arena, lower, None, 4096
+        available = budget-fixed-_pages(arena.words*4)
+        available -= available % mmap.PAGESIZE
+        slots = ExpertSlots(pack, available, lower, slot_bytes=layout.slot_bytes, experts=256, top_k=8)
+        return layout, arena, lower, slots, slots.capacity*layout.slot_bytes
+    raise ValueError("insufficient unified memory for Qwen4, unload other models or increase --buffer-mib")
+
+
+def generate(pack, ids, count, *, context=2048, cache=True, buffer_mib=None, batch_size=None,
+             on_token=None):
+    """Prefill contiguous causal tiles, then decode greedily on the same device."""
     if (not ids or type(count) is not int or type(context) is not int
             or count < 1 or not len(ids)+count <= context <= 2048):
         raise ValueError("expected a nonempty prompt and positive count within a 1..2048 token context")
     if any(type(t) is not int or not 0 <= t < 248320 for t in ids):
         raise ValueError("invalid Qwen4 input token")
-    layout = Layout(pack)
-    a = Arena(context, layout.vocab)
     if buffer_mib is not None and (type(buffer_mib) is not int or buffer_mib <= 0):
         raise ValueError("Qwen4 needs a positive memory limit")
+    if batch_size is not None and (type(batch_size) is not int or not 1 <= batch_size <= 256):
+        raise ValueError("Qwen4 batch size must be 1..256")
+    batch = min(len(ids), batch_size or DEFAULT_BATCH)
     budget = _memory_budget()
     if buffer_mib is not None:
         budget = min(budget, buffer_mib << 20)
-    staging = 4096
-    if sum(n for _, n in layout.regions)+a.words*4+staging+4096 > budget:
-        layout = Layout(pack, stream=True)
-        staging = 3*BANK_BYTES
-    mapped = sum(n for _, n in layout.regions)
-    planned = mapped+a.words*4+staging+4096
-    if planned > budget:
-        raise ValueError("insufficient unified memory for Qwen4, unload other models and check --buffer-mib")
+    layout, a, batch, slots, staging = _plan(pack, context, batch, budget)
+    mapped = layout.mapped_bytes
+    planned = mapped+_pages(a.words*4)+_pages(staging)+_pages(4096)
     stop = {pack.metadata["tokenizer.ggml.eos_token_id"], pack.metadata["qwen4exp.ple.eos_token_id"]}
     output = []
     started = time.perf_counter()
     with flash_runner(cache=cache) as (runner, stats), closing(FlashDevice(
-        pack.sources[0], (4096, staging, a.words*4), SOURCE, NAMES, regions=layout.regions, runner=runner
+        pack.sources[0], (4096, staging, a.words*4), SOURCE, NAMES, regions=layout.regions, runner=runner, prefault=False
     )) as dev:
-        seq = _Sequence(pack, layout, a, dev)
+        seq = _Sequence(pack, layout, a, dev, slots)
         ready = time.perf_counter()
-        for i, token in enumerate(ids):
-            next_id = seq.step(token, i+1 == len(ids))
+        for i in range(0, len(ids), batch):
+            next_id = seq.tile(ids[i:i+batch], i+batch >= len(ids))
         first = time.perf_counter()
+        prefill_bytes = dev.expert_bytes
+        hits, misses = (slots.hits, slots.misses) if slots else (0, 0)
         steps = 0
         while next_id not in stop:
             output.append(next_id)
@@ -381,10 +477,19 @@ def generate(pack, ids, count, *, context=2048, cache=True, buffer_mib=None, on_
                 on_token(next_id)
             if len(output) == count:
                 break
-            next_id = seq.step(next_id, True)
+            next_id = seq.tile([next_id], True)
             steps += 1
         finished = time.perf_counter()
     return output, dict(backend="pcc1-metal", driver=stats, load_seconds=ready-started,
-                        mapped_bytes=mapped, planned_bytes=planned, streamed_experts=layout.stream, expert_bytes=dev.expert_bytes,
-                        prompt_tokens=len(ids), prefill_seconds=first-ready, decode_steps=steps,
-                        decode_seconds=finished-first, output_tokens=len(output))
+                        file_bytes=sum(part.size for part in pack.sources),
+                        mapped_bytes=mapped, planned_bytes=planned, budget_bytes=budget,
+                        streamed_experts=layout.stream,
+                        expert_bytes=dev.expert_bytes, prefill_expert_bytes=prefill_bytes,
+                        expert_slots=slots.capacity if slots else 0,
+                        prefill_hits=hits, prefill_misses=misses,
+                        decode_hits=slots.hits-hits if slots else 0,
+                        decode_misses=slots.misses-misses if slots else 0,
+                        batch_size=batch, prompt_tokens=len(ids), prefill_seconds=first-ready,
+                        prefill_tps=len(ids)/(first-ready), decode_steps=steps,
+                        decode_seconds=finished-first, decode_tps=steps/(finished-first) if steps else None,
+                        output_tokens=len(output))

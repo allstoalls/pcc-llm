@@ -11,10 +11,13 @@ from .muse_driver import flash_runner
 
 
 class FlashDevice:
-    def __init__(self, source, sizes, shader, names, *, regions=(), runner=None, timeout=180, hybrid=False):
+    def __init__(self, source, sizes, shader, names, *, regions=(), runner=None, timeout=180, hybrid=False,
+                 prefault=True):
         import fcntl
 
         self.timeout = timeout
+        if len(regions) > 1024:
+            raise ValueError("too many Metal mapping regions")
         self.region_count = len(regions)
         self.keys = {name: i for i, name in enumerate(names)}
         self.ops = bytearray()
@@ -35,7 +38,9 @@ class FlashDevice:
                                          stdout=subprocess.PIPE, bufsize=0)
             self.stack.callback(self._stop)
             code = shader.encode()
-            header = struct.pack("<8q", fd, source.size, *sizes, len(code), len(names), len(regions))
+            # Bit 16 requests pageable mappings without an mlock pass.
+            region_flags = len(regions) | (0 if prefault else 1 << 16)
+            header = struct.pack("<8q", fd, source.size, *sizes, len(code), len(names), region_flags)
             self.ack = header[:8]
             table = b"".join(struct.pack("<2q", start, length) for start, length in regions)
             self._write(header + code + table + b"".join(struct.pack("32s", k.encode()) for k in names))

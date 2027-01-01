@@ -140,7 +140,7 @@ class FlashLayout:
                     dst += 264
 
 
-class SlotCache:
+class ExpertSlots:
     """Retain popular experts across layers while pinning the current tile.
 
     Weights of past accesses halve every 32 tokens. A lazy heap lets a cold
@@ -148,9 +148,12 @@ class SlotCache:
     A failed read invalidates the entire session before slots can be reused.
     """
 
-    def __init__(self, pack, budget, batch):
-        self.capacity = budget // EXPERT_BYTES
-        if self.capacity < min(384, 6*batch):
+    def __init__(self, pack, budget, batch, *, slot_bytes, experts, top_k):
+        self.slot_bytes = slot_bytes
+        self.experts = experts
+        self.top_k = top_k
+        self.capacity = budget // slot_bytes
+        if self.capacity < min(experts, top_k*batch):
             raise ValueError("expert budget cannot pin a full tile")
         self.table = ExpertCache(pack, budget)
         self.live = {}
@@ -193,11 +196,59 @@ class SlotCache:
                     slot = self.live.pop(victim)
                     break
             self.live[key] = slot
-            dst = slot * EXPERT_BYTES
-            for span in self.table.spans(*key):
+            dst = slot * self.slot_bytes
+            spans = self.table.spans(*key)
+            if sum(s.size for s in spans) > self.slot_bytes:
+                raise ValueError("expert exceeds slot size")
+            for span in spans:
                 reads.append((span.offset, 1, dst, span.size))
                 dst += span.size
         return reads
+
+    def plan(self, layer, ids, position):
+        if any(not 0 <= i < self.experts for i in ids):
+            raise ValueError("invalid routed expert")
+        # Large tiles repeat the same keys thousands of times. Count
+        # integers first and build one cache key per distinct expert.
+        counts = {(layer, i): count for i, count in Counter(ids).items()}
+        staged = len(self._prefix)
+        if staged:
+            if not self._prefix.issubset(counts):
+                raise RuntimeError("Flash prefix not included in tile")
+            self.useful += staged
+            self._prefix.clear()
+        missed = sum(key not in self.live for key in counts)
+        self.hits += len(ids)-missed-staged
+        self.misses += missed+staged
+        reads = self._stage(counts) if missed else []
+        # A large prompt should not drown out the continuation. Mix
+        # global frequency with the last 192 positions and cap the total
+        # prompt contribution at 64 positions at the current frontier.
+        n = len(ids)//self.top_k
+        weight = math.exp2(position/32)
+        if n > 64:
+            weight = math.exp2((position+n)/32)*min(64, n/4)
+            window = min(192, n)
+            recent = Counter(ids[-self.top_k*window:])
+        for key, count in counts.items():
+            if n > 64:
+                count = 0.125*count/n + 0.875*recent[key[1]]/window
+            self.scores[key] += count * weight
+            heapq.heappush(self.heap, (self.scores[key], position, key))
+        if len(self.heap) > 2*self.capacity:
+            self.heap = [e for e in self.heap if e[2] in self.live and e[0] == self.scores[e[2]]]
+            heapq.heapify(self.heap)
+        if n > 64:
+            slots = {key[1]: self.live[key] for key in counts}
+            return list(map(slots.__getitem__, ids)), reads
+        return [self.live[layer, i] for i in ids], reads
+
+
+class SlotCache(ExpertSlots):
+    """DeepSeek Flash slots with confirmed prefix staging."""
+
+    def __init__(self, pack, budget, batch):
+        super().__init__(pack, budget, batch, slot_bytes=EXPERT_BYTES, experts=384, top_k=6)
 
     def stage_prefix(self, layer, ids):
         """Start reads for confirmed routes while the rest of the tile runs.
@@ -221,44 +272,6 @@ class SlotCache:
         jobs = sorted(self._stage(keys))
         self.prefetched += len(keys)
         return jobs
-
-    def plan(self, layer, ids, position):
-        if any(not 0 <= i < 384 for i in ids):
-            raise ValueError("invalid routed expert")
-        # Large tiles repeat the same keys thousands of times. Count
-        # integers first and build one cache key per distinct expert.
-        counts = {(layer, i): count for i, count in Counter(ids).items()}
-        staged = len(self._prefix)
-        if staged:
-            if not self._prefix.issubset(counts):
-                raise RuntimeError("Flash prefix not included in tile")
-            self.useful += staged
-            self._prefix.clear()
-        missed = sum(key not in self.live for key in counts)
-        self.hits += len(ids)-missed-staged
-        self.misses += missed+staged
-        reads = self._stage(counts) if missed else []
-        # A large prompt should not drown out the continuation. Mix
-        # global frequency with the last 192 positions and cap the total
-        # prompt contribution at 64 positions at the current frontier.
-        n = len(ids)//6
-        weight = math.exp2(position/32)
-        if n > 64:
-            weight = math.exp2((position+n)/32)*min(64, n/4)
-            window = min(192, n)
-            recent = Counter(ids[-6*window:])
-        for key, count in counts.items():
-            if n > 64:
-                count = 0.125*count/n + 0.875*recent[key[1]]/window
-            self.scores[key] += count * weight
-            heapq.heappush(self.heap, (self.scores[key], position, key))
-        if len(self.heap) > 2*self.capacity:
-            self.heap = [e for e in self.heap if e[2] in self.live and e[0] == self.scores[e[2]]]
-            heapq.heapify(self.heap)
-        if n > 64:
-            slots = {key[1]: self.live[key] for key in counts}
-            return list(map(slots.__getitem__, ids)), reads
-        return [self.live[layer, i] for i in ids], reads
 
 
 def decode_reads(loads):
