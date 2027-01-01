@@ -51,6 +51,7 @@ against this oracle bit for bit.
 from __future__ import annotations
 
 from pcc.kernel_ir.binary32 import exp_f32, f32, sqrt_f32
+from pcc_llm.attention_bias import AttentionBias, bind_bias
 from pcc_llm.llama2c import BOS, Config, read_checkpoint
 
 RMS_EPS = f32(1e-5)
@@ -180,6 +181,7 @@ def rope(q, k, cosines, sines, pos: int, head_size: int, split_half: bool = Fals
 
 def attention(
     q, keys, values, pos: int, config: Config, reduction: str = SEQUENTIAL,
+    *, bias=None,
 ) -> list[float]:
     """Every query head over the cached positions ``0`` to ``pos``."""
     hs = config.head_size
@@ -195,7 +197,10 @@ def attention(
             score = 0.0
             for i in range(hs):
                 score = f32(score + f32(q[qh + i] * keys[kt + i]))
-            scores.append(f32(score / root))
+            scaled = f32(score / root)
+            if bias is not None and bias[0] <= t < bias[1]:
+                scaled = f32(scaled + bias[2])
+            scores.append(scaled)
         att = softmax(scores, reduction)
         for i in range(hs):
             acc = 0.0
@@ -222,10 +227,12 @@ class Oracle:
         self, config: Config, tensors: dict,
         reduction: str = SEQUENTIAL, *, epsilon: float = RMS_EPS,
         split_half: bool = False, stop_token: int | None = None,
+        bias: AttentionBias | None = None,
     ) -> None:
         if reduction not in (SEQUENTIAL, LANES):
             raise ValueError(f"llama2.c oracle: unknown reduction {reduction!r}")
         self.config = config
+        self._attention_bias = bind_bias(config, bias)
         self.w = tensors
         self.reduction = reduction
         self.epsilon = f32(epsilon)
@@ -236,9 +243,9 @@ class Oracle:
         self.value_cache = [[0.0] * cache for _ in range(config.n_layers)]
 
     @classmethod
-    def from_bytes(cls, data, reduction: str = SEQUENTIAL) -> "Oracle":
+    def from_bytes(cls, data, reduction: str = SEQUENTIAL, *, bias: AttentionBias | None = None) -> "Oracle":
         config, tensors = read_checkpoint(data)
-        return cls(config, tensors, reduction)
+        return cls(config, tensors, reduction, bias=bias)
 
     def forward(self, token: int, pos: int) -> list[float]:
         """The logits after ``token`` at position ``pos``; positions before
@@ -266,7 +273,9 @@ class Oracle:
             values = self.value_cache[layer]
             keys[pos * kv_dim:(pos + 1) * kv_dim] = k
             values[pos * kv_dim:(pos + 1) * kv_dim] = v
-            xb = attention(q, keys, values, pos, c, r)
+            selected, start, stop, first, amount = self._attention_bias
+            shift = (start, stop, amount) if layer == selected and pos >= first else None
+            xb = attention(q, keys, values, pos, c, r, bias=shift)
             out = matmul(xb, w["wo"], layer * dim * dim, dim, dim, r)
             x = [f32(x[i] + out[i]) for i in range(dim)]
             xb = rmsnorm(x, w["rms_ffn_weight"], layer * dim, r, self.epsilon)

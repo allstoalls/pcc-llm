@@ -17,7 +17,7 @@ for greedy decoding on the host. The engine owner label is
 
 The interface is L3's (PCC's docs/design/pcc-local-model-architecture.md):
 
-- ``engine_open(model_path, record_logits=False, tokenizer_path=None)``
+- ``engine_open(model_path, record_logits=False, tokenizer_path=None, bias=None)``
   opens a checkpoint and, when ``tokenizer_path`` is given, its llama2.c
   ``tokenizer.bin`` (``llama2c_tokenizer``), read for the checkpoint's
   ``vocab_size``. The files' exceptions are ``open()``'s; a short or
@@ -95,6 +95,7 @@ from typing import Optional
 
 from pcc import gpu
 from pcc_llm import llama2c
+from pcc_llm.attention_bias import AttentionBias, bias_revision, bind_bias
 from pcc_llm.grammar import (
     Constraint,
     Grammar,
@@ -260,6 +261,7 @@ def _attention(
     q: gpu.ptr_f32, keys: gpu.ptr_f32, values: gpu.ptr_f32, att: gpu.ptr_f32,
     out: gpu.ptr_f32, positions: gpu.u32, head_size: gpu.u32, kv_dim: gpu.u32,
     kv_mul: gpu.u32, seq_len: gpu.u32,
+    bias_start: gpu.u32, bias_stop: gpu.u32, bias_value: gpu.f32,
 ):
     # One group of 32 threads per head: the lanes take the positions in
     # turn for the scores and the softmax, and the output elements in turn
@@ -274,7 +276,10 @@ def _attention(
         score = 0.0
         for i in range(head_size):
             score = score + q[qh + i] * keys[kt + i]
-        att[base + t] = score / math.sqrt(float(head_size))
+        scaled = score / math.sqrt(float(head_size))
+        if t >= bias_start and t < bias_stop:
+            scaled = scaled + bias_value
+        att[base + t] = scaled
     gpu.barrier()
     largest = att[base]
     for t in range(lane, positions, 32):
@@ -371,16 +376,19 @@ class Engine:
 
     def __init__(
         self, model_path: str, record_logits: bool, tokenizer_path: Optional[str],
+        bias: Optional[AttentionBias] = None,
     ) -> None:
         with open(model_path, "rb") as f:
             header = f.read(llama2c.HEADER_BYTES)
         config = llama2c.parse_header(header)
+        bound = bind_bias(config, bias)
         self._tokenizer: Optional[Tokenizer] = None
         tokenizer_digest: Optional[str] = None
         if tokenizer_path is not None:
             self._tokenizer = load_tokenizer(tokenizer_path, config.vocab_size)
             tokenizer_digest = file_sha256(tokenizer_path)
-        self._identity = Identity(file_sha256(model_path), tokenizer_digest, ENGINE_REVISION)
+        self._identity = Identity(file_sha256(model_path), tokenizer_digest,
+                                  bias_revision(ENGINE_REVISION, bound))
         mapping = gpu.map_file(model_path)
         size = llama2c.checkpoint_bytes(config)
         if len(mapping) < size:
@@ -421,9 +429,11 @@ class Engine:
         else:
             self._wcls = self._weights(offsets, "wcls", 0, c.vocab_size * dim)
         self._allocate_state(llama2c.BOS)
+        self._attention_bias = bound
 
     def _allocate_state(self, stop_token: int) -> None:
         c = self.config
+        self._attention_bias = bind_bias(c, None)
         dim = c.dim
         kv_dim = c.kv_dim
         hidden = c.hidden_dim
@@ -637,6 +647,7 @@ class Engine:
         positions = pos + 1
         at = pos * kv_dim
         self._embed_token(token, dim)
+        bias_layer, start, stop, first, value = self._attention_bias
         for layer in range(c.n_layers):
             keys = self._key_cache[layer]
             values = self._value_cache[layer]
@@ -645,9 +656,11 @@ class Engine:
             self._project_into(self._xb, self._wk[layer], keys, dim, kv_dim, at)
             self._project_into(self._xb, self._wv[layer], values, dim, kv_dim, at)
             self._rotate_heads(keys, pos, at)
+            limit = stop if layer == bias_layer and pos >= first else 0
             gpu.launch(
                 _attention, self._q, keys, values, self._att, self._xb, positions, hs,
-                kv_dim, c.kv_mul, c.seq_len, count=(32, c.n_heads), group=(32, 1),
+                kv_dim, c.kv_mul, c.seq_len, start, limit, value,
+                count=(32, c.n_heads), group=(32, 1),
             )
             self._project_into(self._xb, self._wo[layer], self._xb2, dim, dim, 0)
             gpu.launch(_add, self._x, self._xb2, count=dim)
@@ -668,8 +681,9 @@ class Engine:
 
 def engine_open(
     model_path: str, record_logits: bool = False, tokenizer_path: Optional[str] = None,
+    bias: Optional[AttentionBias] = None,
 ) -> Engine:
-    return Engine(model_path, record_logits, tokenizer_path)
+    return Engine(model_path, record_logits, tokenizer_path, bias)
 
 
 def engine_limits(engine: Engine) -> Limits:

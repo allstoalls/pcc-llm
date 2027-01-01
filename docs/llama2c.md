@@ -69,6 +69,33 @@ on `engine_prefill` is checked before each new position. Cancellation raises
 `PrefillCancelled`. A retry can reuse positions that finished before the
 interruption. The chat worker uses this check on client disconnect.
 
+### Steering attention
+
+An optional fixed bias changes scores after scaling and before softmax.
+For example, to favor keys 0 and 1 on layer 0 from query 3 onward, use
+
+```python
+from pcc_llm.attention_bias import AttentionBias
+from pcc_llm.engine import engine_open, engine_run, engine_close
+
+e = engine_open(path, bias=AttentionBias(0, 0, 2, 3, 1.5))
+try:
+    trace = engine_run(e, [1, 17, 42, 5], 3)
+finally:
+    engine_close(e)
+```
+
+Positions are zero-based. The end of the key interval is exclusive.
+Only already visible keys participate. The loader checks the bounds and
+snapshots the binary32 value before mapping the weights. Each engine has
+its own KV cache. Changing the policy requires a new engine. The replay
+revision includes the effective intervention, so a different policy fails
+the identity check before prefill. Zero preserves the unmodified revision.
+The CPU reference accepts the same `bias` in `Oracle.from_bytes`. Check
+numerical agreement separately from the effect on a particular task.
+
+### Constrained decoding
+
 Decoding can be limited to a set of allowed tokens. `engine_grammar` compiles
 a JSON schema for the engine's tokenizer, and `engine_decode_value` decodes
 one value that the schema accepts and then ends the sequence. The supported
