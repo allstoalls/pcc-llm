@@ -20,6 +20,7 @@ def test_program_closure_uses_installed_package(tmp_path, monkeypatch, package_s
         if name == "pcc_llm" or name.startswith("pcc_llm.")
     } == {
         "pcc_llm": package / "__init__.py",
+        "pcc_llm.attention_bias": package / "attention_bias.py",
         "pcc_llm.engine": package / "engine.py",
         "pcc_llm.grammar": package / "grammar.py",
         "pcc_llm.trace": package / "trace.py",
