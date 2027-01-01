@@ -13,10 +13,18 @@ from . import captions
 
 
 INPUTS = {"text", "image", "audio", "video"}
-OUTPUTS = {"text": ".txt", "speech": ".wav", "image": ".png", "subtitles": ".srt", "captioned_video": ".mp4"}
+OUTPUTS = {"text": ".txt", "speech": ".wav", "image": ".png", "video": ".mp4",
+           "subtitles": ".srt", "captioned_video": ".mp4"}
 OPTIONS = {"text": {"count", "model"}, "speech": {"speaker", "language", "seed"},
            "image": {"size", "steps", "seed", "scale", "negative"},
+           "video": {"width", "height", "frames", "seed"},
            "subtitles": set(), "captioned_video": {"font"}}
+
+
+def _source_type(node):
+    """Generated media can be reused by the same consumers as local files."""
+    kind = node["type"]
+    return {"speech": "audio", "captioned_video": "video"}.get(kind, kind)
 
 
 def _fields(obj, allowed):
@@ -90,7 +98,12 @@ def _messages(messages, tmp, *, responses):
 
 def _options(kind, options):
     limits = {"count": (1, 2047), "steps": (1, 100), "size": (128, 1024)}
+    if kind == "video":
+        from .ltx import dimensions
+        dimensions(**{k: v for k, v in options.items() if k != "seed"})
     for key, value in options.items():
+        if kind == "video" and key != "seed":
+            continue
         if key in limits:
             low, high = limits[key]
             if type(value) is not int or not low <= value <= high or (key == "size" and value%16):
@@ -157,26 +170,30 @@ def plan(request, base, tmp):
         if path.exists() or path.is_symlink() or path.resolve() in paths:
             raise FileExistsError(path)
         paths.add(path.resolve())
-        allowed = {"text": INPUTS, "speech": {"text"}, "image": {"text"},
+        allowed = {"text": INPUTS, "speech": {"text"}, "image": {"text"}, "video": {"text"},
                    "subtitles": {"audio", "video"}, "captioned_video": {"video"}}[kind]
         default = [k for k in original if nodes[k]["type"] in allowed]
-        if latest and kind in ("speech", "image"):
+        if latest and kind in ("speech", "image", "video"):
             default = [latest]
         refs = item.get("from", default)
         if isinstance(refs, str):
             refs = [refs]
         if (not isinstance(refs, list) or not refs
-                or any(not isinstance(k, str) or k not in nodes or nodes[k]["type"] not in allowed for k in refs)
+                or any(not isinstance(k, str) or k not in nodes or _source_type(nodes[k]) not in allowed for k in refs)
                 or len(set(refs)) != len(refs)
                 or (kind in ("subtitles", "captioned_video") and len(refs) != 1)):
             raise ValueError(f"missing, ambiguous or invalid sources for {key}")
+        if kind in ("subtitles", "captioned_video") and nodes[refs[0]].get("silent"):
+            raise ValueError("generated video is silent and cannot supply speech")
         options = {k: item[k] for k in OPTIONS[kind] if k in item}
         _options(kind, options)
-        if options.get("model") == "qwen3.5" and any(nodes[k]["type"] in ("image", "video") for k in refs):
+        if options.get("model") == "qwen3.5" and any(_source_type(nodes[k]) in ("image", "video") for k in refs):
             raise ValueError("Qwen3.5 supports text and transcripts only")
         if "font" in options:
             options["font"] = (base/Path(_string(options["font"])).expanduser()).resolve(strict=True)
         nodes[key] = dict(type=kind, path=path)
+        if kind == "video":
+            nodes[key]["silent"] = True
         jobs.append((key, refs, options))
         if kind == "text":
             latest = key
@@ -225,11 +242,13 @@ def run(request, *, base=None):
 
         def cues(key, *, optional=False):
             node = nodes[key]
+            if node.get("silent"):
+                return []
             if key not in transcripts:
                 try:
-                    transcripts[key] = captions.recognize(node["path"], language=node["language"])
+                    transcripts[key] = captions.recognize(node["path"], language=node.get("language"))
                 except captions.NoSpeech:
-                    if node["type"] != "video":
+                    if _source_type(node) != "video":
                         raise
                     transcripts[key] = []
             if not transcripts[key] and not optional:
@@ -246,24 +265,26 @@ def run(request, *, base=None):
                 dest.write_text(captions.srt(cues(refs[0])), encoding="utf8")
             elif kind == "captioned_video":
                 source = refs[0]
-                captions.render(nodes[source]["path"], dest, cues(source),
+                transcripts[key] = cues(source)
+                captions.render(nodes[source]["path"], dest, transcripts[key],
                                 options.get("font", "/System/Library/Fonts/STHeiti Medium.ttc"))
             elif kind == "text":
                 text, images = [], []
                 for source in refs:
                     obj = nodes[source]
-                    if obj["type"] == "text":
+                    source_kind = _source_type(obj)
+                    if source_kind == "text":
                         text.append(obj["text"])
-                    if obj["type"] in ("audio", "video"):
+                    if source_kind in ("audio", "video"):
                         lines = " ".join(c[2] for c in cues(source, optional=True))
                         if lines:
                             text.append(f"Transcript of {source}:\n{lines}")
-                    if obj["type"] == "video":
+                    if source_kind == "video":
                         if source not in frames:
                             frames[source] = _frame(obj["path"], tmp/(source+".png"))
                         images.append(frames[source])
                         text.append(f"Image {len(images)} is the middle frame of {source}.")
-                    if obj["type"] == "image":
+                    if source_kind == "image":
                         images.append(obj["path"])
                         text.append(f"Image {len(images)} is {source}.")
                 node["text"] = _answer("\n".join(text), images, **options)
@@ -271,6 +292,9 @@ def run(request, *, base=None):
             elif kind == "speech":
                 from .qwen_speech import synthesize, write_wave
                 write_wave(dest, synthesize("\n".join(nodes[k]["text"] for k in refs), **options))
+            elif kind == "video":
+                from .ltx import generate
+                generate("\n".join(nodes[k]["text"] for k in refs), dest, **options)
             else:
                 from .qwen_image import generate
                 dest.write_bytes(generate("\n".join(nodes[k]["text"] for k in refs), **options))

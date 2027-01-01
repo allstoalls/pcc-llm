@@ -53,14 +53,16 @@ The JSON report lists the ID, type and absolute path of every output.
 | `text` | .txt | Defaults to all inputs. `model` defaults to `qwen4`. `qwen3.5` accepts text and audio transcripts only. `count` limits generated tokens. |
 | `subtitles` | .srt | One speech recording or video with speech. Set `from` if more than one matches. |
 | `captioned_video` | .mp4 | One video with speech. Optional `font` path. Re-encodes H.264, copies the first audio stream and draws permanent captions. The original audio codec must work in MP4. |
+| `video` | .mp4 | Text sources. Generates a new silent 24 fps clip. Optional `width`, `height`, `frames` and integer `seed`. |
 | `speech` | .wav | Text sources. Optional `speaker`, `language` and integer `seed`. Writes mono PCM at 24 kHz. |
 | `image` | .png | Text sources. Optional square `size` (128 to 1024 in steps of 16), `steps` (1 to 100), guidance `scale` (1 to 12), integer `seed` and `negative` prompt. |
 
-Speech and image generation consume the most recent text result by
+Speech, image and video generation consume the most recent text result by
 default. Without one they use the text inputs. Use explicit source IDs
-to keep unrelated tasks independent. A screenshot can be generated
-and read back in one request by referencing the image output from a
-later text job.
+to keep unrelated tasks independent. A later text job can reference
+generated images, video, speech or a captioned video. A subtitles job
+can reference generated speech. A video generated from text has no
+speech track, so it cannot supply subtitles.
 
 ## Chat content parts
 
@@ -100,6 +102,26 @@ The same speech request can also use plain Responses input.
 }
 ```
 
+## Generate a video and describe it
+
+In this example only the first input reaches LTX. Qwen4 receives the
+generated clip and the second input. This lets you check the result
+without showing Qwen4 the original prompt.
+
+```json
+{
+  "version": 1,
+  "input": [{"role": "user", "content": [
+    {"type": "input_text", "text": "A yellow rubber duck floats in a blue pool. The yellow duck bobs gently as ripples spread around it in the sparkling water. Close camera in bright daylight."},
+    {"type": "input_text", "text": "In one sentence identify the floating object and the color of the water in the video."}
+  ]}],
+  "outputs": [
+    {"id": "scene", "type": "video", "from": "in1", "path": "scene.mp4"},
+    {"type": "text", "from": ["scene", "in2"], "count": 40, "path": "description.txt"}
+  ]
+}
+```
+
 ## Models and limits
 
 The local examples open the following checkpoints in the default macOS
@@ -129,6 +151,17 @@ overlay and encoding. Pillow decodes and resizes still images and draws text.
 - Qwen-Image uses `diffusion/models/qwen-image/qwen-image-Q4_K_M.gguf`,
   the Qwen2.5-VL 7B Instruct Q4_K_M encoder and the BF16 Qwen-Image VAE in
   `diffusion/models/shared`. It generates a still image from text.
+- LTX-2.3 uses `diffusion/models/ltx-2/ltx-2.3-22b-distilled-Q4_K_M.gguf`,
+  the Gemma 3 12B IT QAT UD-Q4_K_XL encoder in
+  `diffusion/models/shared/unsloth--gemma-3-12b-it-qat-GGUF` and the
+  matching distilled embeddings connectors and video VAE in
+  `diffusion/models/shared/unsloth--LTX-2.3-GGUF`. The eight-step sampler
+  updates both latent streams. Only the video stream is decoded. The
+  first pass creates a silent clip without an upscaler. The defaults are
+  256 × 160 pixels, 17 frames and seed 42. Use 128 to 512 pixels per axis
+  in multiples of 32, 9 to 49 frames in increments of 8 and at most 128
+  prompt tokens. The product of `width / 32`, `height / 32` and
+  `(frames - 1) / 8 + 1` must fit 1,024 latent positions.
 
 Each call reuses a source transcript across outputs. Independent requests
 start with new model state. If a model fails, the request does not switch to
@@ -149,4 +182,12 @@ checks the captions and audio stream. It invokes the public CLI.
 
 ```sh
 PCC_LLM_MEDIA_E2E=1 python -m pytest -o addopts= -q tests/local_model/test_media.py::test_local_media_end_to_end
+```
+
+For a separate video generation check, stage LTX-2.3 and Qwen4 with
+its vision projector. The test checks frame count and geometry and asks
+the vision model to describe the generated scene.
+
+```sh
+PCC_LLM_LTX_E2E=1 python -m pytest -o addopts= -q tests/local_model/test_media.py::test_video_roundtrip
 ```

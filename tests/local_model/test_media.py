@@ -213,3 +213,90 @@ def test_local_media_end_to_end(tmp_path):
 
     for flags, same in [(("-map", "0:a", "-c", "copy"), True), (("-map", "0:v"), False)]:
         assert (track("clip.mp4", *flags) == track("burned.mp4", *flags)) == same
+
+
+@pytest.mark.parametrize("options", [
+    {"height": 0}, {"width": True}, {"frames": 16}, {"frames": 50},
+    {"width": 512, "height": 512, "frames": 49}, {"size": 256},
+])
+def test_video_limits(tmp_path, options):
+    req = {"input": "a yellow duck", "outputs": [{"type": "video", "path": "scene.mp4", **options}]}
+    with pytest.raises(ValueError):
+        media.plan(req, tmp_path, tmp_path)
+
+
+def test_generated_video_can_feed_vision_but_not_transcription(tmp_path):
+    req = {"input": "a yellow duck", "outputs": [
+        {"type": "video", "id": "scene", "path": "scene.mp4"},
+        {"type": "text", "from": "scene", "path": "answer.txt"}]}
+    _, jobs = media.plan(req, tmp_path, tmp_path)
+    assert jobs[0][1] == ["in1"] and jobs[1][1] == ["scene"]
+    req["outputs"].append({"type": "subtitles", "from": "scene", "path": "silent.srt"})
+    with pytest.raises(ValueError, match="silent"):
+        media.plan(req, tmp_path, tmp_path)
+
+
+def test_ltx_video_positions_and_text_merges():
+    from pcc_llm.ltx import frequencies, positions
+    from pcc_llm.ltx_text import tokenize
+
+    video, audio = positions(256, 160, 17)
+    assert len(video) == 120 and len(audio) == 18
+    assert video[0] == pytest.approx((.5/24/20, 16/2048, 16/2048))
+    assert video[40][0] == pytest.approx(5/24/20)
+    assert audio[0][0] == pytest.approx(.005/20)
+    pe = frequencies(4096, video[:2])
+    assert len(pe) == 8192 and pe[:4] == array("f", [1., 0., 1., 0.])
+    assert all(abs(u*u+v*v-1) < 1e-6 for u, v in zip(pe[::2], pe[1::2]))
+    meta = {"tokenizer.ggml.tokens": ["<bos>", "a", "b", "c", "ab", "bc", "▁", "<0x21>"],
+            "tokenizer.ggml.scores": [0, -4, -5, -6, -3, -2, -7, 0], "tokenizer.ggml.bos_token_id": 0}
+    assert tokenize(meta, "abc !") == [0, 1, 5, 6, 7]
+
+
+def test_generated_audio_can_supply_transcripts(tmp_path, monkeypatch):
+    from pcc_llm import qwen_speech
+
+    def recognize(path, language):
+        assert path.read_bytes() == b"speech" and language is None
+        return [(0, 200, "generated voice")]
+
+    monkeypatch.setattr(qwen_speech, "synthesize", lambda text: b"speech")
+    monkeypatch.setattr(qwen_speech, "write_wave", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(captions, "recognize", recognize)
+    request = {"input": "hello", "outputs": [
+        {"id": "voice", "type": "speech", "path": "voice.wav"},
+        {"type": "subtitles", "from": "voice", "path": "speech.srt"}]}
+    media.run(request, base=tmp_path)
+    assert "generated voice" in (tmp_path/"speech.srt").read_text()
+
+
+@pytest.mark.metal
+@pytest.mark.models
+def test_video_roundtrip(tmp_path):
+    """Real text-to-video-to-text with no original prompt in the visual question."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    if os.environ.get("PCC_LLM_LTX_E2E") != "1":
+        pytest.skip("set PCC_LLM_LTX_E2E=1 with the LTX and Qwen4 checkpoints installed")
+    request = {
+        "version": 1,
+        "input": [{"role": "user", "content": [
+            {"type": "input_text", "text": "A yellow rubber duck floats in a blue pool. "
+             "The yellow duck bobs gently as ripples spread around it in the sparkling water. "
+             "Close camera in bright daylight."},
+            {"type": "input_text", "text": "In one sentence identify the floating object "
+             "and the color of the water in the video."}]}],
+        "outputs": [{"type": "video", "id": "scene", "from": "in1", "path": "scene.mp4"},
+                    {"type": "text", "from": ["scene", "in2"], "path": "description.txt", "count": 40}]}
+    path = tmp_path/"request.json"
+    path.write_text(json.dumps(request))
+    subprocess.run([sys.executable, "-m", "examples.media", str(path)], check=True)
+    description = (tmp_path/"description.txt").read_text().lower()
+    assert "duck" in description and "blue" in description
+    info = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-of", "json",
+                                               "-show_entries", "stream=width,height,nb_frames",
+                                               str(tmp_path/"scene.mp4")]))
+    assert info["streams"] == [{"width": 256, "height": 160, "nb_frames": "17"}]

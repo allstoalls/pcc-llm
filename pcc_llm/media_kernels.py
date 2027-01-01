@@ -21,6 +21,14 @@ inline float weight(device const uchar *d, uint fmt, uint j) {
         return h16(b)*float(as_type<char>(b[2+j%32]));
     }
     uint k=j%256, group=k/32, lane=k%32;
+    if (fmt==7) {
+        const int nl[16]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+        auto b=d+j/256*136;
+        uint hi=(b[2+group/4]>>(2*(group%4)))&3;
+        uint lo=(b[4+group/2]>>(4*(group%2)))&15;
+        uint q=(b[8+group*16+lane%16]>>(4*(lane/16)))&15;
+        return h16(b)*float((int(hi*16+lo)-32)*nl[q]);
+    }
     if (fmt==6) {
         auto b=d+j/256*210;
         uint hi=(b[128+k/128*32+lane]>>(2*(group%4)))&3;
@@ -100,6 +108,9 @@ kernel void op(ARGS) {
     if(mode==4) y=gelu(x);
     if(mode==5) y=silu(x)*a[p[4]+j];
     if(mode==6) y=x+a[p[4]+j]*a[p[5]+j%p[6]];
+    if(mode==7) y=gelu(x)*a[p[4]+j];
+    if(mode==8) y=x*as_type<float>(p[4]);
+    if(mode==9) y=x*(1.f+a[p[4]+j%p[6]])+a[p[5]+j%p[6]];
     if(mode==10) y=gelu_erf(x);
     a[p[3]+j]=y;
 }

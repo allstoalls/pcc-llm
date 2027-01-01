@@ -25,6 +25,7 @@ and [local edits on image and video latent buffers](docs/latent.md).
 | [Voxtral Mini 3B](docs/media.md) | Local speech transcription and subtitles |
 | [Qwen3-TTS 1.7B](docs/media.md) | Text to 24 kHz speech with CustomVoice presets |
 | [Qwen-Image](docs/media.md) | Text to PNG with a Qwen2.5-VL encoder and a Wan decoder |
+| [LTX-2.3 22B distilled](docs/media.md#generate-a-video-and-describe-it) | Generate a short silent MP4 from text |
 | [Other GGUF and Strata packs](docs/model-packs.md) | Support varies by model, from file inspection to individual operators. [Strata](docs/strata.md) can serve complete models separately. |
 
 ## Install

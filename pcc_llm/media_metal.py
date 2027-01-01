@@ -13,7 +13,7 @@ from .media_kernels import BASE
 from .packs import Pack, Span, Weight, _File
 from .safetensors import read_index
 
-TYPES = ("F32", "BF16", "F16", "Q8_0", "Q4_K", "Q5_K", "Q6_K")
+TYPES = ("F32", "BF16", "F16", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "IQ4_XS")
 
 
 @contextmanager
