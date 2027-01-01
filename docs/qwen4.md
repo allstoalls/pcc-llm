@@ -39,8 +39,9 @@ JSON
   defaults to 256 for text or 1 for raw `--tokens`. Decoding is greedy.
   Prompt tiles cover up to 256 positions by default. Use `--batch-size`
   to set a lower limit. Decoding advances one position per step.
-  Images, tools, speculative decoding and sparse selection beyond 2,048
-  positions are unsupported.
+  Use [media requests](media.md) for images with a matching vision
+  projector. Tools, speculative decoding and sparse selection beyond
+  2,048 positions are unsupported.
 - The command uses the installed `pcc1` driver. `--stats` reports
   `backend`, `driver`, separate load and execution times, `mapped_bytes`,
   `streamed_experts` and `expert_bytes`. Mapped size covers page-rounded

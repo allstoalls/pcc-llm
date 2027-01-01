@@ -88,7 +88,15 @@ def _directory(source, part, parts):
         key = reader.string()
         if not key or key in meta:
             raise ValueError("invalid or duplicate GGUF key")
-        meta[key] = reader.value(reader.scalar("I"))
+        tag = reader.scalar("I")
+        if key == "audiocpp.embedded_files.data" and tag == 9:
+            # The audio container stores tokenizer files as one byte blob.
+            # Preserve the directory byte limit without millions of Python ints.
+            if reader.scalar("I") != 0:
+                raise ValueError("expected embedded audio file bytes")
+            meta[key] = reader.take(reader.scalar("Q"))
+        else:
+            meta[key] = reader.value(tag)
     for key, default, expected in (("split.no", 0, part), ("split.count", 1, parts)):
         value = meta.get(key, default if parts == 1 else None)
         if type(value) is not int or value != expected:

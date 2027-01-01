@@ -5,6 +5,11 @@ and Metal on Apple silicon. Python handles tokenization and schedules
 the model over a local pipe. A native arm64 process runs Metal kernels
 and reads weights from the SSD. No HTTP server is required.
 
+For [one request with multiple inputs and outputs](docs/media.md),
+use `python -m examples.media request.json`. A video, a photo and a
+question can produce captions, an annotated MP4, a summary and a spoken
+version of the summary.
+
 ## What runs here
 
 For controlled inference experiments see [attention bias](docs/llama2c.md#steering-attention)
@@ -15,7 +20,11 @@ and [local edits on image and video latent buffers](docs/latent.md).
 | [Muse Glimmer 1.5 30B](docs/muse.md) | Local text generation from a quantized GGUF, with batched prefill and a reusable KV cache |
 | [llama2.c](docs/llama2c.md) | Local generation, constrained JSON, replay and a loopback server |
 | [DeepSeek V4.1 Flash 1214](docs/flash.md) | Local text generation from the TQ2 GGUF, with SSD streaming for experts and Engram embeddings |
-| [Qwen4-35B-A3B](docs/qwen4.md) | Text chat from the two AD-Q6_K GGUF shards with resident or SSD-backed experts |
+| [Qwen4-35B-A3B](docs/qwen4.md) | Text and image chat with resident or SSD-backed experts |
+| [Qwen3.5-9B](docs/media.md) | Text generation from MLX affine 8-bit shards |
+| [Voxtral Mini 3B](docs/media.md) | Local speech transcription and subtitles |
+| [Qwen3-TTS 1.7B](docs/media.md) | Text to 24 kHz speech with CustomVoice presets |
+| [Qwen-Image](docs/media.md) | Text to PNG with a Qwen2.5-VL encoder and a Wan decoder |
 | [Other GGUF and Strata packs](docs/model-packs.md) | Support varies by model, from file inspection to individual operators. [Strata](docs/strata.md) can serve complete models separately. |
 
 ## Install

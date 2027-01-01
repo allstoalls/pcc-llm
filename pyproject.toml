@@ -8,6 +8,7 @@ requires-python = ">=3.13"
 dependencies = []
 
 [project.optional-dependencies]
+media = ["Pillow>=11", "python-cc>=0.1.8"]
 compiler = ["python-cc>=0.1.8"]
 strata = ["backports.zstd>=1.0; python_version < '3.14'"]
 

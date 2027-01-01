@@ -186,7 +186,9 @@ kernel void project_matrix(ARGS) {
 kernel void embedding(ARGS) {
     ROW;
     uint token = as_type<uint>(arena[p[2]+g.z*545]);
-    a[p[1]+tid.x] = q8(d+ulong(p[0])*4+token*2176, tid.x%2048);
+    uint image = p[3]+g.z*2052;
+    a[p[1]+tid.x] = p[3] && arena[image+3] ? arena[image+4+tid.x%2048]
+                                             : q8(d+ulong(p[0])*4+token*2176, tid.x%2048);
 }
 
 kernel void unpack_ple(ARGS) {
@@ -290,7 +292,7 @@ kernel void delta_step(ARGS) {
     }
     for (uint t=0; t<p[5]; ++t) {
         auto a = arena+t*p[19];
-        auto q = a+p[0]+(h%16)*128;
+        auto q = a+p[0]+(p[6] ? h/2 : h%16)*128;
         auto k = q+2048;
         auto ba = a+p[2]+h;
         float4 key, query;
@@ -326,7 +328,10 @@ kernel void rope(ARGS) {
         for (uint j = lane; j < 256; j += 32) y[512+j] = x[512+j];
     }
     float s = norm_scale(x,256,lane,false);
-    float angle = float(pos)*pow(1.e7f,-float(lane)/32.f);
+    // The cache uses physical positions. Image RoPE interleaves the
+    // temporal, height and width axes for 11, 11 and 10 pairs.
+    float coordinate = p[5] ? arena[p[5]+g.z*2052+lane%3] : float(pos);
+    float angle = coordinate*pow(1.e7f,-float(lane)/32.f);
     float lo = x[lane]*w[lane]*s, hi = x[lane+32]*w[lane+32]*s;
     y[lane] = lo*cos(angle)-hi*sin(angle);
     y[lane+32] = hi*cos(angle)+lo*sin(angle);
@@ -338,10 +343,11 @@ kernel void rope(ARGS) {
 kernel void attend(ARGS) {
     ROW;
     auto q = a+p[0]+g.x*256;
-    auto kv = arena+p[1]+(g.x/8)*256;
+    uint channels = p[5] ? 1024 : 512;
+    auto kv = arena+p[1]+(g.x/(4096/channels))*256;
     float sum = 0.f, peak = -INFINITY;
     float acc[8] = {};
-    for (uint t = 0; t <= uint(arena[p[2]])+g.z; ++t, kv += 1024) {
+    for (uint t = 0; t <= uint(arena[p[2]])+g.z; ++t, kv += 2*channels) {
         float score = 0;
         for (uint j = lane; j < 256; j += 32) score += q[j]*kv[j];
         score = simd_sum(score)/16.f;
@@ -349,7 +355,7 @@ kernel void attend(ARGS) {
         float old = exp(peak-next), weight = exp(score-next);
         sum = sum*old+weight;
         peak = next;
-        for (uint j = 0; j < 8; ++j) acc[j] = acc[j]*old+weight*kv[512+j*32+lane];
+        for (uint j = 0; j < 8; ++j) acc[j] = acc[j]*old+weight*kv[channels+j*32+lane];
     }
     for (uint j = 0; j < 8; ++j) {
         uint c = j*32+lane;

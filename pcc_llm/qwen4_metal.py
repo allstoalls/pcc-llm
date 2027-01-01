@@ -175,7 +175,7 @@ class Layout:
 class Arena:
     """Offsets in float words. Histories belong to this sequence alone."""
 
-    def __init__(self, context, vocab, batch):
+    def __init__(self, context, vocab, batch, visual=False):
         self.words = 0
 
         def alloc(n):
@@ -187,6 +187,7 @@ class Arena:
         # for one host round trip per SSD layer, independent of tile size.
         self.position = alloc(1+batch*545)
         self.raw = self.position+1
+        self.visual = alloc(batch*2052) if visual else 0
         self.ids = alloc(batch*8)
         self.ple_ring = alloc(9*8192)
         start = self.words
@@ -300,8 +301,8 @@ class _Graph:
         self.project("attn_q", a.x, a.qkv)
         self.project("attn_k", a.x, a.qkv+8192)
         self.project("attn_v", a.x, a.qkv+8704)
-        self.simd("rope", 16, a.qkv, self.ref("attn_q_norm"), a.conv, 512, pos)
-        self.simd("rope", 2, a.qkv+8192, self.ref("attn_k_norm"), kv, 256, pos)
+        self.simd("rope", 16, a.qkv, self.ref("attn_q_norm"), a.conv, 512, pos, a.visual)
+        self.simd("rope", 2, a.qkv+8192, self.ref("attn_k_norm"), kv, 256, pos, a.visual)
         self.simd("attend", 16, a.conv, kv, pos, a.out, a.qkv)
         self.project("attn_output", a.out, a.y)
 
@@ -330,7 +331,7 @@ class _Graph:
         self.batch = batch
         self.offset = 0
         self.prefix = ""
-        self.pointwise("embedding", 8192, self.ref("token_embd"), a.hidden, a.raw)
+        self.pointwise("embedding", 8192, self.ref("token_embd"), a.hidden, a.raw, a.visual)
         for i in range(40):
             self.prefix = f"blk.{i}."
             if i == 1:
@@ -361,13 +362,14 @@ class _Graph:
 
 
 class _Sequence:
-    def __init__(self, pack, layout, arena, device, slots):
+    def __init__(self, pack, layout, arena, device, slots, visual=None):
         self.pack = pack
         self.layout = layout
         self.a = arena
         self.dev = device
         self.slots = slots
         self.history = []
+        self.visual = visual
         self.programs = {}
 
     def tile(self, tokens, predict):
@@ -388,6 +390,16 @@ class _Sequence:
                     raise ValueError("short Qwen4 PLE row")
                 upload.extend(data)
             self.history.append(token)
+        if self.visual:
+            upload.extend(bytes(4*(a.visual-a.position)-len(upload)))
+            for index in range(pos, len(self.history)):
+                if index < len(self.visual):
+                    t, y, x, vector = self.visual[index]
+                else:
+                    t = y = x = self.visual[-1][0]+1+index-len(self.visual)
+                    vector = None
+                upload.extend(struct.pack("<4f", t, y, x, vector is not None))
+                upload.extend(vector.tobytes() if vector is not None else bytes(8192))
         reads = ()
         at = a.position
         n = len(tokens)*8
@@ -413,7 +425,7 @@ class _Sequence:
             return int(selected)
 
 
-def _plan(pack, context, batch, budget):
+def _plan(pack, context, batch, budget, visual=False):
     """Prefer the largest resident tile that fits. Fall back to exact-route reads."""
     for stream in (False, True):
         layout = Layout(pack, stream=stream)
@@ -423,7 +435,7 @@ def _plan(pack, context, batch, budget):
         fixed = layout.mapped_bytes+_pages(4096)
         while upper-lower > 1:
             mid = (lower+upper)//2
-            space = fixed+_pages(Arena(context, layout.vocab, mid).words*4)
+            space = fixed+_pages(Arena(context, layout.vocab, mid, visual).words*4)
             stage = min(256, 8*mid)*layout.slot_bytes if stream else 4096
             if space+_pages(stage) <= budget:
                 lower = mid
@@ -431,7 +443,7 @@ def _plan(pack, context, batch, budget):
                 upper = mid
         if not lower:
             continue
-        arena = Arena(context, layout.vocab, lower)
+        arena = Arena(context, layout.vocab, lower, visual)
         if not stream:
             return layout, arena, lower, None, 4096
         available = budget-fixed-_pages(arena.words*4)
@@ -442,7 +454,7 @@ def _plan(pack, context, batch, budget):
 
 
 def generate(pack, ids, count, *, context=2048, cache=True, buffer_mib=None, batch_size=None,
-             on_token=None):
+             on_token=None, visual=None):
     """Prefill contiguous causal tiles, then decode greedily on the same device."""
     if (not ids or type(count) is not int or type(context) is not int
             or count < 1 or not len(ids)+count <= context <= 2048):
@@ -453,11 +465,18 @@ def generate(pack, ids, count, *, context=2048, cache=True, buffer_mib=None, bat
         raise ValueError("Qwen4 needs a positive memory limit")
     if batch_size is not None and (type(batch_size) is not int or not 1 <= batch_size <= 256):
         raise ValueError("Qwen4 batch size must be 1..256")
+    if visual is not None:
+        if len(visual) != len(ids):
+            raise ValueError("expected one position per Qwen4 input")
+        for token, (t, y, x, vector) in zip(ids, visual):
+            if vector is not None and (token != pack.metadata["qwen4exp.ple.image_token_id"]
+                                       or len(vector) != 2048 or vector.typecode != "f"):
+                raise ValueError("invalid Qwen4 image embedding")
     batch = min(len(ids), batch_size or DEFAULT_BATCH)
     budget = _memory_budget()
     if buffer_mib is not None:
         budget = min(budget, buffer_mib << 20)
-    layout, a, batch, slots, staging = _plan(pack, context, batch, budget)
+    layout, a, batch, slots, staging = _plan(pack, context, batch, budget, bool(visual))
     mapped = layout.mapped_bytes
     planned = mapped+_pages(a.words*4)+_pages(staging)+_pages(4096)
     stop = {pack.metadata["tokenizer.ggml.eos_token_id"], pack.metadata["qwen4exp.ple.eos_token_id"]}
@@ -466,7 +485,7 @@ def generate(pack, ids, count, *, context=2048, cache=True, buffer_mib=None, bat
     with flash_runner(cache=cache) as (runner, stats), closing(FlashDevice(
         pack.sources[0], (4096, staging, a.words*4), SOURCE, NAMES, regions=layout.regions, runner=runner, prefault=False
     )) as dev:
-        seq = _Sequence(pack, layout, a, dev, slots)
+        seq = _Sequence(pack, layout, a, dev, slots, visual)
         ready = time.perf_counter()
         for i in range(0, len(ids), batch):
             next_id = seq.tile(ids[i:i+batch], i+batch >= len(ids))
