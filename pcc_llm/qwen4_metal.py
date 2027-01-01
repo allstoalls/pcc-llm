@@ -236,7 +236,10 @@ class _Graph:
         weight = self.layout.weights[self.prefix+key+".weight"]
         rows, width = weight.shape[-2:]
         fmt = {"Q8_0": 0, "Q6_K": 1, "F32": 2}[weight.encoding]
-        if not routed and fmt == 0 and self.batch >= 4:
+        if not routed and fmt == 0 and self.batch >= 16 and rows%32 == 0:
+            self.add("project_matrix", rows//32, 128, self.ref(key), src, dst, width, self.batch,
+                     rows=(self.batch+31)//32)
+        elif not routed and fmt == 0 and self.batch >= 4:
             self.add("project_tile", (rows+7)//8, 128, self.ref(key), src, dst, width, self.batch, rows,
                      rows=(self.batch+3)//4)
         elif not routed and fmt == 0:

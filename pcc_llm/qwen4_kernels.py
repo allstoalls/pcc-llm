@@ -5,6 +5,7 @@ import re
 
 SOURCE = r"""
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 #define ARGS device const uchar *d [[buffer(0)]], device const uchar *e [[buffer(1)]], \
              device float *arena [[buffer(2)]], \
@@ -133,6 +134,52 @@ kernel void project_tile(ARGS) {
             float v = simd_sum(sums[t][k]);
             if (!lane) arena[(start+t)*p[19]+p[2]+row+k] = v;
         }
+    }
+}
+
+// Decode each 32x32 weight panel once for a block of 32 positions.
+// The four SIMD groups cover 16x16 quadrants. Mask only the last
+// rows of the prompt. The caller checks the matrix width and height.
+kernel void project_matrix(ARGS) {
+    uint r = 32*g.x, t = 32*g.z;
+    uint id = sg*32+lane, n = p[3];
+    auto b = d+ulong(p[0])*4+ulong(r+id/4)*(n/32*34);
+    uint base = t+id/4, col = id%4*8;
+    threadgroup float4 strip[512];
+    auto panel = reinterpret_cast<threadgroup float *>(strip);
+    simdgroup_float8x8 sums[4];
+    for (uint i=0; i<4; ++i) sums[i] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for (uint j=0; j<n; j+=32, b+=34) {
+        auto w = reinterpret_cast<device const packed_char4 *>(b+2+col);
+        float scale = fp16(b);
+        uint u = id*2;
+        strip[u] = float4(w[0])*scale;
+        strip[u+1] = float4(w[1])*scale;
+        auto x = reinterpret_cast<device const float4 *>(arena+p[1]+min(base,p[4]-1)*p[19]+j+col);
+        strip[256+u] = x[0];
+        strip[257+u] = x[1];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint k=0; k<32; k+=8) {
+            simdgroup_float8x8 left[2], right[2];
+            #pragma unroll
+            for (uint y=0; y<2; ++y) {
+                simdgroup_load(left[y],panel+1024+(sg/2*16+y*8)*32+k,32);
+                simdgroup_load(right[y],panel+(sg%2*16+y*8)*32+k,32,ulong2(0),true);
+            }
+            #pragma unroll
+            for (uint z=0; z<4; ++z)
+                simdgroup_multiply_accumulate(sums[z],left[z/2],right[z%2],sums[z]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint z=0; z<4; ++z)
+        simdgroup_store(sums[z],panel+(sg/2*16+z/2*8)*32+sg%2*16+z%2*8,32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (base < p[4]) {
+        auto dst = reinterpret_cast<device float4 *>(arena+p[2]+base*p[19]+r+col);
+        dst[0] = strip[id*2];
+        dst[1] = strip[id*2+1];
     }
 }
 

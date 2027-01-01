@@ -19,7 +19,7 @@ def test_qwen4_routed_matvec(tmp_path):
     rng = random.Random(1214)
     x = [rng.uniform(-1, 1) for _ in range(512)]
     q6 = b"".join(rng.randbytes(208)+struct.pack("<e", 0.0001) for _ in range(16))
-    q8 = b"".join(struct.pack("<e", 0.01)+rng.randbytes(32) for _ in range(64))
+    q8 = b"".join(struct.pack("<e", 0.01)+rng.randbytes(32) for _ in range(512))
     path = tmp_path/"matrices"
     path.write_bytes(q6+q8)
     with path.open("rb") as stream:
@@ -28,13 +28,27 @@ def test_qwen4_routed_matvec(tmp_path):
             dev.add("project", (1, 2, 1), 128, DenseRef(1, 0), 0, 600, 512, 4, 512, 0, 1)
             dev.add("project", (1, 1, 1), 128, DenseRef(1, len(q6)//4), 0, 608, 512, 4, 0, 0, 0)
             data = dev.run(upload=struct.pack("<514f", *x, 1, 0), out=600, count=12)
+            _check_matrix(dev, len(q6)//4, rng)
             _check_delta_state(dev, rng)
             _check_tiles(dev, len(q6)//4, rng)
             _check_greedy(dev)
     result = struct.unpack("<12f", data)
     routed = list(reference_matvec("Q6_K", q6, x, 8))
-    shared = list(reference_matvec("Q8_0", q8, x, 4))
+    shared = list(reference_matvec("Q8_0", q8[:2176], x, 4))
     assert result == pytest.approx(routed[4:]+routed[:4]+shared, rel=2e-5, abs=2e-5)
+
+
+def _check_matrix(dev, weight, rng):
+    # Compare a partial second 32-position block with scalar projections.
+    n, pitch = 39, 544
+    data = struct.pack(f"<{n*pitch}f", *(rng.uniform(-1, 1) for _ in range(n*pitch)))
+    values = []
+    for name, grid, args in (("project", (8, 1, n), (32,)), ("project_matrix", (1, 1, 2), (n,))):
+        params = [DenseRef(1, weight), 0, 512, 512, *args]
+        dev.add(name, grid, 128, *params, *([0]*(19-len(params))), pitch)
+        raw = dev.run(upload=data, count=n*pitch)
+        values.append([x for i in range(n) for x in struct.unpack_from("<32f", raw, (pitch*i+512)*4)])
+    assert values[1] == pytest.approx(values[0], abs=3e-5, rel=2e-5)
 
 
 def _check_tiles(dev, weight, rng):
