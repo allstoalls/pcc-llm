@@ -123,7 +123,7 @@ def _qwen4(args, pack):
     default_count = 1 if args.tokens else 256
     output, timing = generate(
         pack, ids, args.count if args.count is not None else default_count,
-        context=2048 if args.context is None else args.context,
+        context=args.context,
         cache=not args.no_driver_cache, buffer_mib=args.buffer_mib, batch_size=args.batch_size,
         on_token=emit if args.stream else None,
     )

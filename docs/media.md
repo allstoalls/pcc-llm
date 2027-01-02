@@ -168,7 +168,7 @@ overlay and encoding. Pillow decodes and resizes still images and draws text.
 - Qwen4 uses the [AD-Q6_K shards](qwen4.md) and the matching `mmproj.gguf`
   for images. Video frames are encoded as ordered images together with
   the transcript when speech is available. Events between samples may be
-  missed. The 2,048-token context includes the prompt, visual tokens and
+  missed. The 8,192-token Qwen4 limit includes the prompt, visual tokens and
   output budget. Image resolution is reduced when needed. If even the
   minimum size will not fit, reduce the number of frames or output tokens.
 - Qwen3.5-9B uses the two MLX 8-bit affine safetensors files, config and
@@ -198,9 +198,12 @@ overlay and encoding. Pillow decodes and resizes still images and draws text.
   the short final audio tail to the video duration and encodes AAC.
   No spatial upscaler is used. The defaults are
   256 × 160 pixels, 17 frames and seed 42. Use 128 to 512 pixels per axis
-  in multiples of 32, 9 to 49 frames in increments of 8 and at most 128
+  in multiples of 32, 9 to 121 frames in increments of 8 and at most 128
   prompt tokens. The product of `width / 32`, `height / 32` and
-  `(frames - 1) / 8 + 1` must fit 1,024 latent positions.
+  `(frames - 1) / 8 + 1` must fit 2,048 latent positions. For example,
+  384 × 224 at 121 frames uses 1,344 positions. At 512 × 512 the same
+  budget allows 57 frames. The 1,024 text connector positions remain
+  independent of the video buffer size.
 
 Each call reuses a source transcript across outputs. Independent requests
 start with new model state. If a model fails, the request does not switch to
@@ -211,6 +214,61 @@ python -m examples.caption clip.mp4 --language en --burn
 ```
 
 This writes `clip.srt` and `clip.captioned.mp4`. Omit `--burn` for SRT alone.
+
+## Measuring latency
+
+Run the same request in two fresh directories with identical input files
+and no existing outputs. On macOS, use the installed PCC wheel and run
+one measurement at a time from a checkout.
+
+```sh
+python -m scripts.measure_media "$dir/media_av.json" > "$dir/timing.json"
+```
+
+The JSON separates driver preparation from request wall time. Stage times
+are exclusive. The two setup entries include loading, host-side processing
+and any work outside the named model calls. The macOS footprint sampler
+sums the Python host and active Metal workers every 100 ms. It excludes
+FFmpeg and can miss short peaks. It does not count all file-backed weights
+as resident. Use the mapped model size separately for capacity planning.
+
+Qwen-Image shares timestep projections between positive and negative
+guidance passes. Qwen-Image and LTX use vectorized quantized-weight loads,
+32- or 64-row matrix tiles and four-query attention with FP32 accumulation.
+The image step count, guidance strength and LTX sampler are unchanged.
+
+### Local comparison with d063697
+
+A 96 GiB Apple silicon Mac ran [the example](../examples/media_av.json)
+once per revision in separate processes. Both used CPython 3.15.3, the
+installed python-cc 0.1.8 pcc1 compiler, the same full checkpoints and
+the same measurement script. The Qwen-Image output was 384 × 384 with
+15 steps, guidance 3 and seed 7. LTX generated 49 frames at 384 × 224
+with stereo audio and seed 42. The answer, PNG, generated MP4 and
+captioned source MP4 matched byte for byte.
+
+| Stage | d063697 (s) | Optimized (s) |
+| --- | ---: | ---: |
+| Speech recognition and frame extraction | 8.97 | 7.54 |
+| Qwen4 vision and answer | 20.49 | 10.97 |
+| Qwen-Image setup and text encoding | 5.14 | 3.78 |
+| Qwen-Image denoising | 291.74 | 86.25 |
+| Image decoding | 0.79 | 0.69 |
+| LTX setup and text encoding | 7.17 | 6.12 |
+| LTX denoising | 233.02 | 54.70 |
+| Video decoding | 9.19 | 5.98 |
+| Audio decoding | 0.72 | 0.71 |
+| MP4 encoding and source captions | 0.36 | 0.37 |
+| **Request** | **577.59** | **177.12** |
+| Cold driver preparation | 32.24 | 32.22 |
+| **Entire run including process startup** | **611.12** | **210.85** |
+
+Peak sampled host and worker physical footprint was 686.8 versus
+681.7 MiB. Peak process-tree RSS sampled at 250 ms was 404.7 versus
+406.8 MiB. Both measures omit much of the shared file mapping. The
+Qwen4 trunk alone maps about 29 GiB. Treat memory as roughly unchanged.
+A single pair of runs cannot separate OS page caching and host load
+from small differences in the shorter stages.
 
 ## End-to-end regression
 

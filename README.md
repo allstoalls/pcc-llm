@@ -62,7 +62,7 @@ python -m examples.packed_model qwen4 --prompt "What is 17 times 23?" --stream
 ```
 
 You can replace `qwen4` with the folder or first shard. PCC reads the
-files directly. The text path supports up to 2,048 tokens including output.
+files directly. Qwen4 supports up to 8,192 tokens including output.
 
 ## Run Muse with pcc1
 

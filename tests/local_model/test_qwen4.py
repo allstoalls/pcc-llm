@@ -137,7 +137,7 @@ def test_cli_prompt_and_chat(pack, monkeypatch, capsys):
 
     def generate(model, ids, count, **options):
         assert model is pack and ids == expected and count == 3
-        assert options == dict(context=2048, cache=True, buffer_mib=None, batch_size=None, on_token=None)
+        assert options == dict(context=None, cache=True, buffer_mib=None, batch_size=None, on_token=None)
         return [97], {}
 
     monkeypatch.setattr(qwen4_metal, "generate", generate)
@@ -155,7 +155,7 @@ def test_cli_prompt_and_chat(pack, monkeypatch, capsys):
 
 @pytest.mark.parametrize("ids, count, context", [
     ([], 1, 20), ([-1], 1, 20), ([248320], 1, 20), ([0], 0, 20),
-    ([10, 11], 1, 2), ([5], 2, 2049),
+    ([10, 11], 1, 2), ([5], 2, 8193),
 ])
 def test_reject_bad_input_before_device(pack, ids, count, context):
     from pcc_llm.qwen4_metal import generate
@@ -244,7 +244,7 @@ def test_planner_accounts_for_model_context_scratch_and_pages(monkeypatch):
     dense = 3 << 30
     full = 30 << 30
 
-    def layout(pack, *, stream=False):
+    def layout(pack, *, stream=False, sparse=False):
         return SimpleNamespace(vocab=248320, slot_bytes=slot, stream=stream,
                                mapped_bytes=dense if stream else full)
 

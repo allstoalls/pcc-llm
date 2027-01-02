@@ -81,7 +81,7 @@ def test_decoder_timing_and_lowpass():
     assert len(taps) == 43 and taps == pytest.approx(taps[::-1])
     for phase in range(3):
         assert sum(taps[phase::3]) == pytest.approx(1., abs=.003)
-    for frames in range(9, 50, 8):
+    for frames in range(9, ltx.MAX_FRAMES+1, 8):
         _, audio = ltx.positions(256, 160, frames)
         decoder = AudioDecoder(len(audio))
         assert 0 <= frames*2000-decoder.samples*3 < 2400

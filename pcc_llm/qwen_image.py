@@ -63,7 +63,11 @@ class Denoiser(Scratch):
         self.t = self.alloc(256)
         self.time = self.alloc(3072)
         self.rope = self.alloc((patches+text)*128)
-        self.img_mod, self.txt_mod = self.alloc(6*3072), self.alloc(6*3072)
+        # Classifier-free guidance visits the same noise level twice.
+        # Keep the 60 pairs of modulation vectors for the second pass.
+        self.img_mod, self.txt_mod = self.alloc(60*6*3072), self.alloc(60*6*3072)
+        self.step = None
+        self.tables = {}
         self.txt = self.alloc(text*3072)
         self.img = self.alloc(patches*3072)
         self.q, self.k, self.v, self.out = [self.alloc((patches+text)*3072) for _ in range(4)]
@@ -76,21 +80,28 @@ class Denoiser(Scratch):
         total = text+patches
         m.put(self.image, noise)
         m.put(self.context, context)
-        m.put(self.t, timestep(t))
-        m.put(self.rope, position_table(h, w, text))
-        key = "time_text_embed.timestep_embedder."
-        m.linear(key+"linear_1", 1, 256, 3072, self.t, self.tmp)
-        m.op(3072, 3, self.tmp, self.tmp)
-        m.linear(key+"linear_2", 1, 3072, 3072, self.tmp, self.time)
-        m.op(3072, 3, self.time, self.time)
+        if (h, w, text) not in self.tables:
+            self.tables[h, w, text] = position_table(h, w, text)
+        m.put(self.rope, self.tables[h, w, text])
+        reuse = self.step == (m, t)
+        self.step = None
+        if not reuse:
+            m.put(self.t, timestep(t))
+            key = "time_text_embed.timestep_embedder."
+            m.linear(key+"linear_1", 1, 256, 3072, self.t, self.tmp)
+            m.op(3072, 3, self.tmp, self.tmp)
+            m.linear(key+"linear_2", 1, 3072, 3072, self.tmp, self.time)
+            m.op(3072, 3, self.time, self.time)
         m.linear("img_in", patches, 64, 3072, self.image, self.img)
         m.norm(self.context, self.tmp, text, 3584, "txt_norm.weight")
         m.linear("txt_in", text, 3584, 3072, self.tmp, self.txt)
         streams = (("txt", self.txt, self.txt_mod, text, 0), ("img", self.img, self.img_mod, patches, text*3072))
         for layer in range(60):
             k = f"transformer_blocks.{layer}."
-            for kind, x, mods, rows, off in streams:
-                m.linear(k+kind+"_mod.1", 1, 3072, 18432, self.time, mods)
+            for kind, x, base, rows, off in streams:
+                mods = base+layer*18432
+                if not reuse:
+                    m.linear(k+kind+"_mod.1", 1, 3072, 18432, self.time, mods)
                 m.norm(x, self.tmp, rows, 3072, center=True, mod=(mods+3072, mods))
                 for label, dst in (("q", self.q), ("k", self.k), ("v", self.v)):
                     proj = "add_"+label+"_proj" if kind == "txt" else "to_"+label
@@ -100,8 +111,9 @@ class Denoiser(Scratch):
                         m.norm(dst+off, dst+off, rows*24, 128, k+"attn."+norm+label+".weight")
             for buf in (self.q, self.k):
                 m.rotate(buf, total, 24, 128, self.rope)
-            m.attention(self.q, self.k, self.v, self.out, total, 24, 24, 128)
-            for kind, x, mods, rows, off in streams:
+            m.dense_attention(self.q, self.k, self.v, self.out, total, total, 24, 128)
+            for kind, x, base, rows, off in streams:
+                mods = base+layer*18432
                 proj = "to_add_out" if kind == "txt" else "to_out.0"
                 m.linear(k+"attn."+proj, rows, 3072, 3072, self.out+off, self.tmp)
                 m.op(rows*3072, 6, x, x, self.tmp, mods+6144, 3072)
@@ -110,10 +122,12 @@ class Denoiser(Scratch):
                 m.op(rows*12288, 4, self.ff, self.ff)
                 m.linear(k+kind+"_mlp.net.2", rows, 12288, 3072, self.ff, self.tmp)
                 m.op(rows*3072, 6, x, x, self.tmp, mods+5*3072, 3072)
-        m.linear("norm_out.linear", 1, 3072, 6144, self.time, self.img_mod)
-        m.norm(self.img, self.tmp, patches, 3072, center=True, mod=(self.img_mod, self.img_mod+3072))
+        m.linear("norm_out.linear", 1, 3072, 6144, self.time, self.ff)
+        m.norm(self.img, self.tmp, patches, 3072, center=True, mod=(self.ff, self.ff+3072))
         m.linear("proj_out", patches, 3072, 64, self.tmp, self.image)
-        return m.get(self.image, patches*64)
+        image = m.get(self.image, patches*64)
+        self.step = m, t
+        return image
 
 
 def png(rgb, size):

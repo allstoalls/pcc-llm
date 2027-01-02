@@ -56,11 +56,7 @@ class Decoder(Scratch):
             words = rows*27*c
             m.add("ltx_gather", ((words+127)//128, 1, 1), 128,
                   words, src, self.panel, c, start, self.w, self.h, self.t)
-            args = ref, self.panel, dst+start*out, c*27, out, fmt, rows
-            if out%32:
-                m.add("mv", (out//4, rows, 1), 128, *args)
-            else:
-                m.add("mm", (out//32, (rows+31)//32, 1), 128, *args)
+            m.matrix(ref, self.panel, dst+start*out, c*27, out, fmt, rows)
         m.bias(key+".conv.bias", n, out, dst)
 
     def expand(self, m, temporal, spatial, channels):

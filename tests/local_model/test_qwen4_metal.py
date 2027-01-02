@@ -142,3 +142,89 @@ def test_qwen4_chat_with_both_memory_plans():
                 answer = tok.decode(tokens)
                 print(answer)
                 assert "东京" in answer
+
+
+@pytest.mark.metal
+def test_sparse_selection_and_live_tail(tmp_path):
+    """Only completed four-token pools compete. The incomplete tail is always visible."""
+    from array import array
+
+    path = tmp_path/"placeholder"
+    path.write_bytes(bytes(16384))
+    with path.open("rb") as stream:
+        source = SimpleNamespace(stream=stream, size=path.stat().st_size)
+        with closing(FlashDevice(source, (4096, 4096, 40 << 20), SOURCE, NAMES,
+                                 regions=[(0, source.size)])) as dev:
+            rng = random.Random(8)
+            for blocks in (513, 1024, 1025, 2048):
+                scores = [rng.randrange(100) for _ in range(blocks)]
+                selected = set(sorted(range(blocks), key=lambda i: (-scores[i], i))[:512])
+                dev.add("index_select", (1, 1, 1), 256, 1, 0, blocks)
+                result = dev.run(upload=array("f", [blocks*4-1, *scores]).tobytes(), out=1, count=blocks)
+                assert list(array("f", result)) == [float(i in selected) for i in range(blocks)]
+
+            # All queries are zero. Put a very large value in an excluded
+            # pool, then a single known nonzero value in the one-token tail.
+            values = array("f", [0.])*(2053*1024+2048)
+            values[0] = 2052
+            values[1:514] = array("f", [1.])*513
+            values[2] = 0.
+            kv = 2048
+            values[kv+4*1024+512] = 100000.
+            values[kv+2052*1024+512] = 2049.
+            dev.add("attend", (1, 1, 1), 32, 600, kv, 0, 900, 1200, 0, 1, 513)
+            result = dev.run(upload=values.tobytes(), out=900, count=1)
+            assert struct.unpack("<f", result)[0] == pytest.approx(.5)
+
+
+@pytest.mark.metal
+@pytest.mark.models
+@pytest.mark.parametrize("length", [4101, 8180])
+def test_long_sparse_retrieval(length):
+    import os
+
+    from pcc_llm.packs import open_pack
+    from pcc_llm.qwen4 import Qwen4Tokenizer, model_parts
+    from pcc_llm.qwen4_metal import generate
+
+    if not os.getenv("PCC_QWEN4_GGUF"):
+        pytest.skip("set PCC_QWEN4_GGUF to the AD-Q6_K folder or first shard")
+    with open_pack(*model_parts([os.environ["PCC_QWEN4_GGUF"]])) as pack:
+        tok = Qwen4Tokenizer(pack.metadata)
+        start = "Remember the parcel code 7391. Ignore the following filler.\n"
+        question = ("\nWhat was the parcel code? Output exactly four ASCII digits. "
+                    "No Markdown, bold, punctuation, spaces or explanation.")
+        # One filler word prevents the two newlines from merging.
+        header = tok.chat([{"role": "user", "content": start+" paper"+question}])
+        filler = length-len(header)+1
+        ids = tok.chat([{"role": "user", "content": start+" paper"*filler+question}])
+        assert len(ids) == length
+        answer, timing = generate(pack, ids, 12, batch_size=253)
+        print(timing, tok.decode(answer))
+        assert tok.decode(answer).strip() == "7391"
+
+
+@pytest.mark.metal
+def test_pooled_key_uses_first_multimodal_position(tmp_path):
+    # The first three keys were cached by a previous tile. The fourth
+    # completes a block at a different image position.
+    from array import array
+
+    path = tmp_path/"norm"
+    path.write_bytes(struct.pack("<128f", *([1.]*128))+bytes(16384-512))
+    source_values = [((i*43)%197-99)/71 for i in range(512)]
+    upload = array("f", [3., 5., 8., 13.]+[33.]*12+source_values)
+    with path.open("rb") as stream:
+        source = SimpleNamespace(stream=stream, size=path.stat().st_size)
+        with closing(FlashDevice(source, (4096, 4096, 4096), SOURCE, NAMES, regions=[(0, source.size)])) as dev:
+            dev.add("index_rope", (1, 1, 1), 32, 16, DenseRef(1, 0), 0, 1, 1)
+            raw = dev.run(upload=upload.tobytes(), out=16, count=128)
+    means = [sum(source_values[j::128])/4 for j in range(128)]
+    norm = math.sqrt(sum(x*x for x in means)/128+1.e-6)
+    expected = [x/norm for x in means]
+    for j in range(32):
+        angle = (5, 8, 13)[j%3]*1.e7**(-j/32.)
+        x, y = expected[j], expected[j+32]
+        expected[j] = x*math.cos(angle)-y*math.sin(angle)
+        expected[j+32] = x*math.sin(angle)+y*math.cos(angle)
+    assert list(array("f", raw)) == pytest.approx(expected, abs=3.e-6)

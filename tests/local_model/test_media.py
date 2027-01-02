@@ -217,7 +217,7 @@ def test_local_media_end_to_end(tmp_path):
 
 @pytest.mark.parametrize("options", [
     {"height": 0}, {"width": True}, {"frames": 16}, {"frames": 50},
-    {"width": 512, "height": 512, "frames": 49}, {"size": 256},
+    {"width": 512, "height": 512, "frames": 65}, {"size": 256},
 ])
 def test_video_limits(tmp_path, options):
     req = {"input": "a yellow duck", "outputs": [{"type": "video", "path": "scene.mp4", **options}]}

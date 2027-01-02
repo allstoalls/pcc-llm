@@ -16,6 +16,8 @@ from .qwen4_kernels import NAMES, SOURCE
 
 
 DEFAULT_BATCH = 256
+# 2048 indexer blocks of four tokens fit a single threadgroup sort.
+MAX_CONTEXT = 8192
 
 
 def _pages(n):
@@ -86,7 +88,7 @@ def _check_meta(meta):
 class Layout:
     """Page-aligned mappings grouped by layer, with 32-bit offsets inside each."""
 
-    def __init__(self, pack, *, stream=False):
+    def __init__(self, pack, *, stream=False, sparse=False):
         self.stream = stream
         self.slot_bytes = 0
         self.vocab = describe_qwen4(pack)["vocab"]
@@ -97,6 +99,12 @@ class Layout:
             raise ValueError("unsupported Qwen4 vocabulary size")
         self._tensor("per_layer_token_embd.weight", (160003584, 128), "Q8_0", table=True)
         meta = pack.metadata
+        if sparse:
+            ratios = meta.get("qwen4exp.attention.compress_ratios")
+            if (not isinstance(ratios, list) or ratios[:40] != [0, 0, 0, 4]*10
+                    or meta.get("qwen4exp.attention.indexer.head_count") != 4
+                    or meta.get("qwen4exp.attention.indexer.key_length") != 128):
+                raise ValueError("unsupported Qwen4 sparse attention layout")
         for start, rows in zip(meta["qwen4exp.ple.head_offsets"], meta["qwen4exp.ple.head_vocab_sizes"]):
             if start < 0 or rows < 1 or start+rows > 160003584:
                 raise ValueError("invalid Qwen4 PLE range")
@@ -118,6 +126,9 @@ class Layout:
                 shapes.update(ple_key=(8192, 2048), ple_value=(2048, 2048), ple_norm_query=(8192,),
                               ple_norm_key=(8192,), ple_norm_conv=(8192,), ple_conv1d=(8192, 4))
             if i%4 == 3:
+                if sparse:
+                    shapes.update({"indexer.k_proj": (128, 2048), "indexer.q_proj": (512, 2048),
+                                   "indexer.k_norm": (128,), "indexer.q_norm": (128,)})
                 shapes.update(attn_q=(8192, 2048), attn_k=(512, 2048), attn_v=(512, 2048),
                               attn_q_norm=(256,), attn_k_norm=(256,), attn_output=(2048, 4096))
             else:
@@ -146,7 +157,7 @@ class Layout:
             fmt = "Q8_0"
             if len(shape) == 1 or key in ("ssm_conv1d", "ffn_gate_inp"):
                 fmt = "F32"
-            elif key == "ple_conv1d":
+            elif key in ("ple_conv1d", "indexer.q_proj", "indexer.k_proj"):
                 fmt = "BF16"
             elif len(shape) == 3 and name in self.weights and self.weights[name].encoding == "Q6_K":
                 fmt = "Q6_K"
@@ -213,6 +224,14 @@ class Arena:
         self.top = alloc((vocab+255)//256)
         self.token = alloc(1)
         self.kv = [alloc(context*1024) for _ in range(10)]
+        self.index_keys = []
+        self.mask = self.blocks = 0
+        if context > 2048:
+            self.blocks = context//4
+            self.index_keys = [alloc(context*128) for _ in range(10)]
+            self.coordinates = alloc(context*3)
+            self.mask = alloc(batch*self.blocks)
+            self.query = self.conv+4096  # upper half unused by regular attention
         self.delta = [alloc(32*128*128) for _ in range(30)]
         self.ring = [alloc(3*8192) for _ in range(30)]
 
@@ -303,7 +322,19 @@ class _Graph:
         self.project("attn_v", a.x, a.qkv+8704)
         self.simd("rope", 16, a.qkv, self.ref("attn_q_norm"), a.conv, 512, pos, a.visual)
         self.simd("rope", 2, a.qkv+8192, self.ref("attn_k_norm"), kv, 256, pos, a.visual)
-        self.simd("attend", 16, a.conv, kv, pos, a.out, a.qkv)
+        if a.index_keys:
+            keys = a.index_keys[layer//4]
+            # Build keys from the first tile. Selection starts only once
+            # more than 512 four-token pools are visible to this query.
+            for name, out, heads in (("k", keys, 1), ("q", a.query, 4)):
+                prefix = "indexer."+name
+                key = int(name == "k")
+                self.add("index_project", heads*32, 128, self.ref(prefix+"_proj"), a.x, out,
+                         pos, key, a.coordinates, a.visual)
+                self.simd("index_rope", heads, out, self.ref(prefix+"_norm"), pos, key, a.coordinates)
+            self.simd("index_scores", a.blocks, a.query, keys, pos, a.mask, a.blocks)
+            self.add("index_select", 1, 256, a.mask, pos, a.blocks)
+        self.simd("attend", 16, a.conv, kv, pos, a.out, a.qkv, 0, a.mask, a.blocks)
         self.project("attn_output", a.out, a.y)
 
     def cut(self):
@@ -428,7 +459,7 @@ class _Sequence:
 def _plan(pack, context, batch, budget, visual=False):
     """Prefer the largest resident tile that fits. Fall back to exact-route reads."""
     for stream in (False, True):
-        layout = Layout(pack, stream=stream)
+        layout = Layout(pack, stream=stream, sparse=context > 2048)
         # Arena growth is monotone. An SSD tile needs at most 256 distinct
         # experts, even when the number of routes in the tile is higher.
         lower, upper = 0, batch+1
@@ -453,12 +484,14 @@ def _plan(pack, context, batch, budget, visual=False):
     raise ValueError("insufficient unified memory for Qwen4, unload other models or increase --buffer-mib")
 
 
-def generate(pack, ids, count, *, context=2048, cache=True, buffer_mib=None, batch_size=None,
+def generate(pack, ids, count, *, context=None, cache=True, buffer_mib=None, batch_size=None,
              on_token=None, visual=None):
     """Prefill contiguous causal tiles, then decode greedily on the same device."""
+    if context is None and type(count) is int:
+        context = max(2048, len(ids)+count)
     if (not ids or type(count) is not int or type(context) is not int
-            or count < 1 or not len(ids)+count <= context <= 2048):
-        raise ValueError("expected a nonempty prompt and positive count within a 1..2048 token context")
+            or count < 1 or not len(ids)+count <= context <= MAX_CONTEXT):
+        raise ValueError(f"expected a nonempty prompt and positive count within a 1..{MAX_CONTEXT} token context")
     if any(type(t) is not int or not 0 <= t < 248320 for t in ids):
         raise ValueError("invalid Qwen4 input token")
     if buffer_mib is not None and (type(buffer_mib) is not int or buffer_mib <= 0):

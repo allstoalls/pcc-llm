@@ -35,13 +35,15 @@ JSON
   Assistant history may include `reasoning_content`. The default reasoning
   effort is `off`. Set `--reasoning-effort low`, `high` or `xhigh` for a prompt,
   or use `reasoning_effort` in the chat object. Unknown templates are rejected.
-- The limit is 2,048 tokens including the requested output. `--count`
-  defaults to 256 for text or 1 for raw `--tokens`. Decoding is greedy.
+- The limit is 8,192 tokens including the requested output. With no
+  `--context` the cache starts at 2,048 positions and grows at planning
+  time to fit the prompt and output budget. An explicit `--context` is a
+  hard limit. `--count` defaults to 256 for text or 1 for raw `--tokens`.
+  Decoding is greedy.
   Prompt tiles cover up to 256 positions by default. Use `--batch-size`
   to set a lower limit. Decoding advances one position per step.
   Use [media requests](media.md) for images with a matching vision
-  projector. Tools, speculative decoding and sparse selection beyond
-  2,048 positions are unsupported.
+  projector. Tools and speculative decoding are unsupported.
 - The command uses the installed `pcc1` driver. `--stats` reports
   `backend`, `driver`, separate load and execution times, `mapped_bytes`,
   `streamed_experts` and `expert_bytes`. Mapped size covers page-rounded
@@ -61,9 +63,13 @@ KV cache and previous tokens for PLE hashing.
 
 The first shard holds embeddings, four residual streams, 30 recurrent
 layers, 10 attention layers, routed and shared experts and the output
-head. Up to the supported context limit, all causal attention blocks
-fit in the model's selection budget. The next-token predictor in the
-checkpoint is optional and unused. The second shard is a 20.27 GiB PLE
+head. For long requests the ten attention layers also map the indexer
+weights. Each layer averages four consecutive raw keys, normalizes the
+result and applies the first position's rotary embedding. Four query heads
+score the completed blocks. The 512 highest scoring blocks participate in
+attention along with any incomplete tail. Ties prefer earlier blocks.
+Requests fitting 2,048 positions skip the indexer. The next-token predictor
+in the checkpoint is optional and unused. The second shard is a 20.27 GiB PLE
 table. Only 16 rows (2,176 bytes) are read per input position.
 
 At startup the planner estimates available unified memory from macOS
@@ -123,6 +129,8 @@ The answer check covers this prompt only.
 The small Metal test compares routed Q6_K and shared Q8_0 projections
 with scalar decoders. The optional full test needs space for the larger
 memory plan and compares the two token sequences on a multi-turn prompt.
+The long retrieval case uses a 253-token tile so four-token blocks cross
+tile boundaries.
 
 ```sh
 PCC_QWEN4_GGUF=qwen4 python -m pytest -o addopts= -q tests/local_model/test_qwen4_metal.py

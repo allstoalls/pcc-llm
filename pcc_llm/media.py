@@ -96,7 +96,8 @@ def _messages(messages, tmp, *, responses):
 
 
 def _options(kind, options):
-    limits = {"count": (1, 2047), "steps": (1, 100), "size": (128, 1024)}
+    from .qwen4_metal import MAX_CONTEXT
+    limits = {"count": (1, MAX_CONTEXT-1), "steps": (1, 100), "size": (128, 1024)}
     if kind == "video":
         from .ltx import dimensions
         dimensions(**{k: v for k, v in options.items() if k in ("width", "height", "frames")})
@@ -251,13 +252,13 @@ def _answer(prompt, images, count=128, model="qwen4"):
         return generate(prompt, count=count)
     from .packs import open_pack
     from .qwen4 import Qwen4Tokenizer, model_parts
-    from .qwen4_metal import generate
+    from .qwen4_metal import MAX_CONTEXT, generate
     from .qwen_vision import visual_prompt
 
     with open_pack(*model_parts(["qwen4"])) as pack:
         tok = Qwen4Tokenizer(pack.metadata)
         if images:
-            ids, visual = visual_prompt(pack, tok, prompt, images, budget=2048-count)
+            ids, visual = visual_prompt(pack, tok, prompt, images, budget=MAX_CONTEXT-count)
         else:
             ids = tok.chat([{"role": "user", "content": prompt}])
             visual = None

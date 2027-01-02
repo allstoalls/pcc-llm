@@ -338,8 +338,97 @@ kernel void rope(ARGS) {
     for (uint j = 64+lane; j < 256; j += 32) y[j] = x[j]*w[j]*s;
 }
 
-// Until the 2048-token selection limit every visible block is attended.
-// An online softmax needs no score matrix or staging buffer.
+// The Qwen4 indexer pools four unnormalized keys before RMS and RoPE.
+// Keep the first member's multimodal coordinates even across tile boundaries.
+kernel void index_project(ARGS) {
+    ROW;
+    uint pos=uint(arena[p[3]])+g.z, r=g.x*4+sg;
+    bool key=p[4]!=0;
+    if(!key && pos<2051) return;
+    if(key && r==0 && lane<3)
+        arena[p[5]+pos*3+lane]=p[6] ? arena[p[6]+g.z*2052+lane] : float(pos);
+    auto w=d+4*p[0]+r*4096;
+    float s=0;
+    for(uint j=lane;j<2048;j+=32) s+=a[p[1]+j]*bfloat(w+j*2);
+    s=simd_sum(s);
+    if(!lane) {
+        if(key) arena[p[2]+pos*128+r]=s;
+        else a[p[2]+r]=s;
+    }
+}
+
+kernel void index_rope(ARGS) {
+    ROW;
+    uint pos=uint(arena[p[2]])+g.z;
+    bool key=p[3]!=0;
+    if(key ? pos%4!=3 : pos<2051) return;
+    uint first=key ? pos-3 : pos;
+    auto x=key ? arena+p[0]+first*128 : a+p[0]+g.x*128;
+    auto w=reinterpret_cast<device const float *>(d)+p[1];
+    float v[4], sum=0;
+    for(uint i=0;i<4;i++) {
+        uint j=i*32+lane;
+        float value=x[j];
+        if(key) value=(value+x[j+128]+x[j+256]+x[j+384])*.25f;
+        sum+=value*value;
+        v[i]=value*w[j];
+    }
+    float s=rsqrt(simd_sum(sum)/128.f+1.e-6f);
+    float angle=arena[p[4]+first*3+lane%3]*pow(1.e7f,-float(lane)/32.f);
+    float lo=v[0]*s, hi=v[1]*s;
+    x[lane]=lo*cos(angle)-hi*sin(angle);
+    x[lane+32]=hi*cos(angle)+lo*sin(angle);
+    x[lane+64]=v[2]*s;
+    x[lane+96]=v[3]*s;
+}
+
+kernel void index_scores(ARGS) {
+    ROW;
+    uint blocks=(uint(arena[p[2]])+g.z+1)/4;
+    if(blocks<=512 || g.x>=blocks) return;
+    auto k=arena+p[1]+g.x*512;
+    float score=0;
+    for(uint h=0;h<4;h++) {
+        float dot=0;
+        for(uint j=lane;j<128;j+=32) dot+=a[p[0]+128*h+j]*k[j];
+        score+=max(simd_sum(dot),0.f)*rsqrt(128.f);
+    }
+    if(!lane) arena[p[3]+g.z*p[4]+g.x]=score;
+}
+
+// Sort only completed blocks. Use the earlier block to break ties, then
+// restore chronological order with an in-place membership mask.
+kernel void index_select(ARGS) {
+    uint blocks=(uint(arena[p[1]])+g.z+1)/4;
+    if(blocks<=512) return;
+    threadgroup float scores[2048];
+    threadgroup uint ids[2048];
+    uint size=blocks<=1024 ? 1024 : 2048, id=sg*32+lane;
+    auto mask=arena+p[0]+g.z*p[2];
+    for(uint i=id;i<size;i+=256) {
+        scores[i]=i<blocks ? mask[i] : -INFINITY;
+        ids[i]=i;
+    }
+    for(uint width=2;width<=size;width*=2) {
+        for(uint step=width/2;step;step/=2) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for(uint pair=id;pair<size/2;pair+=256) {
+                uint i=pair*2-(pair%step), j=i+step;
+                float x=scores[i], y=scores[j];
+                uint a=ids[i], b=ids[j];
+                if((x<y || (x==y && a>b)) != ((i&width)!=0)) {
+                    scores[i]=y; scores[j]=x;
+                    ids[i]=b; ids[j]=a;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint i=id;i<blocks;i+=256) mask[ids[i]]=float(i<512);
+}
+
+
+// Keep the unfinished tail visible. The mask stores complete blocks only.
 kernel void attend(ARGS) {
     ROW;
     auto q = a+p[0]+g.x*256;
@@ -347,7 +436,10 @@ kernel void attend(ARGS) {
     auto kv = arena+p[1]+(g.x/(4096/channels))*256;
     float sum = 0.f, peak = -INFINITY;
     float acc[8] = {};
-    for (uint t = 0; t <= uint(arena[p[2]])+g.z; ++t, kv += 2*channels) {
+    uint visible=uint(arena[p[2]])+g.z+1;
+    auto keep=arena+p[6]+g.z*p[7];
+    for (uint t = 0; t < visible; ++t, kv += 2*channels) {
+        if(p[6] && visible>=2052 && t/4<visible/4 && !keep[t/4]) continue;
         float score = 0;
         for (uint j = lane; j < 256; j += 32) score += q[j]*kv[j];
         score = simd_sum(score)/16.f;

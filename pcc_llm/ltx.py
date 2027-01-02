@@ -11,6 +11,8 @@ from .muse_driver import flash_runner
 from .packs import open_pack
 
 
+MAX_FRAMES = 121
+MAX_VIDEO_TOKENS = 2048
 SIGMAS = (1., .99375, .9875, .98125, .975, .909375, .725, .421875, 0.)
 
 
@@ -65,10 +67,14 @@ def positions(width, height, frames):
 class Attention:
     """One reusable work area for all 32-head attention and MLP blocks."""
 
-    def __init__(self, net):
-        self.q, self.k, self.v, self.out, self.y, self.context = (net.alloc(1024*4096) for _ in range(6))
-        self.gates = net.alloc(1024*32)
-        self.up = net.alloc(1024*16384)
+    def __init__(self, net, rows):
+        # The text connector has 1024 registers. Video may require more
+        # queries and keys, but the text conditioning itself never grows.
+        rows = max(1024, rows)
+        self.q, self.k, self.v, self.out, self.y = (net.alloc(rows*4096) for _ in range(5))
+        self.context = net.alloc(1024*4096)
+        self.gates = net.alloc(rows*32)
+        self.up = net.alloc(rows*16384)
 
     def attend(self, m, key, x, n, w, context, rows, dim, qpos=None, kpos=None):
         inner = min(w, dim)
@@ -80,7 +86,7 @@ class Attention:
                 pe = qpos if name == "q" else kpos
                 if pe is not None:
                     m.rotate(buf, r*32, 1, inner//32, pe, split=True)
-        m.add("attention", (32, n, 1), 32, self.q, self.k, self.v, self.out, inner//32, 32, 32, rows, 0, 0)
+        m.dense_attention(self.q, self.k, self.v, self.out, n, rows, 32, inner//32)
         m.linear(key+".to_gate_logits", n, w, 32, x, self.gates)
         m.add("ltx_gates", ((n*inner+127)//128, 1, 1), 128, n*inner, self.out, self.gates, inner//32)
         m.linear(key+".to_out.0", n, inner, w, self.out, self.y)
@@ -185,13 +191,12 @@ class Stream:
 class Denoiser(Scratch):
     def __init__(self, width, height, frames):
         super().__init__()
+        dimensions(width, height, frames)
         self.coords = positions(width, height, frames)
-        if max(map(len, self.coords)) > 1024:
-            raise ValueError("LTX supports at most 1024 latent tokens per stream")
         self.streams = [Stream(self, i == 0, len(c)) for i, c in enumerate(self.coords)]
         self.t = self.alloc(256)
         self.pe = self.alloc(1024*4096)
-        self.attn = Attention(self)
+        self.attn = Attention(self, max(map(len, self.coords)))
 
     def sample(self, m, features, seed, progress=None):
         v, a = self.streams
@@ -230,10 +235,10 @@ class Denoiser(Scratch):
 def dimensions(width=256, height=160, frames=17):
     if any(type(v) is not int or not 128 <= v <= 512 or v%32 for v in (width, height)):
         raise ValueError("video dimensions must be multiples of 32 in 128..512")
-    if type(frames) is not int or not 9 <= frames <= 49 or (frames-1)%8:
-        raise ValueError("video frame count must be 8n+1 in 9..49")
-    if (width//32)*(height//32)*(frames//8+1) > 1024:
-        raise ValueError("reduce the size or frame count to fit 1024 latent positions")
+    if type(frames) is not int or not 9 <= frames <= MAX_FRAMES or (frames-1)%8:
+        raise ValueError(f"video frame count must be 8n+1 in 9..{MAX_FRAMES}")
+    if (width//32)*(height//32)*(frames//8+1) > MAX_VIDEO_TOKENS:
+        raise ValueError(f"reduce the size or frame count to fit {MAX_VIDEO_TOKENS} latent positions")
 
 
 def generate(prompt, dest, *, width=256, height=160, frames=17, seed=42, audio=True,

@@ -122,7 +122,8 @@ class AudioDecoder(Scratch):
 
     def __init__(self, tokens):
         super().__init__()
-        if not 1 <= tokens <= 52:
+        from .ltx import MAX_FRAMES
+        if type(tokens) is not int or not 1 <= tokens <= round(MAX_FRAMES*25/24):
             raise ValueError("invalid LTX audio token count")
         self.tokens = tokens
         self.steps = 4*tokens-3

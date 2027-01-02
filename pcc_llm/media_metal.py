@@ -100,13 +100,25 @@ class Model:
 
     def linear(self, key, rows, n, m, x, y, *, bias=True):
         ref, fmt = self.tensor(key+".weight", (m, n))
+        self.matrix(ref, x, y, n, m, fmt, rows)
+        if bias:
+            self.bias(key+".bias", rows, m, y)
+
+    def matrix(self, ref, x, y, n, m, fmt, rows):
         args = ref, x, y, n, m, fmt, rows
-        if rows >= 8 and n%32 == m%32 == 0:
+        if rows >= 8 and n%32 == m%32 == 0 and fmt in (1, 4, 5, 6) and x%4 == 0:
+            tile = 64 if rows >= 192 else 32
+            self.add(f"mm_panel{tile}", (m//32, (rows+tile-1)//tile, 1), 128, *args)
+        elif rows >= 8 and n%32 == m%32 == 0:
             self.add("mm", (m//32, (rows+31)//32, 1), 128, *args)
         else:
             self.add("mv", ((m+3)//4, rows, 1), 128, *args)
-        if bias:
-            self.bias(key+".bias", rows, m, y)
+
+    def dense_attention(self, q, k, v, out, rows, keys, heads, width):
+        if width not in (64, 128):
+            raise ValueError("unsupported diffusion attention head size")
+        self.add("dense_attention", (heads, (rows+3)//4, 1), 32,
+                 q, k, v, out, width, heads, heads, keys, rows)
 
     def norm(self, x, y, rows, width, name=None, *, center=False, eps=1e-6, mod=None, silu=False):
         ref, fmt = self.tensor(name, (width,)) if name else (0, 0)

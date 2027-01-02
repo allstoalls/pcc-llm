@@ -8,6 +8,7 @@ from pathlib import Path
 from .media_metal import Model, Scratch
 from .muse_driver import flash_runner
 from .packs import open_pack
+from .qwen4_metal import MAX_CONTEXT
 
 
 VISION = r"""
@@ -99,7 +100,7 @@ class Vision(Scratch):
         return m.get(self.y, n//4*2048)
 
 
-def visual_prompt(pack, tok, prompt, paths, *, side=320, cache=True, budget=2048):
+def visual_prompt(pack, tok, prompt, paths, *, side=320, cache=True, budget=MAX_CONTEXT):
     if not paths or not 128 <= side <= 768:
         raise ValueError("expected images with a long edge of 128..768 pixels")
     ids = tok.chat([{"role": "user", "content": ""}])
