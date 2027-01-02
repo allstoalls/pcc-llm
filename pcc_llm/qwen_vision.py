@@ -1,7 +1,8 @@
 """Qwen4 still-image encoder, spatial merger and prompt positions."""
 
 from array import array
-from math import cos, sin
+from contextlib import ExitStack
+from math import cos, isqrt, sin
 from pathlib import Path
 
 from .media_metal import Model, Scratch
@@ -98,24 +99,35 @@ class Vision(Scratch):
         return m.get(self.y, n//4*2048)
 
 
-def visual_prompt(pack, tok, prompt, paths, *, side=320, cache=True):
+def visual_prompt(pack, tok, prompt, paths, *, side=320, cache=True, budget=2048):
     if not paths or not 128 <= side <= 768:
         raise ValueError("expected images with a long edge of 128..768 pixels")
     ids = tok.chat([{"role": "user", "content": ""}])
     at = len(ids)-1-ids[::-1].index(tok.controls["<|im_end|>"])
+    words = tok.encode(prompt)
+    available = budget-len(ids)-len(words)-2*len(paths)
+    # Reserve output and text tokens before running the vision projector.
+    # A merged patch covers 32x32 pixels. Bound the worst-case square.
+    if available < 16*len(paths):
+        raise ValueError("too many images or frames for the remaining Qwen4 context")
+    side = min(side, 32*isqrt(available//len(paths)))
     marker = tok.controls["<|image_pad|>"]
     tokens, tail = ids[:at], ids[at:]
     positions = [(i, i, i, None) for i in range(at)]
     pos = at
     path = Path(pack.sources[0].stream.name).with_name("mmproj.gguf")
-    with open_pack(path) as vision, flash_runner(cache=cache) as (runner, _):
+    with open_pack(path) as vision, flash_runner(cache=cache) as (runner, _), ExitStack() as stack:
         if vision.metadata.get("clip.projector_type") != "qwen3vl_merger":
             raise ValueError("expected the Qwen4 vision projector")
+        previous = None
         for image in paths:
             data, angles, w, h = patches(image, side)
-            net = Vision(w*h)
-            with Model(vision, runner, net, VISION) as m:
-                emb = net.encode(m, data, angles, w, h)
+            if previous != (w, h):
+                stack.close()
+                net = Vision(w*h)
+                m = stack.enter_context(Model(vision, runner, net, VISION))
+                previous = w, h
+            emb = net.encode(m, data, angles, w, h)
             tokens.append(tok.controls["<|vision_start|>"])
             positions.append((pos, pos, pos, None))
             pos += 1
@@ -126,7 +138,7 @@ def visual_prompt(pack, tok, prompt, paths, *, side=320, cache=True):
             tokens.append(tok.controls["<|vision_end|>"])
             positions.append((pos, pos, pos, None))
             pos += 1
-    for token in tok.encode(prompt)+tail:
+    for token in words+tail:
         tokens.append(token)
         positions.append((pos, pos, pos, None))
         pos += 1

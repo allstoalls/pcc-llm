@@ -20,12 +20,12 @@ and [local edits on image and video latent buffers](docs/latent.md).
 | [Muse Glimmer 1.5 30B](docs/muse.md) | Local text generation from a quantized GGUF, with batched prefill and a reusable KV cache |
 | [llama2.c](docs/llama2c.md) | Local generation, constrained JSON, replay and a loopback server |
 | [DeepSeek V4.1 Flash 1214](docs/flash.md) | Local text generation from the TQ2 GGUF, with SSD streaming for experts and Engram embeddings |
-| [Qwen4-35B-A3B](docs/qwen4.md) | Text and image chat with resident or SSD-backed experts |
+| [Qwen4-35B-A3B](docs/qwen4.md) | Text, photos and sampled video frames with resident or SSD-backed experts |
 | [Qwen3.5-9B](docs/media.md) | Text generation from MLX affine 8-bit shards |
 | [Voxtral Mini 3B](docs/media.md) | Local speech transcription and subtitles |
 | [Qwen3-TTS 1.7B](docs/media.md) | Text to 24 kHz speech with CustomVoice presets |
 | [Qwen-Image](docs/media.md) | Text to PNG with a Qwen2.5-VL encoder and a Wan decoder |
-| [LTX-2.3 22B distilled](docs/media.md#generate-a-video-and-describe-it) | Generate a short silent MP4 from text |
+| [LTX-2.3 22B distilled](docs/media.md#generate-a-video-and-describe-it) | Generate short MP4 clips with stereo sound and optional hard subtitles |
 | [Other GGUF and Strata packs](docs/model-packs.md) | Support varies by model, from file inspection to individual operators. [Strata](docs/strata.md) can serve complete models separately. |
 
 ## Install

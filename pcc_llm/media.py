@@ -1,7 +1,6 @@
 """Version 1 of the local, ordered media request format."""
 
 import base64
-import math
 import os
 import re
 import subprocess
@@ -17,7 +16,7 @@ OUTPUTS = {"text": ".txt", "speech": ".wav", "image": ".png", "video": ".mp4",
            "subtitles": ".srt", "captioned_video": ".mp4"}
 OPTIONS = {"text": {"count", "model"}, "speech": {"speaker", "language", "seed"},
            "image": {"size", "steps", "seed", "scale", "negative"},
-           "video": {"width", "height", "frames", "seed"},
+           "video": {"width", "height", "frames", "seed", "audio", "caption"},
            "subtitles": set(), "captioned_video": {"font"}}
 
 
@@ -100,7 +99,9 @@ def _options(kind, options):
     limits = {"count": (1, 2047), "steps": (1, 100), "size": (128, 1024)}
     if kind == "video":
         from .ltx import dimensions
-        dimensions(**{k: v for k, v in options.items() if k != "seed"})
+        dimensions(**{k: v for k, v in options.items() if k in ("width", "height", "frames")})
+        if type(options.get("audio", True)) is not bool:
+            raise ValueError("video audio must be a boolean")
     for key, value in options.items():
         if kind == "video" and key != "seed":
             continue
@@ -139,7 +140,7 @@ def plan(request, base, tmp):
         raise ValueError("expected nonempty inputs and outputs arrays")
     nodes, paths = {}, set()
     for i, item in enumerate(inputs, 1):
-        _fields(item, {"id", "type", "text", "path", "language"})
+        _fields(item, {"id", "type", "text", "path", "language", "frames"})
         kind = _string(item.get("type"))
         if kind not in INPUTS:
             raise ValueError(f"unsupported input {kind}")
@@ -148,13 +149,19 @@ def plan(request, base, tmp):
             _fields(item, {"id", "type", "text"})
             nodes[key] = dict(type=kind, text=_string(item.get("text")))
         else:
-            _fields(item, {"id", "type", "path"} | ({"language"} if kind != "image" else set()))
+            fields = {"image": set(), "audio": {"language"}, "video": {"language", "frames"}}
+            _fields(item, {"id", "type", "path"} | fields[kind])
             path = (base/Path(_string(item.get("path"))).expanduser()).resolve(strict=True)
             if not path.is_file():
                 raise ValueError(f"expected a local file {path}")
             if "language" in item and not re.fullmatch("[a-z]{2}", _string(item["language"])):
                 raise ValueError("expected a two-letter transcription language")
             nodes[key] = dict(type=kind, path=path, language=item.get("language"))
+            if kind == "video":
+                count = item.get("frames", 5)
+                if type(count) is not int or not 1 <= count <= 12:
+                    raise ValueError("expected 1..12 input video frames")
+                nodes[key]["frames"] = count
     original = list(nodes)
     latest = None
     jobs = []
@@ -191,25 +198,51 @@ def plan(request, base, tmp):
             raise ValueError("Qwen3.5 supports text and transcripts only")
         if "font" in options:
             options["font"] = (base/Path(_string(options["font"])).expanduser()).resolve(strict=True)
+        if "caption" in options:
+            caption = _string(options["caption"])
+            if caption not in nodes or nodes[caption]["type"] != "text":
+                raise ValueError("caption must reference text available before this video")
         nodes[key] = dict(type=kind, path=path)
         if kind == "video":
-            nodes[key]["silent"] = True
+            nodes[key]["silent"] = not options.get("audio", True)
         jobs.append((key, refs, options))
         if kind == "text":
             latest = key
     return nodes, jobs
 
 
-def _frame(path, tmp):
-    duration = float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                                              "-of", "csv=p=0", str(path)]))
-    if not math.isfinite(duration) or duration <= 0:
-        raise ValueError("expected a finite video duration")
-    subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-ss", str(duration*.5),
-                    "-i", str(path), "-frames:v", "1", str(tmp)], check=True)
-    if not tmp.is_file():
-        raise ValueError(f"cannot extract frame from {path}")
-    return tmp
+def frame_indices(total, count):
+    """Ordered distinct indices, including the endpoints for more than one frame."""
+    if total < 1 or count < 1:
+        raise ValueError("expected a nonempty video and a positive sample count")
+    n = min(total, count)
+    if n == 1:
+        return [total//2]
+    return [(i*(total-1)+(n-1)//2)//(n-1) for i in range(n)]
+
+
+def _frames(path, directory, count):
+    # Container duration may include a longer audio track. Work in decoded
+    # video frame indices, including for variable-rate and very short clips.
+    args = ["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
+            "-select_streams", "v:0", "-of", "default=nw=1:nk=1"]
+    total = subprocess.check_output([*args, "-show_entries", "stream=nb_frames", str(path)]).strip()
+    if not total.isdigit() or not int(total):
+        total = subprocess.check_output([*args, "-count_frames", "-show_entries",
+                                         "stream=nb_read_frames", str(path)]).strip()
+    if not total.isdigit():
+        raise ValueError(f"missing video stream in {path}")
+    indices = frame_indices(int(total), count)
+    directory.mkdir()
+    select = "+".join(f"eq(n\\,{i})" for i in indices)
+    subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-protocol_whitelist", "file,pipe",
+                    "-i", str(path), "-map", "0:v:0", "-vf", "select="+select,
+                    "-fps_mode", "passthrough", "-frames:v", str(len(indices)),
+                    str(directory/"%02d.png")], check=True)
+    paths = sorted(directory.glob("*.png"))
+    if len(paths) != len(indices):
+        raise ValueError(f"incomplete frame selection for {path}")
+    return paths
 
 
 def _answer(prompt, images, count=128, model="qwen4"):
@@ -224,7 +257,7 @@ def _answer(prompt, images, count=128, model="qwen4"):
     with open_pack(*model_parts(["qwen4"])) as pack:
         tok = Qwen4Tokenizer(pack.metadata)
         if images:
-            ids, visual = visual_prompt(pack, tok, prompt, images)
+            ids, visual = visual_prompt(pack, tok, prompt, images, budget=2048-count)
         else:
             ids = tok.chat([{"role": "user", "content": prompt}])
             visual = None
@@ -281,9 +314,14 @@ def run(request, *, base=None):
                             text.append(f"Transcript of {source}:\n{lines}")
                     if source_kind == "video":
                         if source not in frames:
-                            frames[source] = _frame(obj["path"], tmp/(source+".png"))
-                        images.append(frames[source])
-                        text.append(f"Image {len(images)} is the middle frame of {source}.")
+                            frames[source] = _frames(obj["path"], tmp/("frames-"+source), obj.get("frames", 5))
+                        first = len(images)+1
+                        images.extend(frames[source])
+                        if len(images) == first:
+                            text.append(f"Image {first} is the middle frame of {source}.")
+                        else:
+                            text.append(f"Images {first} through {len(images)} are frames of {source} "
+                                        "in chronological order, from start to end.")
                     if source_kind == "image":
                         images.append(obj["path"])
                         text.append(f"Image {len(images)} is {source}.")
@@ -294,6 +332,8 @@ def run(request, *, base=None):
                 write_wave(dest, synthesize("\n".join(nodes[k]["text"] for k in refs), **options))
             elif kind == "video":
                 from .ltx import generate
+                if "caption" in options:
+                    options = dict(options, caption=nodes[options["caption"]]["text"])
                 generate("\n".join(nodes[k]["text"] for k in refs), dest, **options)
             else:
                 from .qwen_image import generate

@@ -89,6 +89,15 @@ def _layers(cues, folder, width, height, font_path):
                 f.write(f"duration {(ticks[i+1]-t)/1000:.3f}\n")
 
 
+def overlay(cues, directory, width, height, font_path="/System/Library/Fonts/STHeiti Medium.ttc"):
+    """Add the caption images as input 1 and burn them into video input 0."""
+    _layers(cues, directory, width, height, font_path)
+    # The manifest and graph contain only generated names, never caption text.
+    return (["-f", "concat", "-safe", "0", "-i", str(directory/"cues.ffconcat")],
+            ["-filter_complex", "[0:v:0][1:v:0]overlay=0:H-h:eof_action=repeat,format=yuv420p[v]",
+             "-map", "[v]"])
+
+
 def render(source, target, cues, font_path):
     """Only the frame compositing and media codecs are delegated to FFmpeg."""
     source, target = Path(source).resolve(), Path(target).absolute()
@@ -105,14 +114,10 @@ def render(source, target, cues, font_path):
         width, height = height, width
     with TemporaryDirectory(dir=target.parent) as work:
         directory = Path(work)
-        _layers(cues, directory, width, height, font_path)
+        captions, graph = overlay(cues, directory, width, height, font_path)
         dest = directory/"captioned.mp4"
-        # The concat file contains only generated file names. No user text
-        # is interpolated in the filter graph, command line or manifest.
         subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(source),
-                        "-f", "concat", "-safe", "0", "-i", str(directory/"cues.ffconcat"),
-                        "-filter_complex", "[0:v:0][1:v:0]overlay=0:H-h:eof_action=repeat,format=yuv420p[v]",
-                        "-map", "[v]", "-map", "0:a:0", "-c:a", "copy", "-c:v", "libx264",
+                        *captions, *graph, "-map", "0:a:0", "-c:a", "copy", "-c:v", "libx264",
                         "-crf", "18", "-movflags", "+faststart", str(dest)], check=True)
         os.link(dest, target)
 

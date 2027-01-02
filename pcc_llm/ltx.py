@@ -21,7 +21,8 @@ def model_paths(root=None):
     return (shared/"unsloth--gemma-3-12b-it-qat-GGUF/gemma-3-12b-it-qat-UD-Q4_K_XL.gguf",
             shared/"unsloth--LTX-2.3-GGUF"/(prefix+"_embeddings_connectors.safetensors"),
             base/"ltx-2"/(prefix+"-Q4_K_M.gguf"),
-            shared/"unsloth--LTX-2.3-GGUF"/(prefix+"_video_vae.safetensors"))
+            shared/"unsloth--LTX-2.3-GGUF"/(prefix+"_video_vae.safetensors"),
+            shared/"unsloth--LTX-2.3-GGUF"/(prefix+"_audio_vae.safetensors"))
 
 
 KERNELS = r"""
@@ -223,7 +224,7 @@ class Denoiser(Scratch):
                     x[i] += (following-sigma)*dx
             if progress:
                 progress(step+1, len(SIGMAS)-1)
-        return state[0]
+        return state
 
 
 def dimensions(width=256, height=160, frames=17):
@@ -235,15 +236,19 @@ def dimensions(width=256, height=160, frames=17):
         raise ValueError("reduce the size or frame count to fit 1024 latent positions")
 
 
-def generate(prompt, dest, *, width=256, height=160, frames=17, seed=42, folder=None, progress=None):
-    """Sample both streams, decode only the video and write a silent 24 fps MP4."""
+def generate(prompt, dest, *, width=256, height=160, frames=17, seed=42, audio=True,
+             caption=None, folder=None, progress=None):
+    """Generate a 24 fps MP4 with joint LTX stereo audio unless explicitly disabled."""
+    from .ltx_audio import AudioDecoder, KERNELS as AUDIO
     from .ltx_vae import Decoder, VAE, encode_video
 
     dimensions(width, height, frames)
+    if type(audio) is not bool or (caption is not None and (not isinstance(caption, str) or not caption.strip())):
+        raise ValueError("expected boolean audio and nonempty caption text")
     if Path(dest).exists() or Path(dest).is_symlink():
         raise FileExistsError(dest)
     paths = model_paths(folder)
-    for path in paths:
+    for path in (paths if audio else paths[:4]):
         if not path.is_file():
             raise FileNotFoundError(path)
     with flash_runner() as (runner, _):
@@ -253,8 +258,13 @@ def generate(prompt, dest, *, width=256, height=160, frames=17, seed=42, folder=
             if pack.architecture != "ltxv":
                 raise ValueError("expected an LTX-2.3 distilled checkpoint")
             with Model(pack, runner, net, KERNELS) as m:
-                latent = net.sample(m, features, seed, progress)
+                latent, sound = net.sample(m, features, seed, progress)
         decoder = Decoder(width, height, frames)
         with bf16_pack(paths[3]) as pack, Model(pack, runner, decoder, VAE) as m:
             pixels = decoder.decode(m, pack, latent)
-    encode_video(dest, width, height, pixels)
+        pcm = None
+        if audio:
+            audio_net = AudioDecoder(len(sound)//128)
+            with bf16_pack(paths[4]) as vae, Model(vae, runner, audio_net, AUDIO) as m:
+                pcm = audio_net.decode(m, vae, sound)
+    encode_video(dest, width, height, pixels, pcm, caption)

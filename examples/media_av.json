@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "inputs": [
+    {"type": "image", "id": "photo", "path": "reference.png"},
+    {"type": "video", "id": "movie", "path": "input.mp4", "language": "en", "frames": 5},
+    {"type": "text", "id": "question", "text": "In a single short line give the color and object in image 1, then the FIRST and LAST video colors in chronological order, then how many apples the speaker mentions. Use this format: [object], [first] to [last], [number] apples. No other text."},
+    {"type": "text", "id": "still", "text": "A studio still life photograph. Place all the apples in a row across the foreground, separate and fully visible. Match the specified count. Place the glossy kettle just behind them, against a smooth gradient backdrop in the specified colors. Dark oak tabletop, soft side lighting, realistic reflections, no lettering."},
+    {"type": "text", "id": "action", "text": "Close-up product film. A glossy enamel kettle pours a strong clear stream of water into a white cup on a table beside ripe apples. Background lighting shifts between the two colors. Loud distinct pouring and splashing water sounds, no speech or music. Static camera. Object, colors and fruit:"}
+  ],
+  "outputs": [
+    {"id": "summary", "type": "text", "from": ["photo", "movie", "question"], "path": "summary.txt", "count": 40},
+    {"id": "picture", "type": "image", "from": ["summary", "still"], "path": "picture.png", "size": 384, "steps": 15, "scale": 3, "seed": 7},
+    {"id": "scene", "type": "video", "from": ["action", "summary"], "caption": "summary", "path": "scene.mp4", "width": 384, "height": 224, "frames": 49, "audio": true, "seed": 42},
+    {"id": "original", "type": "captioned_video", "from": "movie", "path": "original-captioned.mp4"}
+  ]
+}

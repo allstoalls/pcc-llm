@@ -110,12 +110,37 @@ class Decoder(Scratch):
         return bytes(max(0, min(255, round(127.5*(p+1)))) for p in pixels)
 
 
-def encode_video(dest, width, height, pixels):
+def encode_video(dest, width, height, pixels, pcm=None, caption=None):
+    from .captions import overlay
+
+    frames, extra = divmod(len(pixels), width*height*3)
+    if extra or not frames:
+        raise ValueError("invalid video dimensions")
     dest = Path(dest).absolute()
     with TemporaryDirectory(dir=dest.parent) as tmp:
         output = Path(tmp)/"video.mp4"
-        subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pixel_format", "rgb24",
-                        "-video_size", f"{width}x{height}", "-framerate", "24", "-i", "-",
+        args = ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pixel_format", "rgb24",
+                "-video_size", f"{width}x{height}", "-framerate", "24", "-i", "-"]
+        graph = ["-map", "0:v:0"]
+        if caption is not None:
+            inputs, graph = overlay([(0, (frames*1000+23)//24, " ".join(caption.split()))],
+                                    Path(tmp), width, height)
+            args.extend(inputs)
+        if pcm is not None:
+            # At 24 fps each frame spans 2000 stereo samples. The causal
+            # decoder's first latent covers one hop. Pad only its short tail.
+            if pcm.typecode != "f" or not len(pcm) or len(pcm)%2:
+                raise ValueError("invalid stereo audio dimensions")
+            samples = frames*2000
+            sound = Path(tmp)/"audio.f32le"
+            sound.write_bytes(pcm.tobytes())
+            args.extend(["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", str(sound)])
+            graph.extend(["-map", "2:a:0" if caption is not None else "1:a:0",
+                          "-af", f"apad=whole_len={samples},atrim=end_sample={samples}",
+                          "-c:a", "aac", "-b:a", "192k"])
+        # A final blank overlay at the end timestamp must not extend the
+        # movie by a frame when FFmpeg converts its 1 ms time base to 24 fps.
+        subprocess.run([*args, *graph, "-t", f"{frames/24:.9f}",
                         "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
                         "-movflags", "+faststart", str(output)], input=pixels, check=True)
         os.link(output, dest)

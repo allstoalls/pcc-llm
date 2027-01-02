@@ -28,7 +28,9 @@ def main():
             with TemporaryDirectory() as tmp:
                 nodes, jobs = plan(request, root, Path(tmp))
                 results = [{"id": k, "type": nodes[k]["type"], "from": refs,
-                            "path": str(nodes[k]["path"])} for k, refs, _ in jobs]
+                            "path": str(nodes[k]["path"]),
+                            **({"caption": opts["caption"]} if "caption" in opts else {})}
+                           for k, refs, opts in jobs]
         else:
             results = run(request, base=root)
     except (OSError, RuntimeError, ArithmeticError, ValueError, subprocess.SubprocessError) as exc:

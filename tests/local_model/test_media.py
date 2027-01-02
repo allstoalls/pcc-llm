@@ -30,7 +30,7 @@ def test_transcript_is_shared_and_summary_feeds_speech(tmp_path, monkeypatch):
 
     monkeypatch.setattr(captions, "recognize", recognize)
     monkeypatch.setattr(captions, "render", lambda src, dst, *a: dst.write_bytes(b"captioned"))
-    monkeypatch.setattr(media, "_frame", lambda path, dest: path)
+    monkeypatch.setattr(media, "_frames", lambda path, dest, count: [path])
     monkeypatch.setattr(media, "_answer", answer)
     monkeypatch.setattr(qwen_speech, "synthesize", lambda text: text)
     monkeypatch.setattr(qwen_speech, "write_wave", lambda path, text: path.write_text(text))
@@ -145,7 +145,7 @@ def test_video_without_speech_provides_visual_input_only(tmp_path, monkeypatch):
     source = tmp_path/"silent.mp4"
     source.touch()
     monkeypatch.setattr(captions, "recognize", silent)
-    monkeypatch.setattr(media, "_frame", lambda path, dest: path)
+    monkeypatch.setattr(media, "_frames", lambda path, dest, count: [path])
     monkeypatch.setattr(media, "_answer", lambda prompt, images: prompt if images == [source] else "")
     request = {"inputs": [{"type": "video", "path": source.name}],
                "outputs": [{"type": "text", "path": "description.txt"}]}
@@ -225,13 +225,15 @@ def test_video_limits(tmp_path, options):
         media.plan(req, tmp_path, tmp_path)
 
 
-def test_generated_video_can_feed_vision_but_not_transcription(tmp_path):
+def test_only_silent_video_rejects_transcription(tmp_path):
     req = {"input": "a yellow duck", "outputs": [
         {"type": "video", "id": "scene", "path": "scene.mp4"},
         {"type": "text", "from": "scene", "path": "answer.txt"}]}
     _, jobs = media.plan(req, tmp_path, tmp_path)
     assert jobs[0][1] == ["in1"] and jobs[1][1] == ["scene"]
     req["outputs"].append({"type": "subtitles", "from": "scene", "path": "silent.srt"})
+    assert media.plan(req, tmp_path, tmp_path)[1][-1][1] == ["scene"]
+    req["outputs"][0]["audio"] = False
     with pytest.raises(ValueError, match="silent"):
         media.plan(req, tmp_path, tmp_path)
 
@@ -297,6 +299,8 @@ def test_video_roundtrip(tmp_path):
     description = (tmp_path/"description.txt").read_text().lower()
     assert "duck" in description and "blue" in description
     info = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-of", "json",
-                                               "-show_entries", "stream=width,height,nb_frames",
+                                               "-show_entries", "stream=width,height,nb_frames,sample_rate,channels",
                                                str(tmp_path/"scene.mp4")]))
-    assert info["streams"] == [{"width": 256, "height": 160, "nb_frames": "17"}]
+    video, audio = info["streams"]
+    assert video == {"width": 256, "height": 160, "nb_frames": "17"}
+    assert audio["channels"] == 2 and audio["sample_rate"] == "48000"
